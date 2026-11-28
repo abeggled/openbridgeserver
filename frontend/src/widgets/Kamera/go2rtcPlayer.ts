@@ -241,6 +241,9 @@ export class Go2rtcPlayer {
         try { ws.close() } catch { /* bereits zu */ }
         pc.close()
         stream.getTracks().forEach(t => t.stop())
+        // Ein gesetztes srcObject hat Vorrang vor src: bliebe der Stream dieses Versuchs
+        // stehen, griffe die Blob-URL des MSE-Fallbacks nie.
+        if (v.srcObject === stream) v.srcObject = null
       },
     }
   }
