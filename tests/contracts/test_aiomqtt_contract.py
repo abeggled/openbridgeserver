@@ -70,6 +70,10 @@ class TestClientMethods:
     def test_client_has_subscribe(self):
         assert hasattr(aiomqtt.Client, "subscribe")
 
+    def test_client_has_unsubscribe(self):
+        # obs/adapters/mqtt/adapter.py: binding changes unsubscribe on the live client (#1265)
+        assert hasattr(aiomqtt.Client, "unsubscribe")
+
     def test_client_has_messages(self):
         # obs/core/mqtt_client.py: async for message in client.messages
         assert hasattr(aiomqtt.Client, "messages"), (

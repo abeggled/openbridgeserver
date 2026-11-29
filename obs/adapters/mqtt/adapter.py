@@ -18,6 +18,12 @@ Binding-Konfiguration (pro AdapterBinding.config):
   json_key:         str?       — Schlüssel zum Extrahieren aus JSON-Payload (source_data_type=="json")
   xml_path:         str?       — Element-Pfad (ET-XPath) zum Extrahieren aus XML-Payload (source_data_type=="xml")
 
+Verbindung:
+  Eine Adapterinstanz hält genau eine Broker-Verbindung mit einer Client-ID für Publish
+  und Subscribe (#1265). Brokers mit ``use_username_as_clientid true`` ersetzen jede
+  Client-ID durch den Benutzernamen; zwei Verbindungen derselben Instanz würden sich dort
+  gegenseitig verdrängen.
+
 Richtungs-Semantik:
   SOURCE  → Adapter subscribet auf topic, liefert Werte ins System
   DEST    → Adapter publisht auf publish_topic (oder topic) wenn write() aufgerufen wird
@@ -80,7 +86,7 @@ class MqttAdapterConfig(BaseModel):
     port: int = 1883
     username: str | None = None
     password: str | None = Field(default=None, json_schema_extra={"format": "password"})
-    client_id: str | None = None  # explicit base ID; auto-generated from instance UUID when None
+    client_id: str | None = None  # explicit client ID; auto-generated from instance UUID when None
     tls: bool = False  # enable TLS/SSL (required for e.g. HiveMQ Cloud on port 8883)
     tls_insecure: bool = False  # skip certificate verification (self-signed certs)
 
@@ -117,15 +123,19 @@ class MqttAdapter(AdapterBase):
     def __init__(self, event_bus: Any, config: dict | None = None, **kwargs) -> None:
         super().__init__(event_bus, config, **kwargs)
         self._cfg: MqttAdapterConfig | None = None
-        self._pub_task: asyncio.Task | None = None
-        self._sub_task: asyncio.Task | None = None
+        self._conn_task: asyncio.Task | None = None
         self._publish_queue: asyncio.Queue = asyncio.Queue()
+        # a dequeued message whose publish has not completed yet; retried after a reconnect
+        self._pending_publish: tuple[str, str, bool] | None = None
         # topic → list of SOURCE/BOTH bindings subscribed to it
         self._topic_map: dict[str, list[Any]] = {}
-        # set by connect(); two distinct IDs so pub + sub don't clash on the broker
-        self._pub_client_id: str | None = None
-        self._sub_client_id: str | None = None
+        # set by connect(); one ID for the one connection of this instance (#1265)
+        self._client_id: str | None = None
         self._tls_context: Any = None
+        # the live client while connected, and the topics subscribed on it
+        self._client: Any = None
+        self._subscribed: set[str] = set()
+        self._subscription_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -139,13 +149,14 @@ class MqttAdapter(AdapterBase):
             await self._publish_status(False, "aiomqtt not installed", code="libNotInstalled", params={"lib": "aiomqtt"})
             return
 
+        # A repeated connect() replaces the running session instead of opening a second one.
+        await self._stop_connection()
+
         self._cfg = MqttAdapterConfig(**self._config)
 
-        # Derive stable, non-empty client IDs from the instance UUID so that brokers
+        # Derive a stable, non-empty client ID from the instance UUID so that brokers
         # with allow_zero_length_clientid false (e.g. Mosquitto, HiveMQ) accept us.
-        base_id = self._cfg.client_id or f"obs-mqtt-{self._instance_id.hex[:8]}"
-        self._pub_client_id = f"{base_id}-pub"
-        self._sub_client_id = f"{base_id}-sub"
+        self._client_id = self._cfg.client_id or f"obs-mqtt-{self._instance_id.hex[:8]}"
 
         self._tls_context = None
         if self._cfg.tls:
@@ -157,7 +168,7 @@ class MqttAdapter(AdapterBase):
                 ctx.verify_mode = ssl.CERT_NONE
             self._tls_context = ctx
 
-        self._pub_task = asyncio.create_task(self._publisher_loop(), name="mqtt-adapter-pub")
+        self._conn_task = asyncio.create_task(self._connection_loop(), name="mqtt-adapter")
         await self._publish_status(
             False,
             f"Connecting to {self._cfg.host}:{self._cfg.port}...",
@@ -167,17 +178,19 @@ class MqttAdapter(AdapterBase):
         logger.info("MQTT adapter started → %s:%d", self._cfg.host, self._cfg.port)
 
     async def disconnect(self) -> None:
-        for task in (self._pub_task, self._sub_task):
-            if task:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        self._pub_task = None
-        self._sub_task = None
+        await self._stop_connection()
         self._topic_map.clear()
         await self._publish_status(False, "Disconnected", code="disconnected")
+
+    async def _stop_connection(self) -> None:
+        task, self._conn_task = self._conn_task, None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     # ------------------------------------------------------------------
     # Bindings
@@ -205,52 +218,100 @@ class MqttAdapter(AdapterBase):
             list(self._topic_map.keys()),
         )
 
-        # Restart subscriber with updated topics
-        if self._sub_task:
-            self._sub_task.cancel()
+        # Adjust the subscriptions on the existing connection; when none is up, the
+        # connection loop subscribes the current topics once it (re)connects.
+        client = self._client
+        if client is not None:
             try:
-                await self._sub_task
+                await self._sync_subscriptions(client)
             except asyncio.CancelledError:
-                pass
-            self._sub_task = None
+                raise
+            except Exception:
+                logger.exception("MQTT adapter: updating subscriptions failed — retried on reconnect")
 
-        if self._topic_map:
-            self._sub_task = asyncio.create_task(self._subscriber_loop(), name="mqtt-adapter-sub")
+    async def _sync_subscriptions(self, client: Any) -> None:
+        """Subscribe new topics and unsubscribe dropped ones on ``client``."""
+        async with self._subscription_lock:
+            wanted = set(self._topic_map)
+            for topic in sorted(self._subscribed - wanted):
+                await client.unsubscribe(topic)
+                self._subscribed.discard(topic)
+                logger.info("MQTT adapter unsubscribed: %s", topic)
+            for topic in sorted(wanted - self._subscribed):
+                await client.subscribe(topic)
+                self._subscribed.add(topic)
+                logger.info("MQTT adapter subscribed: %s", topic)
 
     # ------------------------------------------------------------------
-    # Subscriber loop
+    # Connection loop — one client for publish and subscribe (#1265)
     # ------------------------------------------------------------------
 
-    async def _subscriber_loop(self) -> None:
+    async def _connection_loop(self) -> None:
         import aiomqtt
 
         cfg = self._cfg
         while True:
             try:
                 logger.info(
-                    "MQTT adapter subscriber connecting → %s:%d user=%s",
+                    "MQTT adapter connecting → %s:%d user=%s client_id=%s",
                     cfg.host,
                     cfg.port,
                     cfg.username,
+                    self._client_id,
                 )
                 async with aiomqtt.Client(
                     hostname=cfg.host,
                     port=cfg.port,
                     username=cfg.username,
                     password=cfg.password,
-                    identifier=self._sub_client_id,
+                    identifier=self._client_id,
                     tls_context=self._tls_context,
                 ) as client:
-                    for topic in self._topic_map:
-                        await client.subscribe(topic)
-                        logger.info("MQTT adapter subscribed: %s", topic)
-                    async for message in client.messages:
-                        await self._on_message(str(message.topic), message.payload)
+                    try:
+                        self._client = client
+                        await self._sync_subscriptions(client)
+                        await self._publish_status(
+                            True,
+                            f"Connected to {cfg.host}:{cfg.port}",
+                            code="connectedTo",
+                            params={"host": cfg.host, "port": cfg.port},
+                        )
+                        logger.info("MQTT adapter connected")
+                        # Either worker failing ends the session; the TaskGroup cancels
+                        # and awaits the other before the client is closed.
+                        async with asyncio.TaskGroup() as workers:
+                            workers.create_task(self._publish_worker(client), name="mqtt-adapter-pub")
+                            workers.create_task(self._receive_worker(client), name="mqtt-adapter-sub")
+                    finally:
+                        self._client = None
+                        self._subscribed.clear()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("MQTT adapter subscriber error, reconnecting in 5 s")
+                logger.exception("MQTT adapter connection error, reconnecting in 5 s")
+                await self._publish_status(
+                    False,
+                    f"Reconnecting to {cfg.host}:{cfg.port}...",
+                    code="reconnecting",
+                    params={"host": cfg.host, "port": cfg.port},
+                )
                 await asyncio.sleep(5)
+
+    async def _publish_worker(self, client: Any) -> None:
+        while True:
+            if self._pending_publish is None:
+                self._pending_publish = await self._publish_queue.get()
+            topic, payload, retain = self._pending_publish
+            await client.publish(topic, payload, retain=retain)
+            # only a completed publish is dropped; a failed one is retried after reconnect
+            self._pending_publish = None
+            logger.info("MQTT adapter → %s retain=%s", topic, retain)
+
+    async def _receive_worker(self, client: Any) -> None:
+        # Iterating also detects a lost connection while there is nothing to publish.
+        async for message in client.messages:
+            await self._on_message(str(message.topic), message.payload)
+        raise ConnectionError("MQTT message stream ended")
 
     async def _on_message(self, topic: str, payload: bytes) -> None:
         entries = self._topic_map.get(topic)
@@ -313,53 +374,6 @@ class MqttAdapter(AdapterBase):
                     binding_id=binding.id,
                 ),
             )
-
-    # ------------------------------------------------------------------
-    # Publisher loop
-    # ------------------------------------------------------------------
-
-    async def _publisher_loop(self) -> None:
-        import aiomqtt
-
-        cfg = self._cfg
-        while True:
-            try:
-                logger.info(
-                    "MQTT adapter publisher connecting → %s:%d user=%s",
-                    cfg.host,
-                    cfg.port,
-                    cfg.username,
-                )
-                async with aiomqtt.Client(
-                    hostname=cfg.host,
-                    port=cfg.port,
-                    username=cfg.username,
-                    password=cfg.password,
-                    identifier=self._pub_client_id,
-                    tls_context=self._tls_context,
-                ) as client:
-                    await self._publish_status(
-                        True,
-                        f"Connected to {cfg.host}:{cfg.port}",
-                        code="connectedTo",
-                        params={"host": cfg.host, "port": cfg.port},
-                    )
-                    logger.info("MQTT adapter publisher connected")
-                    while True:
-                        topic, payload, retain = await self._publish_queue.get()
-                        await client.publish(topic, payload, retain=retain)
-                        logger.info("MQTT adapter → %s retain=%s", topic, retain)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("MQTT adapter publisher error, reconnecting in 5 s")
-                await self._publish_status(
-                    False,
-                    f"Reconnecting to {cfg.host}:{cfg.port}...",
-                    code="reconnecting",
-                    params={"host": cfg.host, "port": cfg.port},
-                )
-                await asyncio.sleep(5)
 
     # ------------------------------------------------------------------
     # Read / Write
