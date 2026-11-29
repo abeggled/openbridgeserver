@@ -4972,6 +4972,10 @@ class LogicManager:
                         pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
                         outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
                         _merge_worker_state(base_hyst, execution_hyst, hyst)
+                        # The worker snapshot is discarded from here on. Point the
+                        # executor at the live state, or the deferred Memory commit
+                        # below would land in that snapshot and be lost (#1263).
+                        executor.hysteresis_state = hyst
                 finally:
                     self._prune_graph_executor_lock(graph_id)
             else:
