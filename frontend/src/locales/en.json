@@ -629,6 +629,7 @@
       "dpRSend": "Write red",
       "dpRStatus": "Read red (status, optional)",
       "dpSwitchSend": "Write on/off",
+      "dpSwitchSendOptional": "Also write on/off (optional)",
       "dpSwitchStatus": "Read on/off (status, optional)",
       "dpTwSend": "Write colour temperature (DPT 7.600 = Kelvin)",
       "dpTwStatus": "Read colour temperature (status, optional)",
@@ -637,7 +638,13 @@
       "labelPlaceholder": "e.g. Living room",
       "rgb": "RGB (0–255 each)",
       "showStateText": "Show on/off label",
+      "stateOff": "OFF",
+      "stateOn": "ON",
       "switch": "Switch (BOOLEAN)",
+      "switchMode": "Switch on/off via",
+      "switchModeChannels": "Colour channels (off = 0, on = last colour)",
+      "switchModeChannelsHint": "For gateways (e.g. KNX-DALI) whose colour channels switch back on whenever a value is written. Off writes 0 to every colour channel, on restores the last colour. The on/off state is derived from the colour channels.",
+      "switchModeSwitch": "Switching object (on/off)",
       "title": "Light",
       "type": "Type",
       "typeDimm": "On/Off + Dim",
@@ -646,7 +653,8 @@
       "typeRgbw": "On/Off + Dim + RGBW",
       "typeTw": "On/Off + Dim + Tunable White",
       "warmK": "Warm (K)",
-      "white": "White channel (0–255)"
+      "white": "White channel (0–255)",
+      "whiteShort": "White"
     },
     "link": {
       "activeIndicator": "Highlight active page",
