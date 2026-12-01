@@ -32,7 +32,7 @@ from pydantic import BaseModel
 from starlette.websockets import WebSocketDisconnect
 
 from obs.adapters import registry as adapter_registry
-from obs.adapters.go2rtc_base import StreamSourceAdapter, StreamSourceError
+from obs.adapters.go2rtc.adapter import Go2rtcAdapter, StreamSourceError
 from obs.api.auth import decode_token
 from obs.api.v1.camera import _camera_auth, _ensure_camera_editor_preview_access, _ensure_camera_page_access
 from obs.db.database import Database, get_db
@@ -68,6 +68,13 @@ class CameraOut(BaseModel):
     streams: list[StreamOut]
 
 
+class CameraListOut(BaseModel):
+    # True: mehrere Streams je Kamera (Frigate), das Widget fragt erst die Kamera ab.
+    # False: jeder Stream ist eine eigene „Kamera“ (eigenständiges go2rtc).
+    grouped: bool
+    cameras: list[CameraOut]
+
+
 class StreamInfoOut(BaseModel):
     mse_mode: Literal["direct", "proxy"]
     mse_direct_url: str | None
@@ -76,9 +83,9 @@ class StreamInfoOut(BaseModel):
 # ── Hilfsfunktionen ────────────────────────────────────────────────────────────
 
 
-def _get_source(instance_id: str) -> StreamSourceAdapter:
+def _get_source(instance_id: str) -> Go2rtcAdapter:
     instance = adapter_registry.get_instance_by_id(instance_id)
-    if not isinstance(instance, StreamSourceAdapter):
+    if not isinstance(instance, Go2rtcAdapter):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kamera-Server nicht gefunden")
     return instance
 
@@ -119,7 +126,7 @@ def page_config_contains_stream(page_config: Any, instance_id: str, src: str) ->
 
 async def _ensure_stream_scope(
     db: Database,
-    source: StreamSourceAdapter,
+    source: Go2rtcAdapter,
     instance_id: str,
     src: str,
     *,
@@ -148,19 +155,22 @@ async def _ensure_stream_scope(
 # ── HTTP-Endpunkte ─────────────────────────────────────────────────────────────
 
 
-@router.get("/{instance_id}/cameras", response_model=list[CameraOut])
+@router.get("/{instance_id}/cameras", response_model=CameraListOut)
 async def list_cameras(
     instance_id: str,
     _user: str | None = Depends(_camera_auth),
     db: Database = Depends(get_db),
-) -> list[CameraOut]:
+) -> CameraListOut:
     await _ensure_camera_editor_preview_access(db, _user)
     source = _get_source(instance_id)
     try:
         cameras = await source.list_cameras(force=True)
     except (httpx.HTTPError, StreamSourceError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Kamera-Server nicht erreichbar") from exc
-    return [CameraOut(name=c.name, streams=[StreamOut(label=s.label, src=s.src) for s in c.streams]) for c in cameras]
+    return CameraListOut(
+        grouped=source.groups_cameras,
+        cameras=[CameraOut(name=c.name, streams=[StreamOut(label=s.label, src=s.src) for s in c.streams]) for c in cameras],
+    )
 
 
 @router.get("/{instance_id}/snapshot")

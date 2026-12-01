@@ -97,13 +97,10 @@ const showRefresh    = computed(() => streamType.value === 'snapshot')
 const instances      = ref<AdapterInstanceSummary[]>([])
 const instancesLoaded = ref(false)
 const cameras        = ref<StreamSourceCamera[]>([])
+const groupsCameras  = ref(false)
 const camerasLoading = ref(false)
 const camerasError   = ref(false)
 
-// Frigate gruppiert Haupt-/Substream je Kamera; bei go2rtc ist jeder Stream eine „Kamera“.
-const groupsCameras = computed(() =>
-  instances.value.find(i => i.id === streamInstanceId.value)?.adapter_type === 'FRIGATE',
-)
 const streamOptions = computed(() =>
   groupsCameras.value
     ? cameras.value.find(c => c.name === streamCamera.value)?.streams ?? []
@@ -123,11 +120,15 @@ async function loadInstances() {
 
 async function loadCameras() {
   cameras.value = []
+  groupsCameras.value = false
   camerasError.value = false
   if (!streamInstanceId.value) return
   camerasLoading.value = true
   try {
-    cameras.value = await cameraStreams.cameras(streamInstanceId.value)
+    // Frigate gruppiert Haupt-/Substream je Kamera; bei go2rtc ist jeder Stream eine „Kamera“.
+    const list = await cameraStreams.cameras(streamInstanceId.value)
+    cameras.value = list.cameras
+    groupsCameras.value = list.grouped
   } catch {
     camerasError.value = true
   } finally {

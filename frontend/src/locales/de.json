@@ -620,7 +620,7 @@
       "sourceStreamServer": "Kamera-Server (go2rtc / Frigate)",
       "streamInstance": "Kamera-Server",
       "choose": "– bitte wählen –",
-      "noStreamInstances": "Keine Kamera-Server angelegt. Lege unter Adapter eine Instanz vom Typ GO2RTC oder FRIGATE an.",
+      "noStreamInstances": "Keine Kamera-Server angelegt. Lege unter Adapter eine Instanz vom Typ GO2RTC an (Server-Typ go2rtc oder Frigate).",
       "loadingCameras": "Kameras werden geladen …",
       "camerasUnavailable": "Kameraliste nicht abrufbar – ist der Kamera-Server erreichbar?",
       "camera": "Kamera",

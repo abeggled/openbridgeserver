@@ -23,18 +23,26 @@ vi.mock('@/stores/visu', () => ({
 import KameraConfig from './Config.vue'
 
 const INSTANCES = [
-  { id: 'fr', adapter_type: 'FRIGATE', name: 'Frigate', running: true, connected: true },
+  { id: 'fr', adapter_type: 'GO2RTC', name: 'Frigate', running: true, connected: true },
   { id: 'g2', adapter_type: 'GO2RTC', name: 'go2rtc', running: true, connected: true },
   { id: 'knx', adapter_type: 'KNX', name: 'KNX', running: true, connected: true },
 ]
-const FRIGATE_CAMERAS = [
-  { name: 'hof', streams: [{ label: 'cam_hof', src: 'cam_hof' }, { label: 'cam_hof_sub', src: 'cam_hof_sub' }] },
-  { name: 'nord', streams: [{ label: 'Main', src: 'n_main' }, { label: 'Sub', src: 'n_sub' }] },
-]
-const GO2RTC_CAMERAS = [
-  { name: 'a', streams: [{ label: 'a', src: 'a' }] },
-  { name: 'b', streams: [{ label: 'b', src: 'b' }] },
-]
+// Beide Instanzen sind vom Typ GO2RTC; ob die Kameras gruppiert sind (Server-Typ Frigate),
+// meldet erst die Kameraliste.
+const FRIGATE_CAMERAS = {
+  grouped: true,
+  cameras: [
+    { name: 'hof', streams: [{ label: 'cam_hof', src: 'cam_hof' }, { label: 'cam_hof_sub', src: 'cam_hof_sub' }] },
+    { name: 'nord', streams: [{ label: 'Main', src: 'n_main' }, { label: 'Sub', src: 'n_sub' }] },
+  ],
+}
+const GO2RTC_CAMERAS = {
+  grouped: false,
+  cameras: [
+    { name: 'a', streams: [{ label: 'a', src: 'a' }] },
+    { name: 'b', streams: [{ label: 'b', src: 'b' }] },
+  ],
+}
 
 const wrappers: VueWrapper[] = []
 

@@ -742,8 +742,8 @@ export const adapters = {
 
 // ── Kamera-Streams (go2rtc / Frigate, #1479) ──────────────────────────────────
 
-/** Adapter-Typen, die Kamera-Streams liefern. */
-export const STREAM_SOURCE_TYPES = ['GO2RTC', 'FRIGATE']
+/** Adapter-Typen, die Kamera-Streams liefern (go2rtc, Frigate als Server-Typ darin). */
+export const STREAM_SOURCE_TYPES = ['GO2RTC']
 
 export interface StreamSourceStream {
   label: string
@@ -753,6 +753,12 @@ export interface StreamSourceStream {
 export interface StreamSourceCamera {
   name: string
   streams: StreamSourceStream[]
+}
+
+export interface StreamSourceCameraList {
+  /** true: mehrere Streams je Kamera (Frigate); false: jeder Stream ist eine eigene „Kamera“. */
+  grouped: boolean
+  cameras: StreamSourceCamera[]
 }
 
 export interface StreamInfo {
@@ -777,7 +783,7 @@ export function streamScopeParams(scope: StreamScope): URLSearchParams {
 
 export const cameraStreams = {
   cameras: (instanceId: string) =>
-    request<StreamSourceCamera[]>(`/camera/streams/${encodeURIComponent(instanceId)}/cameras`),
+    request<StreamSourceCameraList>(`/camera/streams/${encodeURIComponent(instanceId)}/cameras`),
 
   streamInfo: (instanceId: string, src: string, scope: StreamScope) => {
     const p = streamScopeParams(scope)

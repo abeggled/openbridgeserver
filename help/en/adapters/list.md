@@ -194,10 +194,12 @@ change the value sent, never which action runs.
 
 ## Camera servers: go2rtc and Frigate {#adapters-camera-servers}
 
-The `GO2RTC` and `FRIGATE` adapters provide live camera streams for the Visu
-[camera widget](../visu/widgets#widget-kamera). Both speak the same protocol: Frigate ships go2rtc
-and passes its streams through. The adapters have no bindings; they give the widget the list of
-cameras and streams and broker the connection setup.
+The `GO2RTC` adapter provides live camera streams for the Visu
+[camera widget](../visu/widgets#widget-kamera), from a standalone go2rtc instance or from Frigate.
+Both speak the same protocol: Frigate ships go2rtc and passes its streams through. The
+**Server type** says which of the two it is. The adapter has no bindings; it gives the widget the
+list of cameras and streams and brokers the connection setup. The credentials stay on the OBS
+server and never reach the browser.
 
 **Video does not flow through OBS.** With WebRTC only the signalling (a few kB while connecting)
 passes through OBS; the video goes straight from the camera server to the browser. MSE, the
@@ -209,13 +211,16 @@ fallback when WebRTC cannot get through, depends on **MSE transport**:
 - **proxy** — OBS relays the stream. For access from outside, an HTTPS Visu or a camera server
   with login. Costs the stream's bandwidth (typically 1–3 Mbit/s) per viewer and stream.
 
-### go2rtc {#adapters-go2rtc}
+If **Port** is left empty, the server type's default applies: 1984 for go2rtc, 5000 for
+Frigate.
+
+### Server type go2rtc {#adapters-go2rtc}
 
 For a standalone go2rtc instance: **Host**, **Port** (default 1984) and, if go2rtc sets
 `api.username`/`api.password`, the same credentials. Every stream of the go2rtc configuration is
 offered in the widget; tile and full-screen stream are chosen freely.
 
-### Frigate {#adapters-frigate}
+### Server type Frigate {#adapters-frigate}
 
 - **Port 5000** — Frigate's internal API without login. Leave the username empty.
 - **Port 8971** — with login, usually with **SSL/TLS**. Enter user and password of a Frigate user;
@@ -223,6 +228,10 @@ offered in the widget; tile and full-screen stream are chosen freely.
 
 The widget offers Frigate's cameras and proposes the sub stream for the tile and the main stream
 for full screen (from the camera's `live.streams` in Frigate).
+
+Frigate publishes events, occupancy, PTZ and switches such as detection or recording via MQTT
+(e.g. `frigate/<camera>/person`, `frigate/<camera>/ptz`, `frigate/<camera>/detect/set`). Bind
+those to objects with the MQTT adapter, not through this adapter.
 
 ### Setting up WebRTC on the LAN
 

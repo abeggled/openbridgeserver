@@ -15,8 +15,7 @@ import websockets
 from fastapi import HTTPException
 
 from obs.adapters import registry as adapter_registry
-from obs.adapters.go2rtc.adapter import Go2rtcAdapter
-from obs.adapters.go2rtc_base import CameraInfo, StreamInfo, StreamSourceError
+from obs.adapters.go2rtc.adapter import CameraInfo, Go2rtcAdapter, StreamInfo, StreamSourceError
 from obs.api.auth import create_access_token
 from obs.api.v1 import camera_streams as api
 from obs.db.database import Database
@@ -197,7 +196,11 @@ async def test_list_cameras(db: Database, source: Go2rtcAdapter, monkeypatch: py
 
     monkeypatch.setattr(source, "_fetch_cameras", fetch)
     result = await api.list_cameras(INSTANCE, _user="admin", db=db)
-    assert [c.model_dump() for c in result] == [{"name": "hof", "streams": [{"label": "Sub", "src": SRC}]}]
+    assert result.model_dump() == {"grouped": False, "cameras": [{"name": "hof", "streams": [{"label": "Sub", "src": SRC}]}]}
+
+    source.cfg.server_type = "frigate"
+    assert (await api.list_cameras(INSTANCE, _user="admin", db=db)).grouped is True
+    source.cfg.server_type = "go2rtc"
 
     async def down() -> list[CameraInfo]:
         raise httpx.ConnectError("refused")
@@ -486,8 +489,8 @@ async def test_relay_does_not_log_normal_close(caplog: pytest.LogCaptureFixture)
 # ── Passwort-Redaktion der Instanz-Konfiguration ───────────────────────────────
 
 
-@pytest.mark.parametrize("adapter_type", ["GO2RTC", "FRIGATE"])
-def test_stream_source_password_is_redacted_for_non_admins_and_restored(adapter_type: str) -> None:
+def test_stream_source_password_is_redacted_for_non_admins_and_restored() -> None:
+    adapter_type = "GO2RTC"
     from obs.api.v1 import adapters as adapters_api
     from obs.api.v1.redaction import REDACTED
 

@@ -90,13 +90,12 @@ describe('BindingForm', () => {
 })
 
 describe('BindingForm — camera stream sources (#1479)', () => {
-  it('never offers GO2RTC or FRIGATE instances', async () => {
+  it('never offers GO2RTC instances (go2rtc or Frigate)', async () => {
     const instances = {
       listInstances: vi.fn().mockResolvedValue({
         data: [
           { id: 'mqtt-inst-1', name: 'MQTT Test', adapter_type: 'MQTT' },
           { id: 'g2', name: 'go2rtc', adapter_type: 'GO2RTC' },
-          { id: 'fr', name: 'Frigate', adapter_type: 'FRIGATE' },
         ],
       }),
     }

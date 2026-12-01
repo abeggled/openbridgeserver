@@ -669,7 +669,7 @@ const groupedDpts = computed(() => {
 })
 
 // Camera stream sources (#1479) feed the Visu camera widget and have no bindings.
-const NO_BINDING_TYPES = ['GO2RTC', 'FRIGATE']
+const NO_BINDING_TYPES = ['GO2RTC']
 
 const groupedInstances = computed(() => {
   const groups = {}

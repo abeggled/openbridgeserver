@@ -211,10 +211,13 @@ Verknüpfung verändern nur den gesendeten Wert, nie die Auswahl der Aktion.
 
 ## Kamera-Server: go2rtc und Frigate {#adapters-camera-servers}
 
-Die Adapter `GO2RTC` und `FRIGATE` liefern Kamera-Livestreams für das
-[Kamera-Widget](../visu/widgets#widget-kamera) der Visu. Beide sprechen dasselbe Protokoll:
-Frigate bringt go2rtc mit und reicht dessen Streams durch. Die Adapter haben keine Bindings; sie
-stellen dem Widget die Kamera- und Streamliste bereit und vermitteln den Verbindungsaufbau.
+Der Adapter `GO2RTC` liefert Kamera-Livestreams für das
+[Kamera-Widget](../visu/widgets#widget-kamera) der Visu, von einer eigenständigen go2rtc-Instanz
+oder von Frigate. Beide sprechen dasselbe Protokoll: Frigate bringt go2rtc mit und reicht dessen
+Streams durch. Welcher von beiden es ist, legt der **Server-Typ** fest. Der Adapter hat keine
+Bindings; er stellt dem Widget die Kamera- und Streamliste bereit und vermittelt den
+Verbindungsaufbau. Die Zugangsdaten bleiben dabei auf dem OBS-Server und gelangen nie zum
+Browser.
 
 **Videodaten laufen nicht durch OBS.** Bei WebRTC geht nur die Signalisierung (wenige kB beim
 Verbindungsaufbau) über OBS, das Video fließt direkt vom Kamera-Server zum Browser. MSE, der
@@ -227,14 +230,16 @@ Rückfall, wenn WebRTC nicht durchkommt, läuft je nach **MSE-Übertragung**:
   Kamera-Server mit Anmeldung. Kostet pro Betrachter und Stream die Bandbreite des Streams
   (typisch 1–3 Mbit/s).
 
-### go2rtc {#adapters-go2rtc}
+Bleibt **Port** leer, gilt der Standard des Server-Typs: 1984 für go2rtc, 5000 für Frigate.
+
+### Server-Typ go2rtc {#adapters-go2rtc}
 
 Für eine eigenständige go2rtc-Instanz: **Host**, **Port** (Standard 1984) und, falls in go2rtc
 `api.username`/`api.password` gesetzt sind, dieselben Zugangsdaten. Jeder Stream aus der
 go2rtc-Konfiguration erscheint im Widget als eigene Auswahl; Kachel- und Vollbild-Stream wählt
 man frei.
 
-### Frigate {#adapters-frigate}
+### Server-Typ Frigate {#adapters-frigate}
 
 - **Port 5000** — die interne API von Frigate ohne Anmeldung. Benutzername leer lassen.
 - **Port 8971** — mit Anmeldung, meist mit **SSL/TLS**. Benutzer und Passwort eines
@@ -243,6 +248,10 @@ man frei.
 
 Das Widget bietet die Kameras aus Frigate an und schlägt Substream für die Kachel und
 Hauptstream für das Vollbild vor (aus `live.streams` der Kamera in Frigate).
+
+Ereignisse, Belegung, PTZ und Schalter wie Erkennung oder Aufnahme veröffentlicht Frigate per
+MQTT (z. B. `frigate/<kamera>/person`, `frigate/<kamera>/ptz`, `frigate/<kamera>/detect/set`).
+Diese bindet man mit dem MQTT-Adapter an Objekte, nicht über diesen Adapter.
 
 ### WebRTC im LAN einrichten
 
