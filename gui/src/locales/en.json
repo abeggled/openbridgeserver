@@ -1294,44 +1294,18 @@
           "title": "Reset delay (ms)"
         }
       },
-      "FRIGATE": {
-        "host": {
-          "title": "Host",
-          "description": "Hostname or IP address of the Frigate server"
-        },
-        "port": {
-          "title": "Port",
-          "description": "5000 = internal API without login, 8971 = with login (usually HTTPS)"
-        },
-        "ssl": {
-          "title": "Use SSL/TLS",
-          "description": "Connect via HTTPS/WSS instead of HTTP/WS"
-        },
-        "verify_tls": {
-          "title": "Verify certificate",
-          "description": "Turn off for self-signed certificates"
-        },
-        "username": {
-          "title": "Username",
-          "description": "Port 8971 only: Frigate user to log in with"
-        },
-        "password": {
-          "title": "Password",
-          "description": "Password for the username"
-        },
-        "mse_mode": {
-          "title": "MSE transport",
-          "description": "direct: the browser fetches the MSE stream itself (no load on OBS; only without login and without an HTTPS Visu). proxy: OBS relays the stream (remote access, HTTPS Visu or login). WebRTC media always flow directly."
-        }
-      },
       "GO2RTC": {
+        "server_type": {
+          "title": "Server type",
+          "description": "go2rtc: standalone go2rtc instance, every stream is its own choice. frigate: Frigate NVR, the widget offers its cameras with main and sub stream."
+        },
         "host": {
           "title": "Host",
-          "description": "Hostname or IP address of the go2rtc server"
+          "description": "Hostname or IP address of the go2rtc or Frigate server"
         },
         "port": {
           "title": "Port",
-          "description": "go2rtc API port (default 1984)"
+          "description": "Empty = default of the server type: go2rtc 1984, Frigate 5000 (internal API without login). Frigate with login: 8971, usually with SSL/TLS."
         },
         "ssl": {
           "title": "Use SSL/TLS",
@@ -1343,7 +1317,7 @@
         },
         "username": {
           "title": "Username",
-          "description": "Optional: api.username from the go2rtc configuration"
+          "description": "Optional. go2rtc: api.username from the go2rtc configuration. Frigate: user for the login on port 8971."
         },
         "password": {
           "title": "Password",

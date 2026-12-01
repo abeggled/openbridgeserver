@@ -40,7 +40,6 @@ MAIN_PY = Path(__file__).resolve().parents[2] / "obs" / "main.py"
 EXPECTED_USER_BINDING_DELEGATION = {
     "ANWESENHEITSSIMULATION": True,
     # Camera stream sources have no bindings in phase 1 of #1479.
-    "FRIGATE": False,
     "GO2RTC": False,
     "HOME_ASSISTANT": False,
     "IOBROKER": True,

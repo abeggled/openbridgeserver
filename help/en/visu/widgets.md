@@ -14,7 +14,7 @@ The **Camera** widget ("Kamera") shows a camera picture. **Source** offers two k
 - **Camera URL** — an MJPEG stream, a JPEG still image with a refresh interval or an HLS stream
   (`.m3u8`) straight from the camera, optionally through the OBS proxy.
 - **Camera server (go2rtc / Frigate)** — a live stream from an instance of the
-  [GO2RTC or FRIGATE](../adapters/list#adapters-camera-servers) adapters. This also shows RTSP
+  [GO2RTC](../adapters/list#adapters-camera-servers) adapter (go2rtc or Frigate). This also shows RTSP
   cameras a browser cannot play by itself.
 
 ### HLS streams

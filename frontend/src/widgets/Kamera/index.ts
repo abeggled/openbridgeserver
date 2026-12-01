@@ -13,7 +13,7 @@ WidgetRegistry.register({
   configComponent: Config,
   defaultConfig: {
     label: '',
-    // 'url' = Kamera-URL (MJPEG/Snapshot/HLS), 'go2rtc' = Kamera-Server GO2RTC/FRIGATE (#1479)
+    // 'url' = Kamera-URL (MJPEG/Snapshot/HLS), 'go2rtc' = Kamera-Server, Adapter GO2RTC (go2rtc oder Frigate, #1479)
     source: 'url',
     streamInstanceId: '',
     streamCamera: '',

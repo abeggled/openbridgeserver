@@ -1,4 +1,4 @@
-"""GO2RTC- und FRIGATE-Adapter (#1479): Endpunkte, Streamliste, Anmeldung, Status."""
+"""GO2RTC-Adapter mit den Server-Typen go2rtc und Frigate (#1479): Endpunkte, Streamliste, Anmeldung, Status."""
 
 from __future__ import annotations
 
@@ -11,10 +11,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import obs.adapters.go2rtc_base as base_module
-from obs.adapters.frigate.adapter import FrigateAdapter
-from obs.adapters.go2rtc.adapter import Go2rtcAdapter
-from obs.adapters.go2rtc_base import CameraInfo, StreamInfo, StreamSourceError
+import obs.adapters.go2rtc.adapter as base_module
+from obs.adapters.go2rtc.adapter import CameraInfo, Go2rtcAdapter, StreamInfo, StreamSourceError
 
 FRIGATE_CONFIG = {
     "cameras": {
@@ -53,7 +51,10 @@ def _use_transport(adapter: Any, handler: Any) -> list[httpx.Request]:
 
 def test_go2rtc_endpoints_and_defaults() -> None:
     adapter = Go2rtcAdapter(Bus(), {"host": " cams.lan "})
-    assert adapter.cfg.port == 1984
+    assert adapter.cfg.server_type == "go2rtc"
+    assert adapter.cfg.port is None
+    assert adapter.cfg.effective_port == 1984
+    assert adapter.groups_cameras is False
     assert adapter.http_base == "http://cams.lan:1984"
     assert adapter.ws_url("webrtc", "a b") == "ws://cams.lan:1984/api/ws?src=a+b"
     assert adapter.ws_url("mse", "x") == "ws://cams.lan:1984/api/ws?src=x"
@@ -63,12 +64,24 @@ def test_go2rtc_endpoints_and_defaults() -> None:
 
 
 def test_frigate_endpoints_ssl_and_ipv6() -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "fd00::5", "port": 8971, "ssl": True})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "fd00::5", "port": 8971, "ssl": True})
     assert adapter.http_base == "https://[fd00::5]:8971"
     assert adapter.ws_url("webrtc", "c") == "wss://[fd00::5]:8971/live/webrtc/api/ws?src=c"
     assert adapter.ws_url("mse", "c") == "wss://[fd00::5]:8971/live/mse/api/ws?src=c"
     assert adapter.snapshot_request("hof", "cam_hof", 200) == ("/api/hof/latest.jpg", {"h": 200})
-    assert FrigateAdapter(Bus(), {"host": "f"}).cfg.port == 5000
+    assert adapter.groups_cameras is True
+    assert Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f"}).cfg.effective_port == 5000
+
+
+def test_explicit_port_wins_over_server_type_default() -> None:
+    assert Go2rtcAdapter(Bus(), {"host": "g", "port": 11984}).http_base == "http://g:11984"
+    assert Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f", "port": 8971}).cfg.effective_port == 8971
+
+
+@pytest.mark.parametrize("config", [{"server_type": "unifi"}, {"port": 0}, {"port": 70000}])
+def test_config_rejects_unknown_server_type_and_bad_port(config: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        Go2rtcAdapter(Bus(), {"host": "h", **config})
 
 
 def test_ssl_context_verify_toggle() -> None:
@@ -112,7 +125,7 @@ async def test_request_maps_errors() -> None:
 
 
 async def test_frigate_login_cookie_and_relogin_on_401() -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "f", "username": "u", "password": "p"})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f", "username": "u", "password": "p"})
     logins: list[dict] = []
     tokens = iter(["t1", "t2"])
 
@@ -135,7 +148,7 @@ async def test_frigate_login_cookie_and_relogin_on_401() -> None:
 
 
 async def test_frigate_without_user_does_not_login_or_retry() -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "f"})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f"})
     seen = _use_transport(adapter, lambda r: httpx.Response(401))
     assert await adapter.auth_headers() == {}
     with pytest.raises(StreamSourceError):
@@ -148,7 +161,7 @@ async def test_frigate_without_user_does_not_login_or_retry() -> None:
     [httpx.Response(401), httpx.Response(200)],  # abgelehnt bzw. ohne Cookie
 )
 async def test_frigate_login_failure(response: httpx.Response) -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "f", "username": "u"})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f", "username": "u"})
     _use_transport(adapter, lambda r: response)
     with pytest.raises(StreamSourceError, match="login failed"):
         await adapter.auth_headers()
@@ -158,7 +171,7 @@ async def test_frigate_login_failure(response: httpx.Response) -> None:
 
 
 async def test_frigate_cameras_from_config() -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "f"})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f"})
     _use_transport(adapter, lambda r: httpx.Response(200, json=FRIGATE_CONFIG))
     cameras = await adapter.list_cameras()
     assert cameras == [
@@ -178,7 +191,7 @@ async def test_frigate_cameras_from_config() -> None:
     ],
 )
 async def test_frigate_cameras_tolerate_odd_config(payload: Any) -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "f"})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f"})
     _use_transport(adapter, lambda r: httpx.Response(200, json=payload))
     assert await adapter.list_cameras() == []
 
@@ -209,7 +222,7 @@ async def test_camera_cache_and_force(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_fetch_snapshot() -> None:
-    adapter = FrigateAdapter(Bus(), {"host": "f"})
+    adapter = Go2rtcAdapter(Bus(), {"server_type": "frigate", "host": "f"})
     adapter._cameras = [CameraInfo("hof", (StreamInfo("Sub", "cam_hof_sub"),))]
     adapter._cameras_at = 1e12  # Cache gilt
 
@@ -278,7 +291,7 @@ async def test_health_handles_transport_errors() -> None:
 
 async def test_connect_starts_loop_and_disconnect_stops_it(monkeypatch: pytest.MonkeyPatch) -> None:
     bus = Bus()
-    adapter = FrigateAdapter(bus, {"host": "f"})
+    adapter = Go2rtcAdapter(bus, {"server_type": "frigate", "host": "f"})
     _use_transport(adapter, lambda r: httpx.Response(200, json={}))
     sleeps: list[float] = []
 

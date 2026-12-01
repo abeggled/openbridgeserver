@@ -335,6 +335,29 @@ describe('WebRTC', () => {
     expect(events.map(e => e.type === 'mode' && e.mode)).toEqual(['webrtc', 'mse'])
   })
 
+  it('a fallback after a received track clears that stream from the video', async () => {
+    void makePlayer(['webrtc', 'mse'], { webrtcTimeoutMs: 1000 }).start()
+    await flush()
+    lastPC().ontrack?.({ track: new FakeTrack('video') })
+    expect(video.srcObject).toBeInstanceOf(FakeStream)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(events[events.length - 1]).toEqual({ type: 'mode', mode: 'mse' })
+    expect(video.srcObject).toBeNull()
+    expect(video.src).toBe('blob:ms')
+  })
+
+  it('cleanup leaves a video source it did not set alone', async () => {
+    const foreign = new FakeStream()
+    const player = makePlayer(['webrtc'], { webrtcTimeoutMs: 1000 })
+    void player.start()
+    await flush()
+    lastPC().ontrack?.({ track: new FakeTrack('video') })
+    video.srcObject = foreign
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(events[events.length - 1]).toEqual({ type: 'failed' })
+    expect(video.srcObject).toBe(foreign)
+  })
+
   it('times out and falls back', async () => {
     void makePlayer(['webrtc', 'mse'], { webrtcTimeoutMs: 1000 }).start()
     await flush()
