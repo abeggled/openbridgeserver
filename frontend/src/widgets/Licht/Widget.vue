@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { datapoints } from '@/api/client'
 import type { WriteContext } from '@/api/client'
 import { useDatapointsStore } from '@/stores/datapoints'
@@ -16,6 +17,7 @@ const props = defineProps<{
 }>()
 
 const dpStore = useDatapointsStore()
+const { t } = useI18n()
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const label         = computed(() => (props.config.label          as string)  ?? '—')
@@ -24,6 +26,9 @@ const showStateText = computed(() => props.config.show_state_text !== false)
 const hasTw     = computed(() => mode.value === 'tw')
 const hasColor  = computed(() => ['rgb', 'rgbw'].includes(mode.value))
 const hasWhite  = computed(() => mode.value === 'rgbw')
+// rgb/rgbw only: 'channels' switches by writing 0 to the colour channels and restores
+// the last colour on "on" — for DALI gateways that expose every channel on its own (#1373).
+const channelSwitching = computed(() => hasColor.value && props.config.color_switch_mode === 'channels')
 
 // DP IDs
 const dpSwitch       = computed(() => (props.config.dp_switch        as string) || null)
@@ -71,19 +76,6 @@ async function write(id: string | null, value: unknown) {
     if (props.writeContext) await datapoints.write(id, value, props.writeContext)
     else await datapoints.write(id, value)
   } catch { /* ignore */ }
-}
-
-// ── Switch ────────────────────────────────────────────────────────────────────
-const isOnStore = computed(() => getBool(dpSwitchStatus.value ?? dpSwitch.value))
-const isOnOpt   = ref<boolean | null>(null)
-watch(isOnStore, () => { isOnOpt.value = null })
-const isOn = computed(() => isOnOpt.value ?? isOnStore.value ?? false)
-
-async function toggleSwitch() {
-  if (props.editorMode || props.readonly) return
-  const next = !isOn.value
-  isOnOpt.value = next
-  await write(dpSwitch.value, next)
 }
 
 // ── Brightness (dim) ──────────────────────────────────────────────────────────
@@ -195,7 +187,8 @@ const bStore = computed(() => getNumber(dpBStatus.value ?? dpB.value))
 
 function syncColorFromStore() {
   const r = rStore.value, g = gStore.value, b = bStore.value
-  if (r !== null && g !== null && b !== null) {
+  // Black (a switched-off light) carries no hue — keep the wheel where it was.
+  if (r !== null && g !== null && b !== null && Math.max(r, g, b) > 0) {
     const [h, s] = rgbToHsv(r, g, b)
     hue.value = h
     sat.value = s
@@ -203,6 +196,89 @@ function syncColorFromStore() {
 }
 
 watch([rStore, gStore, bStore], syncColorFromStore)
+
+// ── Channel switching (#1373) ─────────────────────────────────────────────────
+// Configured channels in R, G, B[, W] order; `index` points into that order.
+const channels = computed(() => {
+  const all = [
+    { id: dpR.value, store: rStore },
+    { id: dpG.value, store: gStore },
+    { id: dpB.value, store: bStore },
+    { id: dpW.value, store: wStore },
+  ].slice(0, hasWhite.value ? 4 : 3)
+  return all.map((c, index) => ({ id: c.id, store: c.store, index })).filter(c => c.id)
+})
+const channelValues = computed(() => channels.value.map(c => c.store.value))
+/** On as soon as one channel is above 0, off once every known channel is 0. */
+const channelsOn = computed<boolean | null>(() => {
+  const known = channelValues.value.filter((v): v is number => v !== null)
+  if (known.length === 0) return null
+  return known.some(v => v > 0)
+})
+
+// The last colour > 0 is kept per channel set, so it survives a reload and is shared
+// by every widget that drives the same channels.
+const memoryKey = computed(() => `obs.licht.lastColor:${channels.value.map(c => c.id).join('|')}`)
+const lastColor = ref<number[] | null>(null)
+
+function loadLastColor() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(memoryKey.value) ?? 'null')
+    lastColor.value = Array.isArray(parsed) && parsed.length === channels.value.length && parsed.every(v => typeof v === 'number')
+      ? parsed
+      : null
+  } catch {
+    lastColor.value = null
+  }
+}
+
+function rememberColor(values: number[]) {
+  if (!values.some(v => v > 0)) return
+  lastColor.value = values
+  try { localStorage.setItem(memoryKey.value, JSON.stringify(values)) } catch { /* storage unavailable */ }
+}
+
+watch(memoryKey, loadLastColor)
+watch(channelValues, (values) => {
+  if (!channelSwitching.value || values.some(v => v === null)) return
+  rememberColor(values as number[])
+})
+
+async function switchChannels(on: boolean) {
+  let values: number[]
+  if (on) {
+    const wheel = [...hsvToRgb(hue.value, sat.value, 100), 0]
+    values = lastColor.value ?? channels.value.map(c => wheel[c.index])
+  } else {
+    rememberColor(channelValues.value.map(v => v ?? 0))
+    values = channels.value.map(() => 0)
+  }
+  // One after another: DALI gateways handle consecutive telegrams more reliably than a burst.
+  for (const [i, c] of channels.value.entries()) await write(c.id, values[i])
+  await write(dpSwitch.value, on)
+}
+
+// ── Switch ────────────────────────────────────────────────────────────────────
+const isOnStore = computed(() => channelSwitching.value
+  ? channelsOn.value
+  : getBool(dpSwitchStatus.value ?? dpSwitch.value))
+const isOnOpt   = ref<boolean | null>(null)
+watch(isOnStore, () => { isOnOpt.value = null })
+const isOn = computed(() => isOnOpt.value ?? isOnStore.value ?? false)
+const canToggle = computed(() => channelSwitching.value
+  ? Boolean(dpR.value && dpG.value && dpB.value)
+  : Boolean(dpSwitch.value))
+
+async function toggleSwitch() {
+  if (props.editorMode || props.readonly) return
+  const next = !isOn.value
+  isOnOpt.value = next
+  if (channelSwitching.value) {
+    await switchChannels(next)
+    return
+  }
+  await write(dpSwitch.value, next)
+}
 
 // Current display color (for lamp icon tint)
 const currentRgb = computed(() => hsvToRgb(hue.value, sat.value, 100))
@@ -311,6 +387,8 @@ async function onWheelPointerUp(e: PointerEvent) {
   if (hs) { hue.value = hs.h; sat.value = hs.s }
   // Send current color to KNX (V=100; brightness controlled separately via dp_dim)
   const [r, g, b] = hsvToRgb(hue.value, sat.value, 100)
+  // A colour write switches a channel-switched light on (the gateway does the same).
+  if (channelSwitching.value) isOnOpt.value = true
   await Promise.all([
     write(dpR.value, r),
     write(dpG.value, g),
@@ -320,6 +398,7 @@ async function onWheelPointerUp(e: PointerEvent) {
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 onMounted(() => {
+  loadLastColor()
   syncColorFromStore()
   nextTick(() => {
     if (hasColor.value && wheelContainer.value) {
@@ -375,7 +454,7 @@ onUnmounted(() => {
       <button
         class="relative w-12 h-6 rounded-full transition-colors duration-200 focus:outline-none"
         :class="isOn ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'"
-        :disabled="editorMode || readonly || !dpSwitch"
+        :disabled="editorMode || readonly || !canToggle"
         @click="toggleSwitch"
       >
         <span
@@ -384,7 +463,7 @@ onUnmounted(() => {
         />
       </button>
       <span v-if="showStateText" class="text-xs font-medium" :class="isOn ? 'text-blue-500' : 'text-gray-400'">
-        {{ isOn ? 'EIN' : 'AUS' }}
+        {{ isOn ? t('widgets.licht.stateOn') : t('widgets.licht.stateOff') }}
       </span>
     </div>
 
@@ -409,7 +488,7 @@ onUnmounted(() => {
         <button
           class="relative w-10 h-5 rounded-full transition-colors duration-200 focus:outline-none shrink-0"
           :class="isOn ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'"
-          :disabled="editorMode || readonly || !dpSwitch"
+          :disabled="editorMode || readonly || !canToggle"
           @click="toggleSwitch"
         >
           <span
@@ -418,7 +497,7 @@ onUnmounted(() => {
           />
         </button>
         <span v-if="showStateText" class="text-xs font-medium" :class="isOn ? 'text-blue-500' : 'text-gray-400'">
-          {{ isOn ? 'EIN' : 'AUS' }}
+          {{ isOn ? t('widgets.licht.stateOn') : t('widgets.licht.stateOff') }}
         </span>
       </div>
 
@@ -479,7 +558,7 @@ onUnmounted(() => {
       <!-- White slider (RGBW) -->
       <div v-if="hasWhite" class="shrink-0">
         <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mb-1">
-          <span>Weiss</span>
+          <span>{{ t('widgets.licht.whiteShort') }}</span>
           <span class="tabular-nums">{{ Math.round(shownW) }}</span>
         </div>
         <input

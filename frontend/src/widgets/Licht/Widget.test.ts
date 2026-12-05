@@ -1,0 +1,318 @@
+// @vitest-environment jsdom
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { datapoints } from '@/api/client'
+import { useDatapointsStore } from '@/stores/datapoints'
+import type { DataPointValue } from '@/types'
+import LichtWidget from './Widget.vue'
+
+vi.mock('@/api/client', () => ({
+  datapoints: {
+    write: vi.fn().mockResolvedValue(undefined),
+  },
+}))
+
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+
+const writeMock = vi.mocked(datapoints.write)
+let wrapper: VueWrapper | null = null
+
+const RGB = { dp_r: 'r', dp_g: 'g', dp_b: 'b' }
+const RGBW = { ...RGB, dp_w: 'w' }
+const KEY_RGB = 'obs.licht.lastColor:r|g|b'
+const KEY_RGBW = 'obs.licht.lastColor:r|g|b|w'
+
+function setValue(id: string, v: unknown): void {
+  const value: DataPointValue = { id, v, u: null, t: '2026-11-29T08:00:00Z', q: 'good' }
+  useDatapointsStore().values[id] = value
+}
+
+function mountWidget(config: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  wrapper = mount(LichtWidget, {
+    props: { config, datapointId: null, value: null, statusValue: null, editorMode: false, ...extra },
+  })
+  return wrapper
+}
+
+function toggle(w: VueWrapper) {
+  return w.find('button')
+}
+
+function writes(): Array<[string, unknown]> {
+  return writeMock.mock.calls.map(([id, value]) => [id as string, value])
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  writeMock.mockClear()
+  localStorage.clear()
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue(
+    { left: 0, top: 0, width: 120, height: 120, right: 120, bottom: 120, x: 0, y: 0, toJSON: () => ({}) } as DOMRect,
+  )
+  HTMLElement.prototype.setPointerCapture = vi.fn()
+})
+
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = null
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('Licht widget — switching object (default)', () => {
+  it('writes the switching object and shows the translated state', async () => {
+    const w = mountWidget({ mode: 'rgb', dp_switch: 'sw', ...RGB })
+    expect(w.text()).toContain('widgets.licht.stateOff')
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    expect(writes()).toEqual([['sw', true]])
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it('follows the switch status and ignores the colour channels', async () => {
+    setValue('r', 200)
+    const w = mountWidget({ mode: 'rgb', dp_switch: 'sw', dp_switch_status: 'sws', ...RGB })
+    expect(w.text()).toContain('widgets.licht.stateOff')
+    setValue('sws', true)
+    await nextTick()
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it('disables the toggle without a switching object', () => {
+    const w = mountWidget({ mode: 'rgb', ...RGB })
+    expect(toggle(w).attributes('disabled')).toBeDefined()
+  })
+
+  it('labels the white slider through i18n', () => {
+    const w = mountWidget({ mode: 'rgbw', ...RGBW })
+    expect(w.text()).toContain('widgets.licht.whiteShort')
+  })
+})
+
+describe('Licht widget — on/off layout and guards', () => {
+  it('toggles an on/off light and shows the translated state', async () => {
+    const w = mountWidget({ mode: 'on_off', dp_switch: 'sw' })
+    expect(w.text()).toContain('widgets.licht.stateOff')
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['sw', true]])
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it.each([
+    ['on_off', { editorMode: true }],
+    ['on_off', { readonly: true }],
+    ['rgb', { editorMode: true }],
+    ['rgb', { readonly: true }],
+  ])('does not switch a %s light in %o', async (mode, extra) => {
+    const w = mountWidget({ mode, color_switch_mode: 'channels', dp_switch: 'sw', ...RGB }, extra)
+    expect(toggle(w).attributes('disabled')).toBeDefined()
+    // bypass the disabled attribute to reach the handler guard
+    toggle(w).element.dispatchEvent(new MouseEvent('click'))
+    await flushPromises()
+    expect(writes()).toEqual([])
+  })
+})
+
+describe('Licht widget — colour channel switching (#1373)', () => {
+  it('derives the state from the colour channels', async () => {
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    // nothing known yet → off
+    expect(w.text()).toContain('widgets.licht.stateOff')
+    expect(toggle(w).attributes('disabled')).toBeUndefined()
+
+    setValue('r', 0); setValue('g', 0); setValue('b', 0)
+    await nextTick()
+    expect(w.text()).toContain('widgets.licht.stateOff')
+
+    setValue('g', 40)
+    await nextTick()
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it('switches off by writing 0 to every channel one after another, then the optional switch', async () => {
+    setValue('r', 255); setValue('g', 120); setValue('b', 0)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', dp_switch: 'sw', ...RGB })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 0], ['sw', false]])
+    expect(JSON.parse(localStorage.getItem(KEY_RGB)!)).toEqual([255, 120, 0])
+    expect(w.text()).toContain('widgets.licht.stateOff')
+  })
+
+  it('switches back on with the last colour', async () => {
+    setValue('r', 255); setValue('g', 120); setValue('b', 0)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    await toggle(w).trigger('click')
+    await flushPromises()
+    setValue('r', 0); setValue('g', 0); setValue('b', 0)
+    await nextTick()
+    writeMock.mockClear()
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    // no switching object configured → only the channels
+    expect(writes()).toEqual([['r', 255], ['g', 120], ['b', 0]])
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it('restores the remembered colour after a reload', async () => {
+    localStorage.setItem(KEY_RGBW, JSON.stringify([10, 20, 30, 40]))
+    setValue('r', 0); setValue('g', 0); setValue('b', 0); setValue('w', 0)
+    const w = mountWidget({ mode: 'rgbw', color_switch_mode: 'channels', ...RGBW })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 10], ['g', 20], ['b', 30], ['w', 40]])
+  })
+
+  it('falls back to the wheel colour without a remembered one', async () => {
+    const w = mountWidget({ mode: 'rgbw', color_switch_mode: 'channels', ...RGBW })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    // default wheel position: hue 30, saturation 80 → white channel stays 0
+    expect(writes()).toEqual([['r', 255], ['g', 153], ['b', 51], ['w', 0]])
+  })
+
+  it('leaves out an unconfigured white channel', async () => {
+    setValue('r', 0); setValue('g', 0); setValue('b', 9)
+    const w = mountWidget({ mode: 'rgbw', color_switch_mode: 'channels', ...RGB })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 0]])
+    expect(JSON.parse(localStorage.getItem(KEY_RGB)!)).toEqual([0, 0, 9])
+  })
+
+  it('treats a channel without a value as 0 when switching off', async () => {
+    setValue('r', 100)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    expect(w.text()).toContain('widgets.licht.stateOn')
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 0]])
+    expect(JSON.parse(localStorage.getItem(KEY_RGB)!)).toEqual([100, 0, 0])
+  })
+
+  it('disables the toggle until R, G and B are configured', () => {
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', dp_r: 'r', dp_g: 'g', dp_switch: 'sw' })
+    expect(toggle(w).attributes('disabled')).toBeDefined()
+  })
+
+  it('remembers a colour as soon as every channel reports one', async () => {
+    mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    setValue('r', 5)
+    await nextTick()
+    expect(localStorage.getItem(KEY_RGB)).toBeNull()
+
+    setValue('g', 6); setValue('b', 7)
+    await nextTick()
+    expect(JSON.parse(localStorage.getItem(KEY_RGB)!)).toEqual([5, 6, 7])
+
+    // black is never remembered
+    setValue('r', 0); setValue('g', 0); setValue('b', 0)
+    await nextTick()
+    expect(JSON.parse(localStorage.getItem(KEY_RGB)!)).toEqual([5, 6, 7])
+  })
+
+  it('does not remember colours in switching-object mode', async () => {
+    mountWidget({ mode: 'rgb', ...RGB })
+    setValue('r', 5); setValue('g', 6); setValue('b', 7)
+    await nextTick()
+    expect(localStorage.getItem(KEY_RGB)).toBeNull()
+  })
+
+  it('ignores corrupt or mismatching remembered colours', async () => {
+    localStorage.setItem(KEY_RGB, '{not json')
+    const corrupt = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    await toggle(corrupt).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 255], ['g', 153], ['b', 51]])
+    corrupt.unmount()
+    writeMock.mockClear()
+
+    for (const stored of [[1, 2], [1, 'x', 3], { r: 1 }]) {
+      localStorage.setItem(KEY_RGB, JSON.stringify(stored))
+      const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+      await toggle(w).trigger('click')
+      await flushPromises()
+      expect(writes()).toEqual([['r', 255], ['g', 153], ['b', 51]])
+      w.unmount()
+      writeMock.mockClear()
+    }
+    wrapper = null
+  })
+
+  it('keeps working when storage is unavailable', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+    setValue('r', 1); setValue('g', 2); setValue('b', 3)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    await toggle(w).trigger('click')
+    await flushPromises()
+    setValue('r', 0); setValue('g', 0); setValue('b', 0)
+    await nextTick()
+    writeMock.mockClear()
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 1], ['g', 2], ['b', 3]])
+  })
+
+  it('reloads the remembered colour when the channels change', async () => {
+    localStorage.setItem('obs.licht.lastColor:r2|g|b', JSON.stringify([7, 8, 9]))
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    await w.setProps({ config: { mode: 'rgb', color_switch_mode: 'channels', ...RGB, dp_r: 'r2' } })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r2', 7], ['g', 8], ['b', 9]])
+  })
+
+  it('shows a channel-switched light as on after a colour pick', async () => {
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    const canvas = w.find('canvas')
+    await canvas.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await canvas.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it('leaves the state to the switch status after a colour pick in switching-object mode', async () => {
+    const w = mountWidget({ mode: 'rgb', dp_switch: 'sw', ...RGB })
+    const canvas = w.find('canvas')
+    await canvas.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await canvas.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+
+    expect(w.text()).toContain('widgets.licht.stateOff')
+  })
+
+  it('keeps the wheel position when the light reports black', async () => {
+    setValue('r', 0); setValue('g', 0); setValue('b', 255)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    setValue('b', 0)
+    await nextTick()
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    // the wheel still holds blue (hue 240, saturation 100), not the black → white jump
+    expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 255]])
+  })
+})
