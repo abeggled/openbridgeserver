@@ -1293,6 +1293,40 @@
         "autoreset_delay_ms": {
           "title": "Reset-Verzögerung (ms)"
         }
+      },
+      "GO2RTC": {
+        "server_type": {
+          "title": "Server-Typ",
+          "description": "go2rtc: eigenständige go2rtc-Instanz, jeder Stream ist eine eigene Auswahl. frigate: Frigate-NVR, das Widget bietet die Kameras mit Haupt- und Substream an."
+        },
+        "host": {
+          "title": "Host",
+          "description": "Hostname oder IP-Adresse des go2rtc- bzw. Frigate-Servers"
+        },
+        "port": {
+          "title": "Port",
+          "description": "Leer = Standard des Server-Typs: go2rtc 1984, Frigate 5000 (interne API ohne Anmeldung). Frigate mit Anmeldung: 8971, meist mit SSL/TLS."
+        },
+        "ssl": {
+          "title": "SSL/TLS verwenden",
+          "description": "Verbindung über HTTPS/WSS statt HTTP/WS"
+        },
+        "verify_tls": {
+          "title": "Zertifikat prüfen",
+          "description": "Bei selbst signierten Zertifikaten ausschalten"
+        },
+        "username": {
+          "title": "Benutzername",
+          "description": "Optional. go2rtc: api.username aus der go2rtc-Konfiguration. Frigate: Benutzer für die Anmeldung auf Port 8971."
+        },
+        "password": {
+          "title": "Passwort",
+          "description": "Passwort zum Benutzernamen"
+        },
+        "mse_mode": {
+          "title": "MSE-Übertragung",
+          "description": "direct: der Browser holt den MSE-Stream selbst (keine Last auf OBS, nur ohne Anmeldung und ohne HTTPS-Visu). proxy: OBS reicht den Stream durch (für Fernzugriff, HTTPS-Visu oder mit Anmeldung). WebRTC-Medien laufen immer direkt."
+        }
       }
     },
     "statusDetail": {
@@ -1336,7 +1370,11 @@
       "webhookPrefixConflict": "Pfad-Präfix {prefix} überschneidet sich mit dem Präfix einer anderen Instanz",
       "webhookDuplicateSlug": "Doppelte Slugs ignoriert: {slugs}",
       "webhookInvalidConfig": "Ungültige Instanz-Konfiguration",
-      "haActionFailed": "Home Assistant hat {action} abgelehnt"
+      "haActionFailed": "Home Assistant hat {action} abgelehnt",
+      "streamSourceNoHost": "Kein Host konfiguriert",
+      "streamSourceConnected": "Verbunden",
+      "streamSourceDisconnected": "Getrennt",
+      "streamSourceUnreachable": "Nicht erreichbar: {error}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter-Typ '{type}' nicht registriert",
