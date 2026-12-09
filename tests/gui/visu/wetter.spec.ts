@@ -6,7 +6,7 @@ import { apiPost, apiPut, apiDelete } from '../helpers'
  * E2E-Tests für das Wetter-Widget (Issue #185).
  *
  * Testsuite deckt ab:
- *   1. Kein URL konfiguriert → Platzhalter "Keine API-URL konfiguriert"
+ *   1. Kein URL konfiguriert → Platzhalter "Kein Wetterdienst konfiguriert"
  *   2. Nicht erreichbare URL → Fehler-State mit Retry-Button
  *   3. Widget-Grundstruktur: data-testid="wetter-widget" vorhanden
  *   4. Konfigurierter Label erscheint als Ortsname
@@ -50,7 +50,7 @@ async function buildWetterPage(
 
 // ─── Test 1: Kein URL → Platzhalter ───────────────────────────────────────────
 
-test('Wetter: kein URL konfiguriert → Platzhalter "Keine API-URL konfiguriert"', async ({ page }) => {
+test('Wetter: kein URL konfiguriert → Platzhalter "Kein Wetterdienst konfiguriert"', async ({ page }) => {
   const visuNode = await createVisuPage()
   const pageId   = visuNode.id
   const widgetId = randomUUID()
@@ -65,7 +65,7 @@ test('Wetter: kein URL konfiguriert → Platzhalter "Keine API-URL konfiguriert"
 
     const widget = page.locator(`[data-widget-id="${widgetId}"]`)
     await expect(widget.locator('[data-testid="wetter-widget"]')).toBeVisible({ timeout: 5_000 })
-    await expect(widget).toContainText('Keine API-URL konfiguriert')
+    await expect(widget).toContainText('Kein Wetterdienst konfiguriert')
   } finally {
     await apiDelete(`/api/v1/visu/nodes/${pageId}`)
   }
@@ -177,8 +177,8 @@ test('Wetter: konfigurierter Label wird als Ortsname angezeigt wenn Daten vorhan
 
     const widget = page.locator(`[data-widget-id="${widgetId}"]`)
     await expect(widget.locator('[data-testid="wetter-widget"]')).toBeVisible({ timeout: 5_000 })
-    // Ohne URL wird "Keine API-URL konfiguriert" gezeigt
-    await expect(widget).toContainText('Keine API-URL konfiguriert')
+    // Ohne URL (und ohne Koordinaten) wird "Kein Wetterdienst konfiguriert" gezeigt
+    await expect(widget).toContainText('Kein Wetterdienst konfiguriert')
   } finally {
     await apiDelete(`/api/v1/visu/nodes/${pageId}`)
   }
