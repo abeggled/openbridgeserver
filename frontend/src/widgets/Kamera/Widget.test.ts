@@ -111,67 +111,90 @@ describe('Kamera Widget.vue', () => {
     expect(wrapper.find('img').attributes('src')).not.toContain('_token=')
   })
 
-  it('embeds basic auth credentials in URL', () => {
+  // ── Zugangsdaten bleiben auf dem Server (#1504) ─────────────────────────────
+  function proxyParams(wrapper: ReturnType<typeof mountWidget>): URLSearchParams {
+    const src = wrapper.get('img').attributes('src') ?? ''
+    expect(src.startsWith('/api/v1/camera/proxy?')).toBe(true)
+    return new URLSearchParams(src.split('?')[1])
+  }
+
+  const CREDENTIAL_PARAMS = ['username', 'password', 'apikey_param', 'apikey_value']
+
+  it.each([
+    ['basic', { authType: 'basic', username: 'admin', password: '[redacted]' }],
+    ['legacy basic', { authType: 'Basic Auth (Benutzername / Passwort)', username: 'admin', password: '[redacted]' }],
+    ['api key', { authType: 'apikey', apiKeyParam: 'token', apiKeyValue: '[redacted]' }],
+    ['legacy api key', { authType: 'API-Key (Query-Parameter)', apiKeyParam: 'token', apiKeyValue: '[redacted]' }],
+  ])('forces the proxy for %s credentials and never sends them from the viewer', (_name, auth) => {
     const wrapper = mountWidget({
       url: 'http://camera.local/stream.mjpeg',
       streamType: 'mjpeg',
+      useProxy: false,
+      ...auth,
+    }, false, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.get('url')).toBe('http://camera.local/stream.mjpeg')
+    expect(params.get('page_id')).toBe('page-1')
+    for (const name of CREDENTIAL_PARAMS) expect(params.has(name)).toBe(false)
+    expect(wrapper.html()).not.toContain('redacted')
+  })
+
+  it('sends draft basic credentials only from the admin editor preview', () => {
+    const wrapper = mountWidget({
+      url: 'http://camera.local/stream.mjpeg',
       authType: 'basic',
       username: 'admin',
       password: 'secret',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://admin:secret@camera.local/stream.mjpeg')
+    }, true, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.get('editor_preview')).toBe('1')
+    expect(params.get('username')).toBe('admin')
+    expect(params.get('password')).toBe('secret')
   })
 
-  it('normalizes legacy full-text authType for Basic Auth', () => {
+  it('sends a draft API key only from the admin editor preview', () => {
     const wrapper = mountWidget({
       url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
-      authType: 'Basic Auth (Benutzername / Passwort)',
-      username: 'admin',
-      password: 'secret',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://admin:secret@camera.local/stream.mjpeg')
-  })
-
-  it('normalizes legacy full-text authType for API key', () => {
-    const wrapper = mountWidget({
-      url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
-      authType: 'API-Key (Query-Parameter)',
-      apiKeyParam: 'token',
-      apiKeyValue: 'abc123',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://camera.local/stream.mjpeg?token=abc123')
-  })
-
-  it('appends API key as query parameter', () => {
-    const wrapper = mountWidget({
-      url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
       authType: 'apikey',
       apiKeyParam: 'token',
       apiKeyValue: 'abc123',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://camera.local/stream.mjpeg?token=abc123')
+    }, true, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.get('apikey_param')).toBe('token')
+    expect(params.get('apikey_value')).toBe('abc123')
+    expect(params.has('username')).toBe(false)
   })
 
-  it('builds proxy URL for basic auth', () => {
+  it('sends no credentials from the editor preview when none are set', () => {
+    const wrapper = mountWidget({ url: 'http://camera.local/stream.mjpeg', authType: 'none', useProxy: true }, true)
+
+    const params = proxyParams(wrapper)
+    for (const name of CREDENTIAL_PARAMS) expect(params.has(name)).toBe(false)
+  })
+
+  it.each([
+    ['basic without user name', { authType: 'basic', username: '', password: 'secret' }],
+    ['api key without value', { authType: 'apikey', apiKeyParam: 'token', apiKeyValue: '' }],
+    ['api key without parameter', { authType: 'apikey', apiKeyParam: '', apiKeyValue: 'abc' }],
+  ])('loads the camera directly for %s', (_name, auth) => {
+    const wrapper = mountWidget({ url: 'http://camera.local/stream.mjpeg', useProxy: false, ...auth })
+    expect(wrapper.get('img').attributes('src')).toBe('http://camera.local/stream.mjpeg')
+  })
+
+  it('refuses HLS with credentials instead of playing it through the proxy', () => {
     const wrapper = mountWidget({
-      url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
+      url: 'http://camera.local/live.m3u8',
+      streamType: 'hls',
       authType: 'basic',
       username: 'admin',
-      password: 'secret',
-      useProxy: true,
-    })
-    const src = wrapper.find('img').attributes('src') ?? ''
-    expect(src).toContain('/api/v1/camera/proxy')
-    expect(src).toContain('username=admin')
-    expect(src).toContain('password=secret')
+      password: '[redacted]',
+    }, false, 'page-1')
+
+    expect(wrapper.find('[data-testid="kamera-hls-credentials"]').text()).toBe('widgets.kamera.hlsCredentialsUnsupported')
+    expect(wrapper.find('video').exists()).toBe(false)
   })
 
   it('adds the viewer page id to proxied camera URLs', () => {

@@ -25,6 +25,18 @@ Kamera muss dem Browser dafür den Abruf von einer anderen Adresse erlauben (COR
 das Bild schwarz und die Konsole des Browsers meldet einen CORS-Fehler. Über den **Proxy** lässt
 sich HLS nicht abspielen, weil er nur die Playlist weiterreicht, nicht die Videosegmente.
 
+### Zugangsdaten
+
+Unter **Authentifizierung** lassen sich Benutzername und Passwort (Basic Auth) oder ein API-Key
+hinterlegen. Diese Zugangsdaten bleiben auf dem Server: Die Browser der Visu bekommen Passwort
+und API-Key nie zu sehen, nur Administratoren sehen sie im Visu-Editor. Sobald Zugangsdaten
+gesetzt sind, lädt das Widget das Bild deshalb immer über den Proxy von OBS, der sie selbst aus
+der gespeicherten Seite liest. Ein **HLS-Stream mit Zugangsdaten** ist damit nicht möglich; für
+geschützte Livestreams eignet sich die Quelle **Kamera-Server**.
+
+Zugangsdaten, die direkt in der Kamera-URL stehen (`http://benutzer:passwort@…`), schützt das
+nicht — dafür die Felder unter **Authentifizierung** verwenden.
+
 ### Kamera-Server
 
 - **Kamera-Server**, **Kamera** — Instanz und, bei Frigate, die Kamera.
