@@ -22,6 +22,7 @@ vi.mock('@/api/client', () => ({
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
     locale: { value: 'de' },
+    t: (key: string) => `t:${key}`,
   }),
 }))
 
@@ -30,12 +31,13 @@ const getWriteContextMock = vi.mocked(getWriteContext)
 
 let wrapper: VueWrapper | null = null
 
-function mountWidget() {
+function mountWidget(config: Record<string, unknown> = {}) {
   wrapper = mount(WetterWidget, {
     props: {
       config: {
         url: 'http://example.com/weather',
         refreshInterval: 600,
+        ...config,
       },
       datapointId: null,
       value: null,
@@ -108,5 +110,77 @@ describe('Wetter widget fetch auth', () => {
     })
     expect(getJwtMock).toHaveBeenCalledTimes(1)
     expect(getWriteContextMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+function respondWith(body: unknown) {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+    ok: true,
+    json: vi.fn().mockResolvedValue(body),
+  }))
+}
+
+const OPEN_METEO_BODY = {
+  timezone: 'Europe/Zurich',
+  current: {
+    time: 1796817600, temperature_2m: 1.4, relative_humidity_2m: 92, apparent_temperature: -1.6,
+    is_day: 1, weather_code: 73, cloud_cover: 100, pressure_msl: 1029.3,
+    wind_speed_10m: 1.8, wind_direction_10m: 177, uv_index: null, visibility: null,
+  },
+  daily: {
+    time: [1796770800, 1796857200, 1796943600],
+    weather_code: [73, 63, 61],
+    temperature_2m_max: [5.0, 7.9, 7.2],
+    temperature_2m_min: [-0.7, 5.0, 2.4],
+    precipitation_probability_max: [100, 80, 0],
+    sunrise: [1796799648, 1796886105, 1796972560],
+    sunset: [1796830506, 1796916903, 1797003303],
+  },
+}
+
+describe('Wetter widget providers (#982)', () => {
+  it('shows UV index and visibility from OpenWeatherMap without attribution', async () => {
+    const w = mountWidget({ show_uvi: true, show_visibility: true })
+    await flushPromises()
+
+    expect(w.find('[data-testid="wetter-uvi"]').exists()).toBe(true)
+    expect(w.find('[data-testid="wetter-visibility"]').text()).toContain('km')
+    expect(w.find('[data-testid="wetter-attribution"]').exists()).toBe(false)
+  })
+
+  it('renders an Open-Meteo response through the WMO mapping', async () => {
+    respondWith(OPEN_METEO_BODY)
+    const w = mountWidget({ provider: 'open-meteo', show_uvi: true, show_visibility: true })
+    await flushPromises()
+
+    expect(w.find('[data-testid="wetter-temp"]').text()).toBe('1°C')
+    expect(w.find('[data-testid="wetter-current"]').text()).toContain('t:widgets.wetter.wmo.73')
+    expect(w.find('[data-testid="wetter-location"]').text()).toBe('Zurich')
+    // Das Modell liefert weder UV-Index noch Sichtweite: Werte ausblenden statt 0 zeigen.
+    expect(w.find('[data-testid="wetter-uvi"]').exists()).toBe(false)
+    expect(w.find('[data-testid="wetter-visibility"]').exists()).toBe(false)
+    expect(w.findAll('[data-testid="wetter-forecast-day"]')).toHaveLength(2)
+    const attribution = w.find('[data-testid="wetter-attribution"]').text()
+    expect(attribution).toContain('widgets.wetter.attributionOpenMeteo')
+    expect(attribution).not.toContain('widgets.wetter.attributionMeteoSwiss')
+  })
+
+  it('credits MeteoSwiss for the MeteoSwiss model', async () => {
+    respondWith(OPEN_METEO_BODY)
+    const w = mountWidget({ provider: 'meteoswiss' })
+    await flushPromises()
+
+    const attribution = w.find('[data-testid="wetter-attribution"]').text()
+    expect(attribution).toContain('widgets.wetter.attributionOpenMeteo')
+    expect(attribution).toContain('widgets.wetter.attributionMeteoSwiss')
+  })
+
+  it('reports an Open-Meteo response without weather data as error', async () => {
+    respondWith({ error: true, reason: 'nope' })
+    const w = mountWidget({ provider: 'open-meteo' })
+    await flushPromises()
+
+    expect(w.text()).toContain('t:widgets.wetter.invalidResponse')
+    expect(w.find('[data-testid="wetter-current"]').exists()).toBe(false)
   })
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { reactive, watch } from 'vue'
+import { computed, reactive, watch } from 'vue'
+import { buildOpenMeteoUrl, isOpenMeteoProvider, resolveProvider, WEATHER_PROVIDERS } from './weather'
 
 const props = defineProps<{
   modelValue: Record<string, unknown>
@@ -10,6 +11,9 @@ const emit = defineEmits<{
 }>()
 
 const cfg = reactive({
+  provider:                     resolveProvider(props.modelValue),
+  latitude:                     (props.modelValue.latitude                     as number | null) ?? null,
+  longitude:                    (props.modelValue.longitude                    as number | null) ?? null,
   label:                        (props.modelValue.label                        as string)  ?? '',
   url:                          (props.modelValue.url                          as string)  ?? '',
   refreshInterval:              (props.modelValue.refreshInterval              as number)  ?? 600,
@@ -28,7 +32,18 @@ const cfg = reactive({
   show_alerts:                  (props.modelValue.show_alerts                  as boolean) ?? true,
 })
 
-watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
+const openMeteo = computed(() => isOpenMeteoProvider(cfg.provider))
+
+// Bei Open-Meteo entsteht die URL aus Koordinaten und Einheiten. Sie wird
+// trotzdem als `url` gespeichert: der Wetter-Proxy ruft nur URLs ab, die so auf
+// der Seite konfiguriert sind. Die eingegebene OpenWeatherMap-URL bleibt in
+// `cfg.url` erhalten, falls wieder auf OpenWeatherMap gewechselt wird.
+watch(cfg, () => {
+  const url = openMeteo.value
+    ? buildOpenMeteoUrl(cfg.provider, cfg.latitude, cfg.longitude, cfg.units)
+    : cfg.url
+  emit('update:modelValue', { ...cfg, url })
+}, { deep: true })
 </script>
 
 <template>
@@ -40,14 +55,58 @@ watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
       <input
         v-model="cfg.label"
         type="text"
-        placeholder="z.B. Zürich, Garten, Berghaus …"
+        :placeholder="$t('widgets.wetter.labelPlaceholder')"
         class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
       />
       <p class="text-xs text-gray-600 mt-1">{{ $t('widgets.wetter.labelHint') }}</p>
     </div>
 
-    <!-- API-URL -->
+    <!-- Wetterdienst -->
     <div>
+      <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.wetter.provider') }}</label>
+      <select
+        v-model="cfg.provider"
+        data-testid="wetter-provider"
+        class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
+      >
+        <option v-for="p in WEATHER_PROVIDERS" :key="p" :value="p">{{ $t(`widgets.wetter.providers.${p}`) }}</option>
+      </select>
+      <p class="text-xs text-gray-600 mt-1">{{ $t(`widgets.wetter.providerHints.${cfg.provider}`) }}</p>
+    </div>
+
+    <!-- Koordinaten (Open-Meteo) -->
+    <div v-if="openMeteo">
+      <div class="grid grid-cols-2 gap-2">
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.wetter.latitude') }}</label>
+          <input
+            v-model.number="cfg.latitude"
+            type="number"
+            step="any"
+            min="-90"
+            max="90"
+            data-testid="wetter-latitude"
+            class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.wetter.longitude') }}</label>
+          <input
+            v-model.number="cfg.longitude"
+            type="number"
+            step="any"
+            min="-180"
+            max="180"
+            data-testid="wetter-longitude"
+            class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+      </div>
+      <p class="text-xs text-gray-600 mt-1">{{ $t('widgets.wetter.coordinatesHint') }}</p>
+    </div>
+
+    <!-- API-URL (OpenWeatherMap) -->
+    <div v-else>
       <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.wetter.apiUrl') }}</label>
       <input
         v-model="cfg.url"
@@ -55,7 +114,7 @@ watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
         placeholder="https://api.openweathermap.org/data/3.0/onecall?lat=47.37&lon=8.54&appid=…&units=metric&lang=de"
         class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-100 font-mono focus:outline-none focus:border-blue-500"
       />
-      <p class="text-xs text-gray-600 mt-1">{{ $t('widgets.wetter.apiUrlHint') }} (<code class="text-gray-500">appid=…</code>)</p>
+      <p class="text-xs text-gray-600 mt-1">{{ $t('widgets.wetter.apiUrlHint') }}</p>
     </div>
 
     <!-- Einheiten & Aktualisierung -->
@@ -69,7 +128,7 @@ watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
           <option value="metric">{{ $t('widgets.wetter.unitsMetric') }}</option>
           <option value="imperial">{{ $t('widgets.wetter.unitsImperial') }}</option>
         </select>
-        <p class="text-xs text-gray-600 mt-1">{{ $t('widgets.wetter.unitsHint') }}</p>
+        <p v-if="!openMeteo" class="text-xs text-gray-600 mt-1">{{ $t('widgets.wetter.unitsHint') }}</p>
       </div>
       <div>
         <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.wetter.refresh') }}</label>
@@ -146,8 +205,8 @@ watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
       </div>
     </div>
 
-    <!-- Warnungen -->
-    <label class="flex items-center gap-2 cursor-pointer">
+    <!-- Warnungen (nur OpenWeatherMap liefert welche) -->
+    <label v-if="!openMeteo" class="flex items-center gap-2 cursor-pointer">
       <input v-model="cfg.show_alerts" type="checkbox" class="rounded border-gray-600 bg-gray-800 text-blue-500" />
       <span class="text-xs text-gray-300">{{ $t('widgets.wetter.showAlerts') }}</span>
     </label>
