@@ -73,6 +73,9 @@ logger = logging.getLogger(__name__)
 _run_graph_executor_in_worker = asyncio.to_thread
 _run_graph_state_copy_in_worker = asyncio.to_thread
 _run_logic_debug_serialization_in_worker = asyncio.to_thread
+# DNS-Auflösung der API-Client-Ziele (#529); eigener Alias wie oben, damit Tests,
+# die asyncio.to_thread für das WoL-Paket ersetzen, sie nicht mit abfangen.
+_resolve_api_client_targets_in_worker = asyncio.to_thread
 _MISSING_STATE = object()
 
 
@@ -6883,7 +6886,9 @@ class LogicManager:
                 target_set.add(node.id)
                 return True
             try:
-                request_urls, pinned_headers, request_extensions = _build_api_client_fetch_targets(url)
+                # DNS-Auflösung im Worker-Thread: ein langsamer Resolver darf den
+                # Event-Loop (Adapter, WebSocket, API) nicht anhalten (#529).
+                request_urls, pinned_headers, request_extensions = await _resolve_api_client_targets_in_worker(_build_api_client_fetch_targets, url)
             except ValueError as exc:
                 logger.warning("Graph %s: blocked api_client target %s: %s", graph_id[:8], url, exc)
                 outputs[node.id].update({"response": str(exc), "status": None, "success": False})
@@ -7367,7 +7372,9 @@ class LogicManager:
                     triggered_api_clients.add(node.id)
                     continue
                 try:
-                    request_urls, pinned_headers, request_extensions = _build_api_client_fetch_targets(url)
+                    request_urls, pinned_headers, request_extensions = await _resolve_api_client_targets_in_worker(
+                        _build_api_client_fetch_targets, url
+                    )
                 except ValueError as exc:
                     logger.warning("Graph %s: blocked api_client target %s: %s", graph_id[:8], url, exc)
                     outputs[node.id].update({"response": str(exc), "status": None, "success": False})
