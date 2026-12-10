@@ -10,12 +10,18 @@ const emit = defineEmits<{
   (e: 'update:modelValue', val: Record<string, unknown>): void
 }>()
 
+const initialProvider = resolveProvider(props.modelValue)
+
 const cfg = reactive({
-  provider:                     resolveProvider(props.modelValue),
+  provider:                     initialProvider,
   latitude:                     (props.modelValue.latitude                     as number | null) ?? null,
   longitude:                    (props.modelValue.longitude                    as number | null) ?? null,
   label:                        (props.modelValue.label                        as string)  ?? '',
-  url:                          (props.modelValue.url                          as string)  ?? '',
+  // Bei Open-Meteo enthält `url` die generierte Adresse; die OpenWeatherMap-URL
+  // liegt dann in `openweathermap_url`.
+  url:                          ((isOpenMeteoProvider(initialProvider)
+    ? props.modelValue.openweathermap_url
+    : props.modelValue.url)                                                    as string)  ?? '',
   refreshInterval:              (props.modelValue.refreshInterval              as number)  ?? 600,
   units:                        (props.modelValue.units                        as string)  ?? 'metric',
   show_feels_like:              (props.modelValue.show_feels_like              as boolean) ?? true,
@@ -36,13 +42,19 @@ const openMeteo = computed(() => isOpenMeteoProvider(cfg.provider))
 
 // Bei Open-Meteo entsteht die URL aus Koordinaten und Einheiten. Sie wird
 // trotzdem als `url` gespeichert: der Wetter-Proxy ruft nur URLs ab, die so auf
-// der Seite konfiguriert sind. Die eingegebene OpenWeatherMap-URL bleibt in
-// `cfg.url` erhalten, falls wieder auf OpenWeatherMap gewechselt wird.
+// der Seite konfiguriert sind. Die eingegebene OpenWeatherMap-URL wird dann als
+// `openweathermap_url` mitgespeichert, damit sie auch nach erneutem Öffnen der
+// Konfiguration für einen Wechsel zurück auf OpenWeatherMap erhalten bleibt.
 watch(cfg, () => {
-  const url = openMeteo.value
-    ? buildOpenMeteoUrl(cfg.provider, cfg.latitude, cfg.longitude, cfg.units)
-    : cfg.url
-  emit('update:modelValue', { ...cfg, url })
+  if (!openMeteo.value) {
+    emit('update:modelValue', { ...cfg })
+    return
+  }
+  emit('update:modelValue', {
+    ...cfg,
+    url: buildOpenMeteoUrl(cfg.provider, cfg.latitude, cfg.longitude, cfg.units),
+    openweathermap_url: cfg.url,
+  })
 }, { deep: true })
 </script>
 

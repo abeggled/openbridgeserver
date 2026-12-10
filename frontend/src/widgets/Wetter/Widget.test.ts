@@ -19,9 +19,11 @@ vi.mock('@/api/client', () => ({
   getWriteContext: vi.fn(() => apiState.context),
 }))
 
+const i18nState = vi.hoisted(() => ({ locale: 'de' }))
+
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
-    locale: { value: 'de' },
+    locale: { get value() { return i18nState.locale } },
     t: (key: string) => `t:${key}`,
   }),
 }))
@@ -182,5 +184,57 @@ describe('Wetter widget providers (#982)', () => {
 
     expect(w.text()).toContain('t:widgets.wetter.invalidResponse')
     expect(w.find('[data-testid="wetter-current"]').exists()).toBe(false)
+  })
+
+  it('uses the forecast location date for the weekday label', async () => {
+    respondWith(OPEN_METEO_BODY)
+    const w = mountWidget({ provider: 'open-meteo' })
+    await flushPromises()
+
+    const forecastStart = new Date(OPEN_METEO_BODY.daily.time[1] * 1000)
+    const weekday = forecastStart.toLocaleDateString('de', {
+      weekday: 'short', timeZone: 'Europe/Zurich',
+    })
+    expect(w.find('[data-testid="wetter-forecast-day"]').text()).toContain(weekday)
+  })
+
+  it('labels the forecast day of a location far ahead of the browser zone', async () => {
+    // Local midnight on Kiritimati (UTC+14) is still the previous day almost everywhere else.
+    const midnight = Date.UTC(2026, 11, 10) / 1000 - 14 * 3600
+    respondWith({
+      ...OPEN_METEO_BODY,
+      timezone: 'Pacific/Kiritimati',
+      daily: { ...OPEN_METEO_BODY.daily, time: [midnight - 86400, midnight, midnight + 86400] },
+    })
+    const w = mountWidget({ provider: 'open-meteo' })
+    await flushPromises()
+
+    // 2026-12-10 is a Thursday at the forecast location
+    expect(w.find('[data-testid="wetter-forecast-day"]').text()).toContain('Do')
+  })
+
+  it('falls back to the browser zone without or with an unknown forecast timezone', async () => {
+    const browserDay = new Date(OPEN_METEO_BODY.daily.time[1] * 1000).toLocaleDateString('de', { weekday: 'short' })
+    for (const timezone of ['', 'Not/AZone']) {
+      respondWith({ ...OPEN_METEO_BODY, timezone })
+      const w = mountWidget({ provider: 'open-meteo' })
+      await flushPromises()
+      expect(w.find('[data-testid="wetter-forecast-day"]').text()).toContain(browserDay)
+      w.unmount()
+    }
+  })
+
+  it('labels the weekday in German when the UI language is not set yet', async () => {
+    i18nState.locale = ''
+    try {
+      respondWith({ ...OPEN_METEO_BODY, timezone: 'Pacific/Kiritimati' })
+      const w = mountWidget({ provider: 'open-meteo' })
+      await flushPromises()
+      const day = new Date(OPEN_METEO_BODY.daily.time[1] * 1000)
+      expect(w.find('[data-testid="wetter-forecast-day"]').text())
+        .toContain(day.toLocaleDateString('de', { weekday: 'short', timeZone: 'Pacific/Kiritimati' }))
+    } finally {
+      i18nState.locale = 'de'
+    }
   })
 })

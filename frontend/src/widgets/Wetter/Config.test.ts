@@ -74,4 +74,35 @@ describe('Wetter config providers (#982)', () => {
     await w.find('select:not([data-testid])').setValue('imperial')
     expect(lastEmitted(w)).toMatchObject({ provider: 'meteoswiss', units: 'imperial', url: '' })
   })
+
+  it('keeps the OpenWeatherMap URL after reopening a saved MeteoSwiss configuration', async () => {
+    const first = mountConfig({ url: OWM_URL, latitude: 46.95, longitude: 7.44 })
+    await first.find('[data-testid="wetter-provider"]').setValue('meteoswiss')
+    const saved = lastEmitted(first)
+    first.unmount()
+
+    const reopened = mountConfig(saved)
+    try {
+      await reopened.find('[data-testid="wetter-provider"]').setValue('openweathermap')
+      expect(lastEmitted(reopened)).toMatchObject({ provider: 'openweathermap', url: OWM_URL })
+    } finally {
+      reopened.unmount()
+    }
+  })
+
+  it('stores the OpenWeatherMap URL next to the generated Open-Meteo URL', async () => {
+    const w = mountConfig({ url: OWM_URL, latitude: 46.95, longitude: 7.44 })
+    await w.find('[data-testid="wetter-provider"]').setValue('open-meteo')
+
+    const cfg = lastEmitted(w)
+    expect(cfg.openweathermap_url).toBe(OWM_URL)
+    expect(cfg.url).not.toBe(OWM_URL)
+  })
+
+  it('opens an Open-Meteo widget without a stored OpenWeatherMap URL with an empty URL field', async () => {
+    const w = mountConfig({ provider: 'open-meteo', latitude: 46.95, longitude: 7.44, url: 'https://api.open-meteo.com/v1/forecast?x=1' })
+    await w.find('[data-testid="wetter-provider"]').setValue('openweathermap')
+
+    expect(lastEmitted(w)).toMatchObject({ provider: 'openweathermap', url: '' })
+  })
 })

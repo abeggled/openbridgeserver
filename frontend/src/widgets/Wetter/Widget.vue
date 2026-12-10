@@ -94,10 +94,19 @@ function fmtTime(unixTs: number): string {
   return format.fmtDateTime(unixTs * 1000, { hour: '2-digit', minute: '2-digit' })
 }
 
-function fmtDay(unixTs: number): string {
+function fmtDay(unixTs: number, timeZone: string): string {
   // Wochentagsnamen sind Übersetzungen — sie folgen bewusst der UI-Sprache,
-  // nicht dem Regionalformat (Issue #1073).
-  return new Date(unixTs * 1000).toLocaleDateString(locale.value || 'de', { weekday: 'short' })
+  // nicht dem Regionalformat (Issue #1073). Der Kalendertag ist der am
+  // Prognoseort: Open-Meteo liefert dessen Mitternacht, die in der Zone des
+  // Browsers auf den Vortag fallen kann.
+  const date = new Date(unixTs * 1000)
+  const lang = locale.value || 'de'
+  try {
+    return date.toLocaleDateString(lang, { weekday: 'short', timeZone: timeZone || undefined })
+  } catch {
+    // Unbekannte Zeitzone in der Antwort: Browser-Zone statt keiner Beschriftung.
+    return date.toLocaleDateString(lang, { weekday: 'short' })
+  }
 }
 
 function fmtPercent(v: number): string {
@@ -333,7 +342,7 @@ const activeAlerts = computed(() => {
           class="flex flex-col items-center gap-0.5 min-w-[3rem] flex-1"
           data-testid="wetter-forecast-day"
         >
-          <span class="text-xs text-gray-400 dark:text-gray-500 capitalize">{{ fmtDay(day.dt) }}</span>
+          <span class="text-xs text-gray-400 dark:text-gray-500 capitalize">{{ fmtDay(day.dt, weatherData.timezone) }}</span>
           <span class="text-xl leading-none">{{ weatherIcon(day.weather[0]?.icon ?? '') }}</span>
           <span class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ fmtTemp(day.temp.max) }}</span>
           <span class="text-xs text-gray-400 dark:text-gray-500">{{ fmtTemp(day.temp.min) }}</span>
