@@ -2,5 +2,5 @@
 pytest
 pytest-cov
 pytest-asyncio
-ruff==0.17.6
+ruff==0.17.7
 wlc
