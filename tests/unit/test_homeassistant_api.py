@@ -398,9 +398,11 @@ async def test_legacy_type_config_hides_and_keeps_the_token(db):
     assert json.loads(row["config"])["token"] == "s1"
 
 
-def test_restore_redacted_token_only_touches_home_assistant():
-    assert adapters_api._restore_redacted_token("MQTT", {"token": "x"}, {"token": REDACTED}) == {"token": REDACTED}
-    assert adapters_api._restore_redacted_token("HOME_ASSISTANT", {}, {"token": REDACTED}) == {"token": ""}
+def test_restore_redacted_secrets_follows_the_schema_of_the_adapter_type():
+    # MQTT has no `token` field, so a placeholder there is plain data
+    assert adapters_api._restore_redacted_secrets("MQTT", {"token": "x"}, {"token": REDACTED}) == {"token": REDACTED}
+    # without a stored token the placeholder is dropped and the model default applies
+    assert adapters_api._restore_redacted_secrets("HOME_ASSISTANT", {}, {"token": REDACTED}) == {}
 
 
 async def test_import_reloads_the_adapter_once(monkeypatch, db):
