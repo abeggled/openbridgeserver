@@ -70,12 +70,16 @@ function getNumber(id: string | null): number | null {
   return isNaN(p) ? null : p
 }
 
-async function write(id: string | null, value: unknown) {
-  if (!id || props.editorMode || props.readonly) return
+/** Resolves to false only when the server rejected the write. */
+async function write(id: string | null, value: unknown): Promise<boolean> {
+  if (!id || props.editorMode || props.readonly) return true
   try {
     if (props.writeContext) await datapoints.write(id, value, props.writeContext)
     else await datapoints.write(id, value)
-  } catch { /* ignore */ }
+    return true
+  } catch {
+    return false
+  }
 }
 
 // ── Brightness (dim) ──────────────────────────────────────────────────────────
@@ -238,24 +242,52 @@ function rememberColor(values: number[]) {
   try { localStorage.setItem(memoryKey.value, JSON.stringify(values)) } catch { /* storage unavailable */ }
 }
 
+// While switching off, the channels report zero one at a time. Those intermediate
+// colours are not what the user chose, so the colour captured before the off command
+// is kept until every channel is at 0 or the light is switched on again.
+let offPending = false
+
 watch(memoryKey, loadLastColor)
 watch(channelValues, (values) => {
   if (!channelSwitching.value || values.some(v => v === null)) return
+  if (channelsOn.value === false) offPending = false
+  if (offPending) return
   rememberColor(values as number[])
 })
 
-async function switchChannels(on: boolean) {
+// Switch sequences run one after another, and a sequence stops after its write in
+// flight once a newer click supersedes it, so the last click determines the result.
+let switchSeq = 0
+let switchQueue: Promise<void> = Promise.resolve()
+
+function switchChannels(on: boolean): Promise<void> {
+  const seq = ++switchSeq
+  switchQueue = switchQueue.then(() => runSwitchSequence(on, seq))
+  return switchQueue
+}
+
+async function runSwitchSequence(on: boolean, seq: number) {
+  if (seq !== switchSeq) return
   let values: number[]
   if (on) {
+    offPending = false
     const wheel = [...hsvToRgb(hue.value, sat.value, 100), 0]
     values = lastColor.value ?? channels.value.map(c => wheel[c.index])
   } else {
-    rememberColor(channelValues.value.map(v => v ?? 0))
+    if (!offPending) rememberColor(channelValues.value.map(v => v ?? 0))
+    offPending = true
     values = channels.value.map(() => 0)
   }
+  let failed = false
   // One after another: DALI gateways handle consecutive telegrams more reliably than a burst.
-  for (const [i, c] of channels.value.entries()) await write(c.id, values[i])
+  for (const [i, c] of channels.value.entries()) {
+    if (!await write(c.id, values[i])) failed = true
+    if (seq !== switchSeq) return
+  }
   await write(dpSwitch.value, on)
+  // A rejected channel write leaves the light where the channels say it is: drop the
+  // optimistic state so the indication follows them and the user can try again.
+  if (failed && seq === switchSeq) isOnOpt.value = null
 }
 
 // ── Switch ────────────────────────────────────────────────────────────────────
@@ -388,7 +420,10 @@ async function onWheelPointerUp(e: PointerEvent) {
   // Send current color to KNX (V=100; brightness controlled separately via dp_dim)
   const [r, g, b] = hsvToRgb(hue.value, sat.value, 100)
   // A colour write switches a channel-switched light on (the gateway does the same).
-  if (channelSwitching.value) isOnOpt.value = true
+  if (channelSwitching.value) {
+    isOnOpt.value = true
+    offPending = false
+  }
   await Promise.all([
     write(dpR.value, r),
     write(dpG.value, g),

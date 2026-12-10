@@ -316,3 +316,166 @@ describe('Licht widget — colour channel switching (#1373)', () => {
     expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 255]])
   })
 })
+
+describe('Licht widget — channel switching sequences (#1373 review)', () => {
+  /** Holds every write of `id` with `value` until the returned release function is called. */
+  function holdWrite(id: string, value: unknown) {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const applied = new Map<string, unknown>()
+    writeMock.mockImplementation(async (wid, wvalue) => {
+      if (wid === id && wvalue === value) await gate
+      applied.set(wid as string, wvalue)
+    })
+    return { release, applied }
+  }
+
+  afterEach(() => {
+    writeMock.mockReset()
+    writeMock.mockResolvedValue(undefined)
+  })
+
+  it('restores the pre-off colour when channel feedback arrives separately', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 0)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+    setValue('r', 0)
+    await nextTick()
+    setValue('g', 0)
+    await nextTick()
+    writeMock.mockClear()
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 90], ['g', 40], ['b', 0]])
+  })
+
+  it('remembers colour changes again once the light is fully off', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 0)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+
+    await toggle(w).trigger('click')
+    await flushPromises()
+    setValue('r', 0)
+    setValue('g', 0)
+    await nextTick()
+    // switched on elsewhere with a new colour
+    setValue('b', 70)
+    await nextTick()
+    expect(JSON.parse(localStorage.getItem(KEY_RGB) ?? 'null')).toEqual([0, 0, 70])
+  })
+
+  it('keeps the latest switch intent when the previous write is slow', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    const { release, applied } = holdWrite('r', 0)
+
+    await toggle(w).trigger('click')
+    expect(writes()).toEqual([['r', 0]])
+    await toggle(w).trigger('click')
+    await flushPromises()
+    release()
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 0], ['r', 90], ['g', 40], ['b', 20]])
+    expect(['r', 'g', 'b'].map(id => applied.get(id))).toEqual([90, 40, 20])
+  })
+
+  it('skips a queued sequence that a newer click superseded before it started', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    const { release, applied } = holdWrite('r', 0)
+
+    await toggle(w).trigger('click')   // off, held
+    await toggle(w).trigger('click')   // on, queued
+    await toggle(w).trigger('click')   // off again, supersedes the queued on
+    release()
+    await flushPromises()
+
+    expect(writes()).toEqual([['r', 0], ['r', 0], ['g', 0], ['b', 0]])
+    expect(['r', 'g', 'b'].map(id => applied.get(id))).toEqual([0, 0, 0])
+  })
+
+  it('keeps showing on when an off command leaves one channel on', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+
+    writeMock.mockRejectedValueOnce(new Error('rejected'))
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 0]])
+
+    setValue('g', 0)
+    await nextTick()
+    setValue('b', 0)
+    await nextTick()
+    expect(w.text()).toContain('widgets.licht.stateOn')
+
+    // the retry switches off and the next on still restores the colour from before the first attempt
+    writeMock.mockClear()
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 0]])
+    setValue('r', 0)
+    await nextTick()
+    writeMock.mockClear()
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 90], ['g', 40], ['b', 20]])
+  })
+
+  it('leaves a newer click its optimistic state when a superseded sequence had a failed write', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', dp_switch: 'sw', ...RGB })
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    writeMock.mockImplementation(async (id, value) => {
+      if (id === 'r' && value === 0) throw new Error('rejected')
+      if (id === 'sw' && value === false) await gate
+    })
+
+    await toggle(w).trigger('click')   // off: red fails, switching object held
+    await flushPromises()
+    await toggle(w).trigger('click')   // on: supersedes while the switching object write is in flight
+    release()
+    await flushPromises()
+
+    expect(writes().slice(-4)).toEqual([['r', 90], ['g', 40], ['b', 20], ['sw', true]])
+    expect(w.text()).toContain('widgets.licht.stateOn')
+  })
+
+  it('clears a pending off when a colour is picked', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    writeMock.mockRejectedValueOnce(new Error('rejected'))
+    await toggle(w).trigger('click')
+    await flushPromises()
+
+    const canvas = w.find('canvas')
+    await canvas.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await canvas.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+    setValue('r', 255)
+    setValue('g', 0)
+    setValue('b', 0)
+    await nextTick()
+
+    expect(JSON.parse(localStorage.getItem(KEY_RGB) ?? 'null')).toEqual([255, 0, 0])
+  })
+})
