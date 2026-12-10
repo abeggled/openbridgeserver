@@ -136,6 +136,8 @@ class MqttAdapter(AdapterBase):
         self._client: Any = None
         self._subscribed: set[str] = set()
         self._subscription_lock = asyncio.Lock()
+        # set when a live subscription change failed; the session retries it
+        self._resync_subscriptions = asyncio.Event()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -227,7 +229,8 @@ class MqttAdapter(AdapterBase):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("MQTT adapter: updating subscriptions failed — retried on reconnect")
+                logger.exception("MQTT adapter: updating subscriptions failed — retrying in 5 s")
+                self._resync_subscriptions.set()
 
     async def _sync_subscriptions(self, client: Any) -> None:
         """Subscribe new topics and unsubscribe dropped ones on ``client``."""
@@ -238,7 +241,13 @@ class MqttAdapter(AdapterBase):
                 self._subscribed.discard(topic)
                 logger.info("MQTT adapter unsubscribed: %s", topic)
             for topic in sorted(wanted - self._subscribed):
-                await client.subscribe(topic)
+                try:
+                    await client.subscribe(topic)
+                except ValueError as exc:
+                    # Paho rejects the topic itself (e.g. empty): no retry helps, and
+                    # failing the whole sync would end the session publishing shares.
+                    logger.warning("MQTT adapter: cannot subscribe %r: %s — skipped", topic, exc)
+                    continue
                 self._subscribed.add(topic)
                 logger.info("MQTT adapter subscribed: %s", topic)
 
@@ -269,6 +278,8 @@ class MqttAdapter(AdapterBase):
                 ) as client:
                     try:
                         self._client = client
+                        # the full sync below also covers a pending retry of the last session
+                        self._resync_subscriptions.clear()
                         await self._sync_subscriptions(client)
                         await self._publish_status(
                             True,
@@ -282,6 +293,7 @@ class MqttAdapter(AdapterBase):
                         async with asyncio.TaskGroup() as workers:
                             workers.create_task(self._publish_worker(client), name="mqtt-adapter-pub")
                             workers.create_task(self._receive_worker(client), name="mqtt-adapter-sub")
+                            workers.create_task(self._resubscribe_worker(client), name="mqtt-adapter-resub")
                     finally:
                         self._client = None
                         self._subscribed.clear()
@@ -302,10 +314,30 @@ class MqttAdapter(AdapterBase):
             if self._pending_publish is None:
                 self._pending_publish = await self._publish_queue.get()
             topic, payload, retain = self._pending_publish
-            await client.publish(topic, payload, retain=retain)
-            # only a completed publish is dropped; a failed one is retried after reconnect
+            try:
+                await client.publish(topic, payload, retain=retain)
+            except (ValueError, TypeError) as exc:
+                # Paho rejects the message itself (e.g. a wildcard topic): it can never
+                # be sent, so drop it instead of blocking every later message.
+                self._pending_publish = None
+                logger.warning("MQTT adapter: publish to %r rejected: %s — dropped", topic, exc)
+                continue
+            # only a completed publish is dropped; a connection failure is retried after reconnect
             self._pending_publish = None
             logger.info("MQTT adapter → %s retain=%s", topic, retain)
+
+    async def _resubscribe_worker(self, client: Any) -> None:
+        # A live subscription change that failed (e.g. a SUBSCRIBE timeout) is retried
+        # on the same connection; a broken connection ends the session elsewhere.
+        while True:
+            await self._resync_subscriptions.wait()
+            await asyncio.sleep(5)
+            self._resync_subscriptions.clear()
+            try:
+                await self._sync_subscriptions(client)
+            except Exception:
+                logger.exception("MQTT adapter: updating subscriptions failed — retrying in 5 s")
+                self._resync_subscriptions.set()
 
     async def _receive_worker(self, client: Any) -> None:
         # Iterating also detects a lost connection while there is nothing to publish.

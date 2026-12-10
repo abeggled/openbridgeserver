@@ -605,7 +605,8 @@ class TestOnBindingsReloaded:
         await adapter._on_bindings_reloaded()
 
         assert adapter._subscribed == set()
-        assert "retried on reconnect" in caplog.text
+        assert "retrying in 5 s" in caplog.text
+        assert adapter._resync_subscriptions.is_set()
 
     @pytest.mark.asyncio
     async def test_reload_propagates_cancellation(self, adapter):
