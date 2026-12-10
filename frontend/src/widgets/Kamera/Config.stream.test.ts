@@ -195,4 +195,43 @@ describe('Kamera config — camera server source', () => {
     await flushPromises()
     expect(options(w, 'kamera-config-tile-src')).toEqual([''])
   })
+
+  it('keeps the selected server streams when an older request finishes last', async () => {
+    let finishFirst!: (value: typeof FRIGATE_CAMERAS) => void
+    api.cameras.mockImplementation((id: string) => id === 'fr'
+      ? new Promise(resolve => { finishFirst = resolve })
+      : Promise.resolve(GO2RTC_CAMERAS))
+    const w = mountConfig()
+    await flushPromises()
+    const server = w.get('[data-testid="kamera-config-instance"]')
+    await server.setValue('fr')
+    await server.setValue('g2')
+    await flushPromises()
+    expect(options(w, 'kamera-config-tile-src')).toEqual(['', 'a', 'b'])
+    finishFirst(FRIGATE_CAMERAS)
+    await flushPromises()
+    expect((server.element as HTMLSelectElement).value).toBe('g2')
+    expect(options(w, 'kamera-config-tile-src')).toEqual(['', 'a', 'b'])
+  })
+
+  it('ignores a late failure from a previously selected server', async () => {
+    let failFirst!: (reason: Error) => void
+    let finishSecond!: (value: typeof GO2RTC_CAMERAS) => void
+    api.cameras.mockImplementation((id: string) => id === 'fr'
+      ? new Promise((_resolve, reject) => { failFirst = reject })
+      : new Promise(resolve => { finishSecond = resolve }))
+    const w = mountConfig()
+    await flushPromises()
+    const server = w.get('[data-testid="kamera-config-instance"]')
+    await server.setValue('fr')
+    await server.setValue('g2')
+    failFirst(new Error('rejected'))
+    await flushPromises()
+    // the current request is still loading
+    expect(w.text()).toContain('widgets.kamera.loadingCameras')
+    finishSecond(GO2RTC_CAMERAS)
+    await flushPromises()
+    expect(w.find('[data-testid="kamera-config-cameras-error"]').exists()).toBe(false)
+    expect(options(w, 'kamera-config-tile-src')).toEqual(['', 'a', 'b'])
+  })
 })

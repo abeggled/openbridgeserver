@@ -498,8 +498,9 @@ def test_stream_source_password_is_redacted_for_non_admins_and_restored() -> Non
     assert adapters_api._redact_instance_config(adapter_type, config)["password"] == REDACTED
     assert adapters_api._redact_instance_config(adapter_type, config, privileged=True) == config
 
-    restored = adapters_api._restore_redacted_token(adapter_type, config, {**config, "password": REDACTED})
+    restored = adapters_api._restore_redacted_secrets(adapter_type, config, {**config, "password": REDACTED})
     assert restored["password"] == "secret"
-    changed = adapters_api._restore_redacted_token(adapter_type, config, {**config, "password": "new"})
+    changed = adapters_api._restore_redacted_secrets(adapter_type, config, {**config, "password": "new"})
     assert changed["password"] == "new"
-    assert adapters_api._restore_redacted_token(adapter_type, {}, {"password": REDACTED}) == {"password": ""}
+    # Without a stored password the placeholder is dropped instead of saved (#1400).
+    assert adapters_api._restore_redacted_secrets(adapter_type, {}, {"password": REDACTED}) == {}

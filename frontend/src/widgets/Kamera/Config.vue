@@ -118,21 +118,28 @@ async function loadInstances() {
   }
 }
 
+// Nur die Antwort der zuletzt gestarteten Abfrage zählt: wechselt der Server, während
+// eine Liste noch lädt, darf die ältere Antwort die neue Auswahl nicht überschreiben.
+let camerasRequest = 0
+
 async function loadCameras() {
+  const request = ++camerasRequest
   cameras.value = []
   groupsCameras.value = false
   camerasError.value = false
+  camerasLoading.value = false
   if (!streamInstanceId.value) return
   camerasLoading.value = true
   try {
     // Frigate gruppiert Haupt-/Substream je Kamera; bei go2rtc ist jeder Stream eine „Kamera“.
     const list = await cameraStreams.cameras(streamInstanceId.value)
+    if (request !== camerasRequest) return
     cameras.value = list.cameras
     groupsCameras.value = list.grouped
   } catch {
-    camerasError.value = true
+    if (request === camerasRequest) camerasError.value = true
   } finally {
-    camerasLoading.value = false
+    if (request === camerasRequest) camerasLoading.value = false
   }
 }
 

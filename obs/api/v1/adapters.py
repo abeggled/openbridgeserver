@@ -60,7 +60,7 @@ from obs.api.v1.bindings import (
     _validate_adapter_binding,
     system_datapoint_bindable,
 )
-from obs.api.v1.redaction import REDACTED, redact_sensitive_fields
+from obs.api.v1.redaction import REDACTED, redact_sensitive_fields, restore_redacted_fields, secret_field_names
 from obs.db.database import Database, get_db
 
 logger = logging.getLogger(__name__)
@@ -393,25 +393,25 @@ def _preserve_redacted_message_config_secrets(stored_config: dict[str, Any], inc
     return merged
 
 
+def _secret_config_fields(adapter_type: str) -> tuple[str, ...]:
+    """Secret config fields of an adapter type, as its ``config_schema`` marks them (#1400)."""
+    cls = adapter_registry.get_class(adapter_type)
+    return secret_field_names(getattr(cls, "config_schema", None))
+
+
 def _redact_instance_config(adapter_type: str, config: dict[str, Any], *, privileged: bool = False) -> dict[str, Any]:
     if adapter_type == "MESSAGE":
         return _redact_message_config(config)
-    if adapter_type == "HOME_ASSISTANT" and not privileged:
-        # Only admins configure HA instances; a delegated reader never sees the token (#1392).
-        return redact_sensitive_fields(config, ("token",))
-    if adapter_type == "GO2RTC" and not privileged:
-        # Camera stream sources (#1479): only admins see the go2rtc password.
-        return redact_sensitive_fields(config, ("password",))
-    return config
+    if privileged:
+        # Admins configure instances in the Admin GUI and keep seeing the real values.
+        return config
+    # Delegated readers never see a secret the schema marks with `format: password` (#1392, #1400).
+    return redact_sensitive_fields(config, _secret_config_fields(adapter_type))
 
 
-def _restore_redacted_token(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Keep the stored HA token when a client sends the redacted placeholder back."""
-    if adapter_type == "HOME_ASSISTANT" and incoming.get("token") == REDACTED:
-        return {**incoming, "token": stored.get("token", "")}
-    if adapter_type == "GO2RTC" and incoming.get("password") == REDACTED:
-        return {**incoming, "password": stored.get("password", "")}
-    return incoming
+def _restore_redacted_secrets(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Keep the stored secrets wherever a client sends the redacted placeholder back."""
+    return restore_redacted_fields(stored, incoming, _secret_config_fields(adapter_type))
 
 
 def _instance_out(row: Any, instance: Any | None, *, privileged: bool) -> AdapterInstanceOut:
@@ -675,7 +675,7 @@ async def update_instance(
         enabled_new = body.enabled if body.enabled is not None else bool(row["enabled"])
         config_raw = row["config"]
         if body.config is not None:
-            config_new = _restore_redacted_token(row["adapter_type"], json.loads(config_raw) if config_raw else {}, body.config)
+            config_new = _restore_redacted_secrets(row["adapter_type"], json.loads(config_raw) if config_raw else {}, body.config)
             if row["adapter_type"] == "MESSAGE":
                 stored_config = json.loads(config_raw) if config_raw else {}
                 try:
@@ -802,7 +802,7 @@ async def test_instance(
 
     if body and body.config:
         stored = json.loads(row["config"]) if row["config"] else {}
-        config_dict = _restore_redacted_token(row["adapter_type"], stored, body.config)  # bereits dict durch Pydantic
+        config_dict = _restore_redacted_secrets(row["adapter_type"], stored, body.config)  # bereits dict durch Pydantic
     else:
         raw = row["config"] or "{}"
         config_dict = json.loads(raw) if isinstance(raw, str) else raw
@@ -2538,13 +2538,10 @@ async def update_adapter_config(
     cls = adapter_registry.get_class(adapter_type)
     if cls is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Adapter '{adapter_type}' nicht registriert")
-    config_new = body.config
-    if adapter_type == "HOME_ASSISTANT":
-        row = await db.fetchone("SELECT config FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
-        config_new = _restore_redacted_token(adapter_type, json.loads(row["config"]) if row is not None and row["config"] else {}, body.config)
+    row = await db.fetchone("SELECT config FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
+    stored_config = json.loads(row["config"]) if row is not None and row["config"] else {}
+    config_new = _restore_redacted_secrets(adapter_type, stored_config, body.config)
     if adapter_type == "MESSAGE":
-        row = await db.fetchone("SELECT * FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
-        stored_config = json.loads(row["config"]) if row is not None and row["config"] else {}
         try:
             config_new = _preserve_redacted_message_config_secrets(stored_config, body.config)
             _reject_unresolved_redacted_message_config(config_new)
@@ -2585,7 +2582,7 @@ async def get_adapter_config(
         return AdapterConfigOut(adapter_type=adapter_type, config={}, enabled=True, updated_at=None)
     return AdapterConfigOut(
         adapter_type=adapter_type,
-        # Readable by every authenticated user: never show the HA token here.
+        # Readable by every authenticated user: never show a schema-marked secret here.
         config=_redact_instance_config(adapter_type, json.loads(row["config"])),
         enabled=bool(row["enabled"]),
         updated_at=row["updated_at"],
