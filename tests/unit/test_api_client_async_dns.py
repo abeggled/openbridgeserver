@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from obs.logic.manager import LogicManager
 from tests.unit._api_client_fakes import serve_via_request
@@ -112,3 +115,66 @@ def test_api_client_after_host_check_resolves_target_off_the_event_loop(mock_cli
     assert outputs["ac2"]["success"] is True
     assert mock_client.request.await_count == 2
     assert len(resolver.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay", [False, True], ids=["direct", "after-host-check"])
+async def test_disabled_graph_does_not_start_a_post_after_dns(replay):
+    """Review finding on PR #1524: the run rechecks its graph generation once the target is resolved."""
+    target = "https://receiver.example/action"
+    api = node("post", "api_client", {"url": target, "method": "POST"})
+    if replay:
+        flow = _flow(
+            [
+                node("get", "api_client", {"url": "https://receiver.example/check", "method": "GET"}),
+                node("hc", "host_check", {"host": "test.invalid", "timeout_s": 1, "count": 1}),
+                api,
+            ],
+            [edge("get", "hc", "success", "trigger"), edge("hc", "post", "reachable", "trigger")],
+        )
+        overrides = {"get": {"trigger": True}}
+    else:
+        flow = _flow([api])
+        overrides = {"post": {"trigger": True}}
+
+    manager = _make_manager()
+    manager._graphs["g"] = ("test", True, flow)
+    manager._db.fetchall.return_value = [{"id": "g", "name": "test", "enabled": 0, "flow_data": flow.model_dump_json(), "node_state": None}]
+
+    loop = asyncio.get_running_loop()
+    resolving = asyncio.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def resolve(url):
+        if url == target:
+            loop.call_soon_threadsafe(resolving.set)
+            release.wait(0.5)
+        return [url], {}, {}
+
+    async def request(method, url, **kwargs):
+        if method == "POST":
+            order.append("POST")
+        return _mock_response(200, {"ok": True})
+
+    http = AsyncMock()
+    http.request.side_effect = request
+    serve_via_request(http)
+    ws = SimpleNamespace(has_logic_debug_subscribers=lambda _graph_id: False)
+    with (
+        patch("obs.logic.manager._build_api_client_fetch_targets", side_effect=resolve),
+        patch("obs.logic.manager.httpx.AsyncClient") as client_cls,
+        patch("obs.logic.manager._ping_host", new_callable=AsyncMock, return_value=(True, 1.0)),
+        patch("obs.api.v1.websocket.get_ws_manager", return_value=ws),
+    ):
+        client_cls.return_value.__aenter__.return_value = http
+        run = asyncio.create_task(manager.execute_graph_debug("g", overrides))
+        try:
+            await asyncio.wait_for(resolving.wait(), 3)
+            manager.invalidate_cache("g")
+            await manager.reload()
+            order.append("disabled")
+        finally:
+            release.set()
+            await asyncio.wait_for(run, 3)
+    assert order == ["disabled"]

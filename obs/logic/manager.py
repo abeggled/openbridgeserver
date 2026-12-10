@@ -6899,6 +6899,10 @@ class LogicManager:
                 outputs[node.id].update({"response": str(exc), "status": None, "success": False})
                 target_set.add(node.id)
                 return True
+            # Während der Auflösung kann das Blatt gespeichert oder deaktiviert
+            # worden sein: dieser Lauf startet dann keine Anfrage mehr (#529).
+            if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                raise _ObsoleteGraphExecution
             method = (node.data.get("method", "GET") or "GET").upper()
             content_type = node.data.get("content_type", "application/json")
             resp_type = node.data.get("response_type", "application/json")
@@ -7386,6 +7390,9 @@ class LogicManager:
                     post_api_hc_api_clients.add(node.id)
                     triggered_api_clients.add(node.id)
                     continue
+                # Wie in _run_api_client_node: kein Request eines veralteten Laufs (#529).
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
                 method = (node.data.get("method", "GET") or "GET").upper()
                 content_type = node.data.get("content_type", "application/json")
                 resp_type = node.data.get("response_type", "application/json")
