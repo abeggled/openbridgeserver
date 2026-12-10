@@ -3083,7 +3083,12 @@ class LogicManager:
                 now = datetime.now(self._cron_timezone())
                 it = croniter(cron_expr, now)
                 next_dt = it.get_next(datetime)
-                wait_s = max(0.0, (next_dt - now).total_seconds())
+                # Measure the wait in absolute time (#1393). Both values share one
+                # ZoneInfo, and Python subtracts such datetimes as wall clock times,
+                # ignoring the UTC offset: in the repeated hour after the change to
+                # winter time, 02:00 (second pass) minus 02:00:01 (first pass) is -1 s
+                # instead of 3599 s, and the graph fired again and again for an hour.
+                wait_s = max(0.0, next_dt.timestamp() - now.timestamp())
                 logger.debug(
                     "Cron graph %s: sleeping %.0fs until %s",
                     graph_id[:8],
