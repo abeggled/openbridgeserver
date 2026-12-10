@@ -7977,20 +7977,20 @@ class LogicManager:
                 # targets only; the other providers still deliver.
                 option_errors: list[str] = []
                 if pushover_refs:
-                    pushover_options = {field: node.data.get(field) for field in ("sound", "format", "ttl", "timestamp", "retry", "expire")}
-                    for field in ("url", "url_title", "image_url"):
-                        connected_value = out.get(f"_{field}")
+                    pushover_options = {option: node.data.get(option) for option in ("sound", "format", "ttl", "timestamp", "retry", "expire")}
+                    for option in ("url", "url_title", "image_url"):
+                        connected_value = out.get(f"_{option}")
                         if connected_value is not None:
-                            pushover_options[field] = _msg_to_str(connected_value)
+                            pushover_options[option] = _msg_to_str(connected_value)
                             continue
                         resolved_option = _resolve_node_text(
                             node,
-                            str(node.data.get(field) or ""),
-                            None if field == "url_title" else encode_url_value,
+                            str(node.data.get(option) or ""),
+                            None if option == "url_title" else encode_url_value,
                         )
                         option_errors.extend(resolved_option.errors)
-                        pushover_options[field] = resolved_option.text
-                    pushover_options = {field: value for field, value in pushover_options.items() if value not in (None, "")}
+                        pushover_options[option] = resolved_option.text
+                    pushover_options = {option: value for option, value in pushover_options.items() if value not in (None, "")}
                 if variable_errors:
                     outputs[node.id]["__error__"] = "; ".join(variable_errors)
                     logger.warning("Graph %s: notification variable error: %s", graph_id[:8], outputs[node.id]["__error__"])
