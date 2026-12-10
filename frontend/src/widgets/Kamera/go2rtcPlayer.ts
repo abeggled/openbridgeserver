@@ -94,6 +94,8 @@ export class Go2rtcPlayer {
     this.stopped = false
     const gen = ++this.generation
     for (const mode of this.opts.modes) {
+      // Ohne WebRTC im Browser (abgeschaltet oder nicht vorhanden) gleich zum nächsten Modus.
+      if (mode === 'webrtc' && typeof globalThis.RTCPeerConnection !== 'function') continue
       let target: SocketTarget | null
       try {
         target = await this.opts.target(mode)

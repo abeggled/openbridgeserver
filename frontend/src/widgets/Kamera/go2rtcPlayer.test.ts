@@ -513,6 +513,23 @@ describe('MSE', () => {
 // ── Ablauf ───────────────────────────────────────────────────────────────────
 
 describe('Go2rtcPlayer flow', () => {
+  it('skips WebRTC without asking for its target when the browser has no RTCPeerConnection', async () => {
+    vi.stubGlobal('RTCPeerConnection', undefined)
+    const target = vi.fn(async (mode: PlayerMode) => targets[mode] as SocketTarget | null)
+    const player = makePlayer(['webrtc', 'mse'], { target })
+    const done = player.start()
+    await flush()
+    lastMS().open()
+    const ws = lastWS()
+    await ws.open()
+    await ws.receive(JSON.stringify({ type: 'mse', value: 'video/mp4; codecs="avc1.640029"' }))
+    video.playing()
+    await done
+    expect(target.mock.calls.map(c => c[0])).toEqual(['mse'])
+    expect(FakePC.instances).toHaveLength(0)
+    expect(events.filter(e => e.type !== 'audio')).toEqual([{ type: 'mode', mode: 'mse' }, { type: 'playing', mode: 'mse' }])
+  })
+
   it('skips unavailable modes and reports failed when none is left', async () => {
     targets = { webrtc: null, mse: new Error('stream-info') }
     await makePlayer().start()
