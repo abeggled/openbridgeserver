@@ -127,10 +127,12 @@ class SQLiteHistoryPlugin(HistoryPlugin):
         sql_fn = {"avg": "AVG", "min": "MIN", "max": "MAX"}.get(fn, "AVG")
 
         if minutes >= 60:
+            # Booleans are stored as JSON 'true'/'false'; CAST would turn both into 0.
+            # Map them to 1/0 so the result matches the Python path below one hour (#1432).
             rows = await self._db.fetchall(
                 f"""SELECT
                        {bucket_expr} AS bucket,
-                       {sql_fn}(CAST(value AS REAL)) AS v,
+                       {sql_fn}(CAST(CASE value WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE value END AS REAL)) AS v,
                        COUNT(*) AS n
                     FROM history_values
                     WHERE datapoint_id=? AND ts >= ? AND ts <= ?
