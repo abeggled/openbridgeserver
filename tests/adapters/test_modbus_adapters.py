@@ -2449,8 +2449,12 @@ class TestSharedBusAcquireTimeout:
         soon as they finish, so the queue ahead of a read stays longer than the
         bound. A read that gave up its waiter slot on every timeout would rejoin
         at the tail forever and starve silently; it must keep its place and run."""
-        reader, client = await self._connect_shared("10.9.9.27", 0.3)
-        sibling, _ = await self._connect_shared("10.9.9.27", 0.3)
+        # The bound has to outlast scheduler stalls of a loaded CI runner (coverage
+        # tracing, GC): with 0.3 s / 0.1 s a single stall above 0.3 s between two
+        # completions made the read give up and yield None. Every timing below is
+        # scaled by 3, so the queue ahead of the read still exceeds the bound.
+        reader, client = await self._connect_shared("10.9.9.27", 1.0)
+        sibling, _ = await self._connect_shared("10.9.9.27", 1.0)
         stop = asyncio.Event()
 
         async def poller():
@@ -2458,9 +2462,9 @@ class TestSharedBusAcquireTimeout:
             # the queue on a timeout always rejoins behind all of them.
             while not stop.is_set():
                 async with sibling._modbus_io_context(bounded=False):
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.3)
 
-        # Eight pollers keep ~0.8 s of transactions queued ahead of the read (bound 0.3 s).
+        # Eight pollers keep ~2.4 s of transactions queued ahead of the read (bound 1.0 s).
         pollers = [asyncio.create_task(poller()) for _ in range(8)]
         await asyncio.sleep(0.05)
         try:
@@ -2469,9 +2473,9 @@ class TestSharedBusAcquireTimeout:
                 async with reader._modbus_io_context() as c:
                     return c
 
-            # With a fixed queue place the read runs after ~0.8 s; a read that rejoins
+            # With a fixed queue place the read runs after ~2.4 s; a read that rejoins
             # the tail on every timeout never gets there.
-            assert await asyncio.wait_for(read(), timeout=2.0) is client
+            assert await asyncio.wait_for(read(), timeout=6.0) is client
         finally:
             stop.set()
             await asyncio.gather(*pollers)

@@ -1293,6 +1293,40 @@
         "autoreset_delay_ms": {
           "title": "Reset delay (ms)"
         }
+      },
+      "GO2RTC": {
+        "server_type": {
+          "title": "Server type",
+          "description": "go2rtc: standalone go2rtc instance, every stream is its own choice. frigate: Frigate NVR, the widget offers its cameras with main and sub stream."
+        },
+        "host": {
+          "title": "Host",
+          "description": "Hostname or IP address of the go2rtc or Frigate server"
+        },
+        "port": {
+          "title": "Port",
+          "description": "Empty = default of the server type: go2rtc 1984, Frigate 5000 (internal API without login). Frigate with login: 8971, usually with SSL/TLS."
+        },
+        "ssl": {
+          "title": "Use SSL/TLS",
+          "description": "Connect via HTTPS/WSS instead of HTTP/WS"
+        },
+        "verify_tls": {
+          "title": "Verify certificate",
+          "description": "Turn off for self-signed certificates"
+        },
+        "username": {
+          "title": "Username",
+          "description": "Optional. go2rtc: api.username from the go2rtc configuration. Frigate: user for the login on port 8971."
+        },
+        "password": {
+          "title": "Password",
+          "description": "Password for the username"
+        },
+        "mse_mode": {
+          "title": "MSE transport",
+          "description": "direct: the browser fetches the MSE stream itself (no load on OBS; only without login and without an HTTPS Visu). proxy: OBS relays the stream (remote access, HTTPS Visu or login). WebRTC media always flow directly."
+        }
       }
     },
     "statusDetail": {
@@ -1336,7 +1370,11 @@
       "webhookPrefixConflict": "Path prefix {prefix} overlaps the prefix of another instance",
       "webhookDuplicateSlug": "Duplicate slug(s) ignored: {slugs}",
       "webhookInvalidConfig": "Invalid instance configuration",
-      "haActionFailed": "Home Assistant rejected {action}"
+      "haActionFailed": "Home Assistant rejected {action}",
+      "streamSourceNoHost": "No host configured",
+      "streamSourceConnected": "Connected",
+      "streamSourceDisconnected": "Disconnected",
+      "streamSourceUnreachable": "Unreachable: {error}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter type '{type}' not registered",

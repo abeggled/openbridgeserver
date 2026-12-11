@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel, Field
 
+import obs.adapters.go2rtc.adapter
 import obs.adapters.homeassistant.adapter
 import obs.adapters.iobroker.adapter
 import obs.adapters.knx.adapter
@@ -46,6 +47,7 @@ CASES = {
     "MQTT": (("password",), {"host": "mq", "username": "u", "password": "pw"}),
     "SNMP": (("auth_key", "priv_key"), {"security_name": "s", "auth_key": "ak", "priv_key": "pk"}),
     "HOME_ASSISTANT": (("token",), {"host": "ha", "token": "LLAT"}),
+    "GO2RTC": (("password",), {"host": "g2", "username": "u", "password": "pw"}),
 }
 ADAPTER_TYPES = list(CASES)
 

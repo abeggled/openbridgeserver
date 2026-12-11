@@ -73,6 +73,9 @@ logger = logging.getLogger(__name__)
 _run_graph_executor_in_worker = asyncio.to_thread
 _run_graph_state_copy_in_worker = asyncio.to_thread
 _run_logic_debug_serialization_in_worker = asyncio.to_thread
+# DNS-Auflösung der API-Client-Ziele (#529); eigener Alias wie oben, damit Tests,
+# die asyncio.to_thread für das WoL-Paket ersetzen, sie nicht mit abfangen.
+_resolve_api_client_targets_in_worker = asyncio.to_thread
 _MISSING_STATE = object()
 
 
@@ -1924,6 +1927,10 @@ class LogicManager:
         # recorded its trigger level: an older run finishing later does not
         # overwrite it (runs overlap while one waits on an action).
         self._timer_run_seqs = itertools.count(1)
+        # Run sequence of the latest run that committed each Memory node, per
+        # graph.  Memory commits after a run's async actions, so an older run
+        # resuming late must not overwrite a value a newer run already stored.
+        self._memory_commit_seqs: dict[str, dict[str, int]] = {}
         self._timer_level_seqs: dict[str, dict[str, int]] = {}
         # Replaced when a sheet's timers are forgotten (reset) and dropped when
         # the sheet is deleted, so a run still in flight does not bring them back.
@@ -2031,6 +2038,8 @@ class LogicManager:
             self._prune_graph_executor_lock(graph_id)
         for graph_id in set(self._hysteresis) - live_graph_ids:
             self._hysteresis.pop(graph_id, None)
+        for graph_id in set(self._memory_commit_seqs) - live_graph_ids:
+            self._memory_commit_seqs.pop(graph_id, None)
         for graph_id in (
             set(self._timers) | set(self._timer_epochs) | set(self._timer_level_seqs) | self._timers_adopted | self._timer_dirty
         ) - live_graph_ids:
@@ -4977,6 +4986,10 @@ class LogicManager:
                         pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
                         outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
                         _merge_worker_state(base_hyst, execution_hyst, hyst)
+                        # The worker snapshot is discarded from here on. Point the
+                        # executor at the live state, or the deferred Memory commit
+                        # below would land in that snapshot and be lost (#1263).
+                        executor.hysteresis_state = hyst
                 finally:
                     self._prune_graph_executor_lock(graph_id)
             else:
@@ -6888,12 +6901,18 @@ class LogicManager:
                 target_set.add(node.id)
                 return True
             try:
-                request_urls, pinned_headers, request_extensions = _build_api_client_fetch_targets(url)
+                # DNS-Auflösung im Worker-Thread: ein langsamer Resolver darf den
+                # Event-Loop (Adapter, WebSocket, API) nicht anhalten (#529).
+                request_urls, pinned_headers, request_extensions = await _resolve_api_client_targets_in_worker(_build_api_client_fetch_targets, url)
             except ValueError as exc:
                 logger.warning("Graph %s: blocked api_client target %s: %s", graph_id[:8], url, exc)
                 outputs[node.id].update({"response": str(exc), "status": None, "success": False})
                 target_set.add(node.id)
                 return True
+            # Während der Auflösung kann das Blatt gespeichert oder deaktiviert
+            # worden sein: dieser Lauf startet dann keine Anfrage mehr (#529).
+            if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                raise _ObsoleteGraphExecution
             method = (node.data.get("method", "GET") or "GET").upper()
             content_type = node.data.get("content_type", "application/json")
             resp_type = node.data.get("response_type", "application/json")
@@ -7372,13 +7391,18 @@ class LogicManager:
                     triggered_api_clients.add(node.id)
                     continue
                 try:
-                    request_urls, pinned_headers, request_extensions = _build_api_client_fetch_targets(url)
+                    request_urls, pinned_headers, request_extensions = await _resolve_api_client_targets_in_worker(
+                        _build_api_client_fetch_targets, url
+                    )
                 except ValueError as exc:
                     logger.warning("Graph %s: blocked api_client target %s: %s", graph_id[:8], url, exc)
                     outputs[node.id].update({"response": str(exc), "status": None, "success": False})
                     post_api_hc_api_clients.add(node.id)
                     triggered_api_clients.add(node.id)
                     continue
+                # Wie in _run_api_client_node: kein Request eines veralteten Laufs (#529).
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
                 method = (node.data.get("method", "GET") or "GET").upper()
                 content_type = node.data.get("content_type", "application/json")
                 resp_type = node.data.get("response_type", "application/json")
@@ -7970,20 +7994,20 @@ class LogicManager:
                 # targets only; the other providers still deliver.
                 option_errors: list[str] = []
                 if pushover_refs:
-                    pushover_options = {field: node.data.get(field) for field in ("sound", "format", "ttl", "timestamp", "retry", "expire")}
-                    for field in ("url", "url_title", "image_url"):
-                        connected_value = out.get(f"_{field}")
+                    pushover_options = {option: node.data.get(option) for option in ("sound", "format", "ttl", "timestamp", "retry", "expire")}
+                    for option in ("url", "url_title", "image_url"):
+                        connected_value = out.get(f"_{option}")
                         if connected_value is not None:
-                            pushover_options[field] = _msg_to_str(connected_value)
+                            pushover_options[option] = _msg_to_str(connected_value)
                             continue
                         resolved_option = _resolve_node_text(
                             node,
-                            str(node.data.get(field) or ""),
-                            None if field == "url_title" else encode_url_value,
+                            str(node.data.get(option) or ""),
+                            None if option == "url_title" else encode_url_value,
                         )
                         option_errors.extend(resolved_option.errors)
-                        pushover_options[field] = resolved_option.text
-                    pushover_options = {field: value for field, value in pushover_options.items() if value not in (None, "")}
+                        pushover_options[option] = resolved_option.text
+                    pushover_options = {option: value for option, value in pushover_options.items() if value not in (None, "")}
                 if variable_errors:
                     outputs[node.id]["__error__"] = "; ".join(variable_errors)
                     logger.warning("Graph %s: notification variable error: %s", graph_id[:8], outputs[node.id]["__error__"])
@@ -8413,6 +8437,7 @@ class LogicManager:
         # the final graph outputs, not executor placeholders from an earlier pass.
         memory_commit_overrides = _debug_run_overrides(aug_overrides)
         blocked_memory_inputs: set[tuple[str, str]] = set()
+        memory_commit_seqs = self._memory_commit_seqs.setdefault(graph_id, {})
         for memory_node in flow.nodes:
             if memory_node.type != "memory":
                 continue
@@ -8422,7 +8447,13 @@ class LogicManager:
             data_origins = _cf_changed_stateful_relay_origins.get(memory_node.id, {}).get("in", set())
             if data_origins and not any(_origin_pulsed(origin) for origin in data_origins):
                 blocked_memory_inputs.add((memory_node.id, "in"))
-        executor.commit_memory_inputs(outputs, memory_commit_overrides, blocked_memory_inputs)
+            # Runs of a sheet interleave across the awaits above, also across a
+            # save/reload that keeps the state: a newer run that already stored
+            # this Memory value wins over this one (#1263).
+            if memory_commit_seqs.get(memory_node.id, 0) > timer_run_seq:
+                blocked_memory_inputs.update({(memory_node.id, "in"), (memory_node.id, "reset")})
+        for committed_memory_id in executor.commit_memory_inputs(outputs, memory_commit_overrides, blocked_memory_inputs):
+            memory_commit_seqs[committed_memory_id] = timer_run_seq
 
         timer_ids = {node.id for node in flow.nodes if node.type in TIMER_NODE_TYPES}
         pulse_ids = {node_id for node_id in timer_ids if _node_type_by_id.get(node_id) == "timer_pulse"}
