@@ -133,7 +133,7 @@ MeteoSwiss-Modell zusätzlich „Quelle: MeteoSwiss“.
 Der API-Key ist Teil der Adresse und damit Teil der Seitenkonfiguration. Jeder, der die
 Visu-Seite öffnen darf, kann ihn auslesen. Nach einem Wechsel zu Open-Meteo merkt sich das
 Widget die Adresse für einen späteren Wechsel zurück; diese gemerkte Adresse sehen nur Benutzer,
-die die Seite bearbeiten dürfen.
+die die Seite bearbeiten dürfen. Kopiert jemand ohne dieses Recht die Seite, fehlt sie in der Kopie.
 :::
 
 ### Einstellungen

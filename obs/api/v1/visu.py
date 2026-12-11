@@ -1059,6 +1059,8 @@ async def copy_node(
             new_pc = pc.model_copy(update={"widgets": new_widgets})
         else:
             new_pc = PageConfig()
+        # Die Kopie erhält Editor-Felder nur, wer die Quelle bearbeiten darf (#982).
+        new_pc = await _without_inactive_weather_urls(db, principal, node_id, new_pc)
         if source.type == "PAGE":
             await _check_page_datapoint_policy(
                 db,

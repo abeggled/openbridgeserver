@@ -123,3 +123,61 @@ async def test_export_hides_the_inactive_url_from_readers_only(client, auth_head
         assert "DUMMYKEY" in admin.text
     finally:
         await client.delete(f"/api/v1/visu/nodes/{page_id}", headers=auth_headers)
+
+
+async def _copy(client, headers, page_id: str, parent_id: str) -> dict:
+    resp = await client.post(
+        f"/api/v1/visu/nodes/{page_id}/copy",
+        json={"target_parent_id": parent_id, "new_name": f"copy-{uuid.uuid4().hex[:8]}"},
+        headers=headers,
+    )
+    assert resp.status_code in (200, 201), resp.text
+    return resp.json()
+
+
+async def test_delegated_copy_hides_the_inactive_url_from_readers_only(client, auth_headers):
+    """Wer die Quellseite nur lesen darf, bekommt die gemerkte URL auch nicht über eine Kopie."""
+    page_id = await _create_page(client, auth_headers, access="public", widgets=[_weather_widget(str(uuid.uuid4()))])
+    target = await client.post(
+        "/api/v1/visu/nodes",
+        json={"name": f"target-{uuid.uuid4().hex[:8]}", "type": "LOCATION", "order": 999},
+        headers=auth_headers,
+    )
+    assert target.status_code == 201, target.text
+    target_id = target.json()["id"]
+    username = f"copier-{uuid.uuid4().hex[:8]}"
+    created = await client.post(
+        "/api/v1/auth/users",
+        json={"username": username, "password": "Copier-pass-1234", "is_admin": False, "mqtt_enabled": False},
+        headers=auth_headers,
+    )
+    assert created.status_code == 201, created.text
+    from obs.api.auth import create_access_token
+
+    copier = {"Authorization": f"Bearer {create_access_token(username)}"}
+    copies: list[str] = []
+    try:
+        current = await client.get(f"/api/v1/authz/principals/user/{username}/grants", headers=auth_headers)
+        assert current.status_code == 200, current.text
+        granted = await client.put(
+            f"/api/v1/authz/principals/user/{username}/grants",
+            json={"grants": [{"node_type": "visu_page", "node_id": target_id, "role": "operator"}]},
+            headers={**auth_headers, "If-Match": current.headers["etag"]},
+        )
+        assert granted.status_code == 200, granted.text
+
+        reader_copy = await _copy(client, copier, page_id, target_id)
+        copies.append(reader_copy["id"])
+        stored = await client.get(f"/api/v1/visu/pages/{reader_copy['id']}", headers=auth_headers)
+        assert stored.status_code == 200, stored.text
+        assert "DUMMYKEY" not in stored.text
+        assert stored.json()["widgets"][0]["config"]["url"] == METEO
+
+        admin_copy = await _copy(client, auth_headers, page_id, target_id)
+        copies.append(admin_copy["id"])
+        stored = await client.get(f"/api/v1/visu/pages/{admin_copy['id']}", headers=auth_headers)
+        assert stored.json()["widgets"][0]["config"]["openweathermap_url"] == OWM
+    finally:
+        for node_id in [*copies, target_id, page_id]:
+            await client.delete(f"/api/v1/visu/nodes/{node_id}", headers=auth_headers)
+        await client.delete(f"/api/v1/auth/users/{username}", headers=auth_headers)

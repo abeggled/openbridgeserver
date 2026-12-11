@@ -125,7 +125,8 @@ Open-Meteo plan. The data is licensed under CC BY 4.0, so the widget shows the c
 ::: warning OpenWeatherMap API key
 The API key is part of the address and therefore of the page configuration. Anyone allowed to
 open the Visu page can read it. After a switch to Open-Meteo the widget remembers the address for
-a later switch back; only users allowed to edit the page see that remembered address.
+a later switch back; only users allowed to edit the page see that remembered address. A copy of
+the page made by anyone without that right does not contain it.
 :::
 
 ### Settings
