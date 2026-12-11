@@ -651,8 +651,9 @@ class GraphExecutor:
         outputs: dict[str, dict[str, Any]],
         input_overrides: dict[str, dict[str, Any]] | None = None,
         blocked_inputs: set[tuple[str, str]] | None = None,
-    ) -> None:
-        self._commit_memory_inputs(outputs, input_overrides or {}, self._build_edge_map(), blocked_inputs)
+    ) -> set[str]:
+        """Commit the Memory inputs of this pass; returns the ids of the Memory nodes it stored."""
+        return self._commit_memory_inputs(outputs, input_overrides or {}, self._build_edge_map(), blocked_inputs)
 
     def _commit_memory_inputs(
         self,
@@ -660,8 +661,9 @@ class GraphExecutor:
         input_overrides: dict[str, dict[str, Any]],
         edge_map: dict[str, dict[str, tuple[str, str]]],
         blocked_inputs: set[tuple[str, str]] | None = None,
-    ) -> None:
+    ) -> set[str]:
         blocked_inputs = blocked_inputs or set()
+        committed: set[str] = set()
         for node in self.flow.nodes:
             if node.type != "memory":
                 continue
@@ -671,13 +673,16 @@ class GraphExecutor:
             )
             if has_reset and self._to_bool(reset_value):
                 self._set_memory_value(node, self._memory_initial_value(node))
+                committed.add(node.id)
                 continue
             has_input, input_value = (
                 (False, None) if (node.id, "in") in blocked_inputs else self._memory_input_value(node, "in", outputs, node_overrides, edge_map)
             )
             if has_input:
                 self._set_memory_value(node, self._coerce_typed_value(node, input_value))
+                committed.add(node.id)
                 continue
+        return committed
 
     def _memory_input_value(
         self,
