@@ -24,6 +24,24 @@ from tests.adapters.conftest import make_binding
 
 TAKEOVER = "already connected, closing old connection"
 OBS_USER = "obs-user"
+# One failed CONNECT costs the adapter aiomqtt's 10 s timeout plus its 5 s reconnect
+# delay; waiting longer than that keeps a single lost attempt from failing the test.
+CONNECT_TIMEOUT = 30
+# MQTT 3.1.1 CONNECT (clean session, keepalive 10 s, client ID "probe"); any CONNACK
+# shows the broker answers, even one refusing the probe for lacking a username.
+_PROBE_CONNECT = bytes([0x10, 17, 0, 4]) + b"MQTT" + bytes([4, 2, 0, 10, 0, 5]) + b"probe"
+_CONNACK_HEADER = bytes([0x20, 2])
+
+
+def _broker_answers(port: int) -> bool:
+    """True once the broker answers an MQTT CONNECT, not just once the port accepts TCP."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5) as sock:
+            sock.settimeout(0.5)
+            sock.sendall(_PROBE_CONNECT)
+            return sock.recv(len(_CONNACK_HEADER)) == _CONNACK_HEADER
+    except OSError:
+        return False
 
 
 @pytest.fixture(scope="module")
@@ -46,14 +64,11 @@ def username_clientid_broker():
     )
     try:
         deadline = time.monotonic() + 15
-        while True:
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                    break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Mosquitto test broker did not become ready on port {port}") from None
-                time.sleep(0.1)
+        # A published Docker port can accept TCP before Mosquitto listens behind it.
+        while not _broker_answers(port):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Mosquitto test broker did not become ready on port {port}")
+            time.sleep(0.1)
         yield port, cid
     finally:
         subprocess.run(["docker", "stop", cid], check=False, capture_output=True)
@@ -89,7 +104,7 @@ async def test_source_and_dest_share_one_stable_connection(username_clientid_bro
     await adapter.connect()
     try:
         await adapter.reload_bindings([source, dest])
-        await _wait_for(lambda: adapter.connected, timeout=10)
+        await _wait_for(lambda: adapter.connected, timeout=CONNECT_TIMEOUT)
 
         async with aiomqtt.Client(hostname="127.0.0.1", port=port, username="tester", identifier="tester") as tester:
             await tester.subscribe("regression/out")
@@ -139,7 +154,7 @@ async def test_new_binding_on_subscribed_topic_gets_the_retained_value(username_
     await adapter.connect()
     try:
         await adapter.reload_bindings([first])
-        await _wait_for(lambda: values(first) == [23], timeout=10)
+        await _wait_for(lambda: values(first) == [23], timeout=CONNECT_TIMEOUT)
         await adapter.reload_bindings([first, second])
         await _wait_for(lambda: values(second) == [23], timeout=5)
     finally:
