@@ -121,7 +121,9 @@ MeteoSwiss-Modell zusätzlich „Quelle: MeteoSwiss“.
 
 ::: warning API-Key von OpenWeatherMap
 Der API-Key ist Teil der Adresse und damit Teil der Seitenkonfiguration. Jeder, der die
-Visu-Seite öffnen darf, kann ihn auslesen.
+Visu-Seite öffnen darf, kann ihn auslesen. Nach einem Wechsel zu Open-Meteo merkt sich das
+Widget die Adresse für einen späteren Wechsel zurück; diese gemerkte Adresse sehen nur Benutzer,
+die die Seite bearbeiten dürfen.
 :::
 
 ### Einstellungen

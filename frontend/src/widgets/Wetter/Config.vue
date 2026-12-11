@@ -45,6 +45,8 @@ const openMeteo = computed(() => isOpenMeteoProvider(cfg.provider))
 // der Seite konfiguriert sind. Die eingegebene OpenWeatherMap-URL wird dann als
 // `openweathermap_url` mitgespeichert, damit sie auch nach erneutem Öffnen der
 // Konfiguration für einen Wechsel zurück auf OpenWeatherMap erhalten bleibt.
+// Der Server liefert dieses Feld nur an Bearbeitende aus und behält es beim
+// Speichern, wenn es fehlt (obs/api/v1/weather_config.py).
 watch(cfg, () => {
   if (!openMeteo.value) {
     emit('update:modelValue', { ...cfg })
