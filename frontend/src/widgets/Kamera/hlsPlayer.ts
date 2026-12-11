@@ -54,6 +54,19 @@ export function splitCredentials(url: string): { url: string; authorization: str
 }
 
 /**
+ * Gehört `requestUrl` zum Origin (Schema, Host, Port) der Kamera? Nur dorthin gehen
+ * die Zugangsdaten; verweist die Playlist auf einen anderen Origin (etwa ein CDN),
+ * bleibt der Authorization-Header weg.
+ */
+export function sameOrigin(requestUrl: string, cameraUrl: string): boolean {
+  try {
+    return new URL(requestUrl, cameraUrl).origin === new URL(cameraUrl).origin
+  } catch {
+    return false
+  }
+}
+
+/**
  * Startet `url` im `video`. `onFatal` meldet einen Abbruch, von dem sich die
  * Wiedergabe nicht selbst erholt; das Widget zeigt dann sein Fehler-Overlay.
  */
@@ -79,7 +92,9 @@ export function startHls(
       const { url: plainUrl, authorization } = splitCredentials(url)
       const instance = new HlsCtor({
         xhrSetup: authorization
-          ? (xhr: XMLHttpRequest) => xhr.setRequestHeader('Authorization', authorization)
+          ? (xhr: XMLHttpRequest, requestUrl: string) => {
+              if (sameOrigin(requestUrl, plainUrl)) xhr.setRequestHeader('Authorization', authorization)
+            }
           : undefined,
       })
       hls = instance
