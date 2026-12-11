@@ -117,6 +117,23 @@ describe('startHls', () => {
     expect(hls.destroy).toHaveBeenCalledTimes(1)
   })
 
+  it('falls back to native HLS when hls.js fails fatally and the browser can play HLS', async () => {
+    const video = videoWith('maybe')
+    const onFatal = vi.fn()
+    const session = startHls(video, 'http://admin:geheim@cam.local/live.m3u8', onFatal, fakeLoader)
+    expect(await session.ready).toBe('hlsjs')
+    const hls = FakeHls.instances[0]
+    expect(video.getAttribute('src')).toBeNull()
+
+    hls.emitError(true)
+    expect(hls.destroy).toHaveBeenCalledTimes(1)
+    expect(video.canPlayType).toHaveBeenCalledWith(HLS_MIME)
+    // Nativ mit der Original-URL: das <video> trägt Zugangsdaten selbst.
+    expect(video.getAttribute('src')).toBe('http://admin:geheim@cam.local/live.m3u8')
+    expect(onFatal).not.toHaveBeenCalled()
+    session.destroy()
+  })
+
   it('ignores a fatal error that arrives after the session was destroyed', async () => {
     const onFatal = vi.fn()
     const session = startHls(videoWith(''), 'http://cam.local/live.m3u8', onFatal, fakeLoader)
