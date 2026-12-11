@@ -247,23 +247,46 @@ function rememberColor(values: number[]) {
 // is kept until every channel is at 0 or the light is switched on again.
 let offPending = false
 
+/**
+ * Only channels dropping to 0: the light is being switched off, here or by anyone
+ * else (another widget, another device, a wall switch). Such a colour is skipped,
+ * so a widget that merely observes the off sequence keeps the colour from before.
+ */
+function onlyDroppedToZero(values: number[], previous: (number | null)[] | undefined): boolean {
+  if (!previous || previous.some(v => v === null)) return false
+  return values.every((v, i) => v === previous[i] || v === 0)
+}
+
 watch(memoryKey, loadLastColor)
-watch(channelValues, (values) => {
+watch(channelValues, (values, previous) => {
   if (!channelSwitching.value || values.some(v => v === null)) return
   if (channelsOn.value === false) offPending = false
-  if (offPending) return
+  if (offPending || onlyDroppedToZero(values as number[], previous)) return
   rememberColor(values as number[])
 })
 
-// Switch sequences run one after another, and a sequence stops after its write in
-// flight once a newer click supersedes it, so the last click determines the result.
+// Switch sequences and colour picks run one after another, and a sequence stops after
+// its write in flight once a newer action supersedes it, so the last action determines
+// the result.
 let switchSeq = 0
 let switchQueue: Promise<void> = Promise.resolve()
 
-function switchChannels(on: boolean): Promise<void> {
+function enqueueChannelSequence(run: (seq: number) => Promise<void>): Promise<void> {
   const seq = ++switchSeq
-  switchQueue = switchQueue.then(() => runSwitchSequence(on, seq))
+  switchQueue = switchQueue.then(() => run(seq))
   return switchQueue
+}
+
+function switchChannels(on: boolean): Promise<void> {
+  return enqueueChannelSequence(seq => runSwitchSequence(on, seq))
+}
+
+async function runColorSequence(rgb: number[], seq: number) {
+  if (seq !== switchSeq) return
+  for (const [i, id] of [dpR.value, dpG.value, dpB.value].entries()) {
+    await write(id, rgb[i])
+    if (seq !== switchSeq) return
+  }
 }
 
 async function runSwitchSequence(on: boolean, seq: number) {
@@ -423,6 +446,9 @@ async function onWheelPointerUp(e: PointerEvent) {
   if (channelSwitching.value) {
     isOnOpt.value = true
     offPending = false
+    // Behind a switch sequence still writing, so its zeros cannot override this colour.
+    await enqueueChannelSequence(seq => runColorSequence([r, g, b], seq))
+    return
   }
   await Promise.all([
     write(dpR.value, r),
