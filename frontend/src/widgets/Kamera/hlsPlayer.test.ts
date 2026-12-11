@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // HLS-Wiedergabe des Kamera-Widgets (#1480) mit nachgebautem hls.js.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { HLS_MIME, splitCredentials, startHls, type HlsLoader } from './hlsPlayer'
+import { HLS_MIME, sameOrigin, splitCredentials, startHls, type HlsLoader } from './hlsPlayer'
 
 type ErrorHandler = (event: string, data: { fatal: boolean }) => void
 
@@ -43,6 +43,12 @@ function videoWith(canPlay: string) {
 afterEach(() => {
   FakeHls.supported = true
   FakeHls.instances = []
+})
+
+describe('sameOrigin', () => {
+  it('treats an unparsable camera URL as no match', () => {
+    expect(sameOrigin('http://cam.local/seg.ts', 'kein url')).toBe(false)
+  })
 })
 
 describe('splitCredentials', () => {
@@ -96,6 +102,23 @@ describe('startHls', () => {
     const xhr = { setRequestHeader: vi.fn() } as unknown as XMLHttpRequest
     hls.config.xhrSetup!(xhr, 'http://cam.local/seg1.ts')
     expect(xhr.setRequestHeader).toHaveBeenCalledWith('Authorization', 'Basic ' + btoa('admin:geheim'))
+  })
+
+  it('sends the credentials only to the origin of the camera URL', async () => {
+    const session = startHls(videoWith(''), 'https://admin:geheim@cam.local:8443/live.m3u8', vi.fn(), fakeLoader)
+    await session.ready
+    const setup = FakeHls.instances[0].config.xhrSetup!
+    const header = (url: string) => {
+      const xhr = { setRequestHeader: vi.fn() } as unknown as XMLHttpRequest
+      setup(xhr, url)
+      return vi.mocked(xhr.setRequestHeader).mock.calls.length > 0
+    }
+
+    expect(header('https://cam.local:8443/seg1.ts')).toBe(true)
+    expect(header('seg2.ts')).toBe(true)
+    expect(header('https://cdn.example/seg1.ts')).toBe(false)
+    expect(header('http://cam.local:8443/seg1.ts')).toBe(false)
+    expect(header('https://cam.local/seg1.ts')).toBe(false)
   })
 
   it('reports a fatal hls.js error once and destroys the instance', async () => {
