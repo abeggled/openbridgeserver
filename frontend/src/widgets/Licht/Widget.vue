@@ -264,9 +264,30 @@ function onlyDroppedToZero(values: number[], previous: (number | null)[] | undef
   return values.every((v, i) => v === previous[i] || v === 0)
 }
 
+/**
+ * The colour this widget is writing channel by channel. The channels acknowledge it one
+ * at a time, and the mixes in between are not what the user chose: they are skipped
+ * until every channel has reached its target, or a channel reports another value.
+ */
+let pendingTarget: number[] | null = null
+
+/** True while `values` are partial acknowledgements of `pendingTarget`. */
+function acknowledgingTarget(values: number[], previous: (number | null)[] | undefined): boolean {
+  const target = pendingTarget
+  if (!target) return false
+  if (values.every((v, i) => v === target[i])) {
+    pendingTarget = null
+    return false
+  }
+  if (values.every((v, i) => v === target[i] || v === previous?.[i])) return true
+  pendingTarget = null
+  return false
+}
+
 watch(memoryKey, loadLastColor)
 watch(channelValues, (values, previous) => {
   if (!channelSwitching.value || values.some(v => v === null)) return
+  if (acknowledgingTarget(values as number[], previous)) return
   if (channelsOn.value === false) offPending = false
   if (offPending || onlyDroppedToZero(values as number[], previous)) return
   rememberColor(values as number[])
@@ -291,6 +312,8 @@ function switchChannels(on: boolean): Promise<void> {
 /** Writes `target` (channel index → value) in channel order, as a colour pick. */
 async function runChannelWrites(target: Map<number, number>, seq: number) {
   if (seq !== switchSeq) return
+  const values = channels.value.map(c => target.get(c.index) ?? c.store.value ?? 0)
+  pendingTarget = values
   let failed = false
   for (const c of channels.value) {
     if (!target.has(c.index)) continue
@@ -299,7 +322,8 @@ async function runChannelWrites(target: Map<number, number>, seq: number) {
   }
   // A confirmed pick is the user's colour, even when it only zeroes a channel, which
   // the feedback watcher cannot tell apart from an off sequence.
-  if (!failed) rememberColor(channels.value.map(c => target.get(c.index) ?? c.store.value ?? 0))
+  if (failed) pendingTarget = null
+  else rememberColor(values)
 }
 
 async function runSwitchSequence(on: boolean, seq: number) {
@@ -309,9 +333,11 @@ async function runSwitchSequence(on: boolean, seq: number) {
     offPending = false
     const wheel = [...hsvToRgb(hue.value, sat.value, 100), 0]
     values = lastColor.value ?? channels.value.map(c => wheel[c.index])
+    pendingTarget = values
   } else {
     if (!offPending) rememberColor(channelValues.value.map(v => v ?? 0))
     offPending = true
+    pendingTarget = null
     values = channels.value.map(() => 0)
   }
   let failed = false
@@ -323,7 +349,10 @@ async function runSwitchSequence(on: boolean, seq: number) {
   await write(dpSwitch.value, on)
   // A rejected channel write leaves the light where the channels say it is: drop the
   // optimistic state so the indication follows them and the user can try again.
-  if (failed && seq === switchSeq) isOnOpt.value = null
+  if (failed && seq === switchSeq) {
+    isOnOpt.value = null
+    pendingTarget = null
+  }
 }
 
 // ── Switch ────────────────────────────────────────────────────────────────────

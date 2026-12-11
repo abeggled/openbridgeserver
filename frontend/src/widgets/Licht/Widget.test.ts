@@ -685,4 +685,67 @@ describe('Licht widget — channel switching sequences (#1373 review)', () => {
     expect(writes()).toEqual([['w', 0]])
     expect(w.text()).toContain('widgets.licht.stateOff')
   })
+
+  it('keeps a confirmed colour when feedback reports channels separately', async () => {
+    setValue('r', 100)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+
+    const wheel = w.find('canvas')
+    await wheel.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await wheel.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+    expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
+    expect(JSON.parse(localStorage.getItem(KEY_RGB) ?? 'null')).toEqual([255, 0, 0])
+
+    setValue('r', 255)
+    await nextTick()
+    setValue('g', 0)
+    await nextTick()
+    setValue('b', 0)
+    await nextTick()
+
+    // Switching off elsewhere must not change the last selected colour.
+    setValue('r', 0)
+    await nextTick()
+    writeMock.mockClear()
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
+  })
+
+  it('keeps the remembered colour while switch-on feedback arrives channel by channel', async () => {
+    localStorage.setItem(KEY_RGB, JSON.stringify([255, 40, 20]))
+    setValue('r', 0)
+    setValue('g', 0)
+    setValue('b', 0)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 255], ['g', 40], ['b', 20]])
+
+    // Only red has reported when the wall switch turns the light off again.
+    setValue('r', 255)
+    await nextTick()
+    setValue('r', 0)
+    await nextTick()
+    expect(JSON.parse(localStorage.getItem(KEY_RGB) ?? 'null')).toEqual([255, 40, 20])
+  })
+
+  it('remembers a colour set elsewhere while a pick is being acknowledged', async () => {
+    setValue('r', 100)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    const wheel = w.find('canvas')
+    await wheel.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await wheel.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+
+    // Green reports a value the pick did not write: someone else changed the colour.
+    setValue('g', 70)
+    await nextTick()
+    expect(JSON.parse(localStorage.getItem(KEY_RGB) ?? 'null')).toEqual([100, 70, 20])
+  })
 })
