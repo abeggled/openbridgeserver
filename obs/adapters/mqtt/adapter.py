@@ -240,17 +240,10 @@ class MqttAdapter(AdapterBase):
             list(self._topic_map.keys()),
         )
 
-        # Adjust the subscriptions on the existing connection; when none is up, the
-        # connection loop subscribes the current topics once it (re)connects.
-        client = self._client
-        if client is not None:
-            try:
-                await self._sync_subscriptions(client)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("MQTT adapter: updating subscriptions failed — retrying in 5 s")
-                self._resync_subscriptions.set()
+        # The session's resubscribe worker adjusts the subscriptions, so a binding save
+        # does not wait for the broker's SUBACK/UNSUBACK; without a session, the next one
+        # subscribes the current topics when it starts.
+        self._resync_subscriptions.set()
 
     async def _sync_subscriptions(self, client: Any) -> None:
         """Subscribe new topics and unsubscribe dropped ones on ``client``."""
@@ -359,21 +352,26 @@ class MqttAdapter(AdapterBase):
             logger.info("MQTT adapter → %s retain=%s", topic, retain)
 
     async def _resubscribe_worker(self, client: Any) -> None:
-        # Subscribes the topics of a new session, then retries a failed subscription
-        # change (e.g. a SUBSCRIBE timeout) on the same connection; a broken
-        # connection ends the session elsewhere.
+        # Subscribes the topics of a new session, then applies every binding change
+        # signalled by a reload and retries a failed one (e.g. a SUBSCRIBE timeout)
+        # after 5 s on the same connection; a broken connection ends the session
+        # elsewhere.
         first = True
+        retry = False
         while True:
-            if not first:
-                await self._resync_subscriptions.wait()
+            if retry:
                 await asyncio.sleep(5)
+            elif not first:
+                await self._resync_subscriptions.wait()
             first = False
             self._resync_subscriptions.clear()
             try:
                 await self._sync_subscriptions(client)
             except Exception:
                 logger.exception("MQTT adapter: updating subscriptions failed — retrying in 5 s")
-                self._resync_subscriptions.set()
+                retry = True
+            else:
+                retry = False
 
     async def _receive_worker(self, client: Any) -> None:
         # Iterating also detects a lost connection while there is nothing to publish.

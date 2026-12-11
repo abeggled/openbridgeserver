@@ -591,35 +591,28 @@ class TestOnBindingsReloaded:
         ]
 
         await adapter._on_bindings_reloaded()
+        # The reload only signals the session's resubscribe worker, which runs the sync.
+        client.subscribe.assert_not_awaited()
+        assert adapter._resync_subscriptions.is_set()
+        await adapter._sync_subscriptions(client)
 
         client.unsubscribe.assert_awaited_once_with("old")
         client.subscribe.assert_awaited_once_with("new")
         assert adapter._subscribed == {"kept", "new"}
 
     @pytest.mark.asyncio
-    async def test_reload_survives_a_failing_subscribe(self, adapter, caplog):
+    async def test_reload_does_not_wait_for_the_broker(self, adapter):
+        """A binding save returns while SUBACK is still outstanding (review on PR #1498)."""
         adapter._cfg = MqttAdapterConfig(host="localhost")
         client = _make_mock_aiomqtt_client(None)
-        client.subscribe.side_effect = RuntimeError("broker gone")
+        client.subscribe.side_effect = asyncio.Event().wait
         adapter._client = client
         adapter._bindings = [make_binding({"topic": "new"}, direction="SOURCE")]
 
-        await adapter._on_bindings_reloaded()
+        await asyncio.wait_for(adapter._on_bindings_reloaded(), 0.5)
 
-        assert adapter._subscribed == set()
-        assert "retrying in 5 s" in caplog.text
+        client.subscribe.assert_not_awaited()
         assert adapter._resync_subscriptions.is_set()
-
-    @pytest.mark.asyncio
-    async def test_reload_propagates_cancellation(self, adapter):
-        adapter._cfg = MqttAdapterConfig(host="localhost")
-        client = _make_mock_aiomqtt_client(None)
-        client.subscribe.side_effect = asyncio.CancelledError()
-        adapter._client = client
-        adapter._bindings = [make_binding({"topic": "new"}, direction="SOURCE")]
-
-        with pytest.raises(asyncio.CancelledError):
-            await adapter._on_bindings_reloaded()
 
     @pytest.mark.asyncio
     async def test_only_dest_bindings_subscribe_nothing(self, adapter):

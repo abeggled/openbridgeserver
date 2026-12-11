@@ -83,6 +83,11 @@ async def _connected(adapter: MqttAdapter) -> None:
         await asyncio.sleep(0)
 
 
+async def _until(predicate) -> None:
+    while not predicate():
+        await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
 async def test_valid_output_follows_rejected_publish(session):
     running, send, _, published, _, rejected = session
@@ -251,7 +256,7 @@ async def test_rejected_topic_is_not_refreshed_again(session):
         await asyncio.wait_for(_connected(adapter), 1)
         adapter._refresh_topics.add("")
         await adapter.reload_bindings([make_binding({"topic": ""}, direction="SOURCE")])
-        assert adapter._refresh_topics == set()
+        await asyncio.wait_for(_until(lambda: adapter._refresh_topics == set()), 1)
         assert adapter._subscribed == set()
 
 
