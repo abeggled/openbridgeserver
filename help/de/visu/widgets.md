@@ -22,7 +22,9 @@ Das **Kamera**-Widget zeigt ein Kamerabild. Unter **Quelle** gibt es zwei Arten:
 Einen HLS-Stream (`.m3u8`) spielt das Widget in allen gängigen Browsern ab, nicht nur in Safari.
 Die dafür nötige Bibliothek lädt die Visu erst, wenn ein HLS-Widget auf der Seite ist. Die
 Kamera muss dem Browser dafür den Abruf von einer anderen Adresse erlauben (CORS); sonst bleibt
-das Bild schwarz und die Konsole des Browsers meldet einen CORS-Fehler. Über den **Proxy** lässt
+das Bild schwarz und die Konsole des Browsers meldet einen CORS-Fehler. Safari und iOS, die HLS
+selbst abspielen können, fallen in diesem Fall auf ihre eigene Wiedergabe zurück, die kein CORS
+braucht. Über den **Proxy** lässt
 sich HLS nicht abspielen, weil er nur die Playlist weiterreicht, nicht die Videosegmente.
 
 ### Zugangsdaten

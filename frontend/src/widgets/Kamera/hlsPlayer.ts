@@ -6,6 +6,11 @@
 // application/vnd.apple.mpegurl inzwischen „maybe“, bricht an go2rtc-Streams
 // aber nach dem ersten Bild mit DEMUXER_ERROR_COULD_NOT_PARSE ab.
 //
+// Scheitert hls.js endgültig, kommt das native Abspielen doch noch zum Zug, sofern
+// der Browser es anbietet: hls.js lädt per XHR und braucht CORS-Header, das
+// <video> ohne crossorigin-Attribut nicht. Eine Kamera auf fremdem Origin ohne
+// CORS spielt so weiter wie vor hls.js (Safari, #1480).
+//
 // hls.js wird erst geladen, wenn ein HLS-Widget startet; das Visu-Bundle für alle
 // anderen Widgets wächst dadurch nicht.
 import type Hls from 'hls.js'
@@ -82,6 +87,10 @@ export function startHls(
         if (!data.fatal || destroyed) return
         instance.destroy()
         hls = null
+        if (video.canPlayType(HLS_MIME)) {
+          video.src = url
+          return
+        }
         onFatal()
       })
       instance.loadSource(plainUrl)
