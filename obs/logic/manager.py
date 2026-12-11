@@ -1924,6 +1924,10 @@ class LogicManager:
         # recorded its trigger level: an older run finishing later does not
         # overwrite it (runs overlap while one waits on an action).
         self._timer_run_seqs = itertools.count(1)
+        # Run sequence of the latest run that committed each Memory node, per
+        # graph.  Memory commits after a run's async actions, so an older run
+        # resuming late must not overwrite a value a newer run already stored.
+        self._memory_commit_seqs: dict[str, dict[str, int]] = {}
         self._timer_level_seqs: dict[str, dict[str, int]] = {}
         # Replaced when a sheet's timers are forgotten (reset) and dropped when
         # the sheet is deleted, so a run still in flight does not bring them back.
@@ -2031,6 +2035,8 @@ class LogicManager:
             self._prune_graph_executor_lock(graph_id)
         for graph_id in set(self._hysteresis) - live_graph_ids:
             self._hysteresis.pop(graph_id, None)
+        for graph_id in set(self._memory_commit_seqs) - live_graph_ids:
+            self._memory_commit_seqs.pop(graph_id, None)
         for graph_id in (
             set(self._timers) | set(self._timer_epochs) | set(self._timer_level_seqs) | self._timers_adopted | self._timer_dirty
         ) - live_graph_ids:
@@ -4977,6 +4983,10 @@ class LogicManager:
                         pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
                         outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
                         _merge_worker_state(base_hyst, execution_hyst, hyst)
+                        # The worker snapshot is discarded from here on. Point the
+                        # executor at the live state, or the deferred Memory commit
+                        # below would land in that snapshot and be lost (#1263).
+                        executor.hysteresis_state = hyst
                 finally:
                     self._prune_graph_executor_lock(graph_id)
             else:
@@ -8413,6 +8423,7 @@ class LogicManager:
         # the final graph outputs, not executor placeholders from an earlier pass.
         memory_commit_overrides = _debug_run_overrides(aug_overrides)
         blocked_memory_inputs: set[tuple[str, str]] = set()
+        memory_commit_seqs = self._memory_commit_seqs.setdefault(graph_id, {})
         for memory_node in flow.nodes:
             if memory_node.type != "memory":
                 continue
@@ -8422,7 +8433,13 @@ class LogicManager:
             data_origins = _cf_changed_stateful_relay_origins.get(memory_node.id, {}).get("in", set())
             if data_origins and not any(_origin_pulsed(origin) for origin in data_origins):
                 blocked_memory_inputs.add((memory_node.id, "in"))
-        executor.commit_memory_inputs(outputs, memory_commit_overrides, blocked_memory_inputs)
+            # Runs of a sheet interleave across the awaits above, also across a
+            # save/reload that keeps the state: a newer run that already stored
+            # this Memory value wins over this one (#1263).
+            if memory_commit_seqs.get(memory_node.id, 0) > timer_run_seq:
+                blocked_memory_inputs.update({(memory_node.id, "in"), (memory_node.id, "reset")})
+        for committed_memory_id in executor.commit_memory_inputs(outputs, memory_commit_overrides, blocked_memory_inputs):
+            memory_commit_seqs[committed_memory_id] = timer_run_seq
 
         timer_ids = {node.id for node in flow.nodes if node.type in TIMER_NODE_TYPES}
         pulse_ids = {node_id for node_id in timer_ids if _node_type_by_id.get(node_id) == "timer_pulse"}
