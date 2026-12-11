@@ -64,6 +64,15 @@ afterEach(() => {
 })
 
 describe('Licht widget — switching object (default)', () => {
+  it('writes the white level directly in switching-object mode', async () => {
+    const w = mountWidget({ mode: 'rgbw', dp_switch: 'sw', ...RGBW })
+    await w.get('input.slider-white').setValue('120')
+    await flushPromises()
+
+    expect(writes()).toEqual([['w', 120]])
+    expect(w.text()).toContain('widgets.licht.stateOff')
+  })
+
   it('writes the switching object and shows the translated state', async () => {
     const w = mountWidget({ mode: 'rgb', dp_switch: 'sw', ...RGB })
     expect(w.text()).toContain('widgets.licht.stateOff')
@@ -576,5 +585,104 @@ describe('Licht widget — channel switching sequences (#1373 review)', () => {
 
     expect(writes()).toEqual([['r', 255], ['r', 0], ['g', 0], ['b', 0]])
     expect(['r', 'g', 'b'].map(id => applied.get(id))).toEqual([0, 0, 0])
+  })
+  it('restores the last picked colour when the wheel only zeroes a channel', async () => {
+    setValue('r', 250)
+    setValue('g', 40)
+    setValue('b', 0)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    setValue('r', 255)
+    await nextTick()
+    const wheel = w.find('canvas')
+    await wheel.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await wheel.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+    expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
+    setValue('g', 0)
+    await nextTick()
+
+    // The wall switch subsequently turns the light off.
+    setValue('r', 0)
+    await nextTick()
+    writeMock.mockClear()
+    await toggle(w).trigger('click')
+    await flushPromises()
+    expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
+  })
+
+  it('does not remember a colour pick whose write was rejected', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgb', color_switch_mode: 'channels', ...RGB })
+    writeMock.mockRejectedValueOnce(new Error('rejected'))
+    const wheel = w.find('canvas')
+    await wheel.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await wheel.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+    expect(localStorage.getItem(KEY_RGB)).toBeNull()
+  })
+
+  it('remembers a picked colour with the white level it does not touch, or 0 without one', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const w = mountWidget({ mode: 'rgbw', color_switch_mode: 'channels', ...RGBW })
+    const wheel = w.find('canvas')
+    await wheel.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await wheel.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+    expect(JSON.parse(localStorage.getItem(KEY_RGBW) ?? 'null')).toEqual([255, 0, 0, 0])
+
+    setValue('w', 30)
+    await nextTick()
+    await wheel.trigger('pointerdown', { clientX: 120, clientY: 60, pointerId: 1 })
+    await wheel.trigger('pointerup', { clientX: 120, clientY: 60, pointerId: 1 })
+    await flushPromises()
+    expect(JSON.parse(localStorage.getItem(KEY_RGBW) ?? 'null')).toEqual([255, 0, 0, 30])
+  })
+
+  it('keeps a newer white level when an off write is pending', async () => {
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 0)
+    setValue('w', 20)
+    const w = mountWidget({ mode: 'rgbw', color_switch_mode: 'channels', ...RGBW })
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    let appliedWhite: unknown
+    writeMock.mockImplementation(async (id, value) => {
+      if (id !== 'w') return
+      if (value === 0) await pending
+      appliedWhite = value
+    })
+    try {
+      await toggle(w).trigger('click')
+      await flushPromises()
+      expect(writes()).toContainEqual(['w', 0])
+      await w.get('input.slider-white').setValue('180')
+      await flushPromises()
+      release()
+      await flushPromises()
+      expect(appliedWhite).toBe(180)
+      expect(w.text()).toContain('widgets.licht.stateOn')
+    } finally {
+      release()
+      await flushPromises()
+    }
+  })
+
+  it('writes a white level of 0 through the queue without claiming the light is on', async () => {
+    setValue('r', 0)
+    setValue('g', 0)
+    setValue('b', 0)
+    setValue('w', 20)
+    const w = mountWidget({ mode: 'rgbw', color_switch_mode: 'channels', ...RGBW })
+    setValue('w', 0)
+    await nextTick()
+    await w.get('input.slider-white').setValue('0')
+    await flushPromises()
+    expect(writes()).toEqual([['w', 0]])
+    expect(w.text()).toContain('widgets.licht.stateOff')
   })
 })

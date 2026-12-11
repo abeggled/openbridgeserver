@@ -133,6 +133,13 @@ async function onWChange(e: Event) {
   localW.value = val
   if (wTimer) clearTimeout(wTimer)
   wTimer = setTimeout(() => { localW.value = null }, 5000)
+  if (channelSwitching.value) {
+    offPending = false
+    if (val > 0) isOnOpt.value = true
+    // Behind a switch sequence still writing, so its zero cannot override this level.
+    await enqueueChannelSequence(seq => runChannelWrites(new Map([[3, val]]), seq))
+    return
+  }
   await write(dpW.value, val)
 }
 
@@ -281,12 +288,18 @@ function switchChannels(on: boolean): Promise<void> {
   return enqueueChannelSequence(seq => runSwitchSequence(on, seq))
 }
 
-async function runColorSequence(rgb: number[], seq: number) {
+/** Writes `target` (channel index → value) in channel order, as a colour pick. */
+async function runChannelWrites(target: Map<number, number>, seq: number) {
   if (seq !== switchSeq) return
-  for (const [i, id] of [dpR.value, dpG.value, dpB.value].entries()) {
-    await write(id, rgb[i])
+  let failed = false
+  for (const c of channels.value) {
+    if (!target.has(c.index)) continue
+    if (!await write(c.id, target.get(c.index))) failed = true
     if (seq !== switchSeq) return
   }
+  // A confirmed pick is the user's colour, even when it only zeroes a channel, which
+  // the feedback watcher cannot tell apart from an off sequence.
+  if (!failed) rememberColor(channels.value.map(c => target.get(c.index) ?? c.store.value ?? 0))
 }
 
 async function runSwitchSequence(on: boolean, seq: number) {
@@ -447,7 +460,7 @@ async function onWheelPointerUp(e: PointerEvent) {
     isOnOpt.value = true
     offPending = false
     // Behind a switch sequence still writing, so its zeros cannot override this colour.
-    await enqueueChannelSequence(seq => runColorSequence([r, g, b], seq))
+    await enqueueChannelSequence(seq => runChannelWrites(new Map([[0, r], [1, g], [2, b]]), seq))
     return
   }
   await Promise.all([
