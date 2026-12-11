@@ -340,6 +340,36 @@ class TestSQLiteAggregate:
         assert result[0]["v"] == pytest.approx(15.0)
         assert result[1]["v"] == pytest.approx(35.0)
 
+    @pytest.mark.parametrize("interval", ["1h", "6h", "12h", "1d"])
+    @pytest.mark.parametrize(("fn", "expected"), [("avg", 0.75), ("min", 0.0), ("max", 1.0)])
+    async def test_aggregate_boolean_counts_true_as_one_and_false_as_zero(self, plugin, interval, fn, expected):
+        """Regression #1432: from 1h upwards, avg/min/max over booleans always returned 0."""
+        dp_id = uuid.uuid4()
+        for offset, val in [(0, True), (5, True), (10, False), (20, True)]:
+            await plugin.write(dp_id, val, None, "ok", ts=_ts(offset))
+        result = await plugin.aggregate(dp_id, fn, interval, _ts(-1), _ts(60))
+        assert len(result) == 1
+        assert result[0]["v"] == pytest.approx(expected)
+        assert result[0]["n"] == 4
+
+    @pytest.mark.parametrize("fn", ["avg", "min", "max"])
+    async def test_aggregate_boolean_matches_sub_hourly_path(self, plugin, fn):
+        """The SQL path (>= 1h) and the Python path (< 1h) give the same value for booleans."""
+        dp_id = uuid.uuid4()
+        for offset, val in [(0, True), (5, False), (10, True), (20, True)]:
+            await plugin.write(dp_id, val, None, "ok", ts=_ts(offset))
+        hourly = await plugin.aggregate(dp_id, fn, "1h", _ts(-1), _ts(60))
+        sub_hourly = await plugin.aggregate(dp_id, fn, "30m", _ts(-1), _ts(60))
+        assert [r["v"] for r in hourly] == pytest.approx([r["v"] for r in sub_hourly])
+
+    async def test_aggregate_numeric_strings_unchanged_by_boolean_mapping(self, plugin):
+        """Values other than 'true'/'false' are cast as before."""
+        dp_id = uuid.uuid4()
+        for offset, val in [(0, 0), (10, 1), (20, 2.5), (30, -1)]:
+            await plugin.write(dp_id, val, None, "ok", ts=_ts(offset))
+        result = await plugin.aggregate(dp_id, "avg", "1h", _ts(-1), _ts(60))
+        assert result[0]["v"] == pytest.approx(0.625)
+
     async def test_aggregate_last_6h_uses_requested_width(self, plugin):
         dp_id = uuid.uuid4()
         await self._write_series(plugin, dp_id, [(0, 10.0), (300, 20.0), (360, 30.0)])
