@@ -264,16 +264,24 @@ class MqttAdapter(AdapterBase):
             # A topic subscribed again replaces its subscription, and the broker
             # resends the retained message (MQTT 3.1.1 §3.8.4) for the new binding.
             for topic in sorted((wanted - self._subscribed) | self._refresh_topics):
+                # Consume the refresh marker before awaiting SUBACK: a reload that adds
+                # a binding meanwhile marks the topic again, and that newer request
+                # must survive this subscription, whose retained message may already
+                # have been delivered to the older binding set.
+                refresh = topic in self._refresh_topics
+                self._refresh_topics.discard(topic)
                 try:
                     await client.subscribe(topic)
                 except ValueError as exc:
                     # Paho rejects the topic itself (e.g. empty): no retry helps, and
                     # failing the whole sync would end the session publishing shares.
-                    self._refresh_topics.discard(topic)
                     logger.warning("MQTT adapter: cannot subscribe %r: %s — skipped", topic, exc)
                     continue
+                except BaseException:
+                    if refresh:
+                        self._refresh_topics.add(topic)
+                    raise
                 self._subscribed.add(topic)
-                self._refresh_topics.discard(topic)
                 logger.info("MQTT adapter subscribed: %s", topic)
 
     # ------------------------------------------------------------------

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import aiomqtt
@@ -146,8 +147,6 @@ async def test_live_reload_keeps_retrying_until_the_subscribe_succeeds(session):
 async def test_new_binding_gets_retained_value_from_already_subscribed_topic(monkeypatch):
     """A second binding on a subscribed topic triggers a new SUBSCRIBE, so the
     broker resends the retained message instead of leaving the binding empty."""
-    from types import SimpleNamespace
-
     topic = "sensor/state"
     first = make_binding({"topic": topic}, direction="SOURCE")
     second = make_binding({"topic": topic}, direction="SOURCE")
@@ -254,3 +253,87 @@ async def test_rejected_topic_is_not_refreshed_again(session):
         await adapter.reload_bindings([make_binding({"topic": ""}, direction="SOURCE")])
         assert adapter._refresh_topics == set()
         assert adapter._subscribed == set()
+
+
+@pytest.mark.asyncio
+async def test_binding_added_during_retained_refresh_gets_value(monkeypatch):
+    """A refresh requested while an earlier one awaits SUBACK is not discarded."""
+    from types import SimpleNamespace
+
+    topic = "sensor/state"
+    bindings = [make_binding({"topic": topic}, direction="SOURCE") for _ in range(3)]
+    events = asyncio.Queue()
+    bus = AsyncMock()
+    bus.publish.side_effect = events.put
+    second_subscribe = asyncio.Event()
+    ack = asyncio.Event()
+    subscribe_count = 0
+
+    class Session:
+        def __init__(self):
+            self.inbox = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def subscribe(self, name):
+            nonlocal subscribe_count
+            subscribe_count += 1
+            await self.inbox.put(SimpleNamespace(topic=name, payload=b"23", retain=True))
+            if subscribe_count == 2:
+                await asyncio.sleep(0)
+                second_subscribe.set()
+                await ack.wait()
+
+        @property
+        async def messages(self):
+            while True:
+                yield await self.inbox.get()
+
+    async def value_for(binding):
+        async with asyncio.timeout(0.5):
+            while True:
+                event = await events.get()
+                if getattr(event, "binding_id", None) == binding.id:
+                    return event.value
+
+    monkeypatch.setattr(aiomqtt, "Client", lambda **_: Session())
+    adapter = MqttAdapter(event_bus=bus, config={})
+    await adapter.connect()
+    reloads = []
+    try:
+        await adapter.reload_bindings(bindings[:1])
+        assert await value_for(bindings[0]) == 23
+        reloads.append(asyncio.create_task(adapter.reload_bindings(bindings[:2])))
+        await asyncio.wait_for(second_subscribe.wait(), 1)
+        reloads.append(asyncio.create_task(adapter.reload_bindings(bindings)))
+        await asyncio.sleep(0)
+        assert adapter.get_bindings() == bindings
+        ack.set()
+        await asyncio.wait_for(asyncio.gather(*reloads), 1)
+        assert await value_for(bindings[2]) == 23
+    finally:
+        ack.set()
+        await asyncio.gather(*reloads, return_exceptions=True)
+        await adapter.disconnect()
+
+
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.asyncio
+async def test_failed_subscribe_requeues_only_a_consumed_refresh(marked):
+    """A transient SUBSCRIBE failure puts a consumed refresh marker back for the retry."""
+    adapter = MqttAdapter(event_bus=AsyncMock(), config={})
+    adapter._topic_map = {"sensor/state": [make_binding({"topic": "sensor/state"}, direction="SOURCE")]}
+    adapter._subscribed = {"sensor/state"} if marked else set()
+    adapter._refresh_topics = {"sensor/state"} if marked else set()
+    client = AsyncMock()
+    client.subscribe.side_effect = aiomqtt.MqttError("Operation timed out")
+
+    with pytest.raises(aiomqtt.MqttError):
+        await adapter._sync_subscriptions(client)
+
+    assert adapter._refresh_topics == ({"sensor/state"} if marked else set())
+    assert adapter._subscribed == ({"sensor/state"} if marked else set())
