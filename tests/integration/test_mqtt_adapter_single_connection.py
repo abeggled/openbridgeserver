@@ -117,3 +117,30 @@ async def test_source_and_dest_share_one_stable_connection(username_clientid_bro
     assert TAKEOVER not in log
     # one session for the adapter, identified by its username as the broker enforces
     assert log.count(f"as {OBS_USER} ") == 1
+
+
+async def test_new_binding_on_subscribed_topic_gets_the_retained_value(username_clientid_broker):
+    """A second SOURCE binding on an already subscribed topic receives the retained
+    value without a new publication: the adapter subscribes the topic again, and
+    Mosquitto resends the retained message (review on PR #1498)."""
+    port, _cid = username_clientid_broker
+    bus = MagicMock()
+    bus.publish = AsyncMock()
+    adapter = MqttAdapter(event_bus=bus, config={"host": "127.0.0.1", "port": port, "username": "obs-retained"})
+    first = make_binding({"topic": "regression/retained", "source_data_type": "int"}, direction="SOURCE")
+    second = make_binding({"topic": "regression/retained", "source_data_type": "int"}, direction="SOURCE")
+
+    def values(binding) -> list[int]:
+        return [call.args[0].value for call in bus.publish.await_args_list if getattr(call.args[0], "binding_id", None) == binding.id]
+
+    async with aiomqtt.Client(hostname="127.0.0.1", port=port, username="retainer", identifier="retainer") as tester:
+        await tester.publish("regression/retained", "23", retain=True)
+
+    await adapter.connect()
+    try:
+        await adapter.reload_bindings([first])
+        await _wait_for(lambda: values(first) == [23], timeout=10)
+        await adapter.reload_bindings([first, second])
+        await _wait_for(lambda: values(second) == [23], timeout=5)
+    finally:
+        await adapter.disconnect()

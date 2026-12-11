@@ -101,6 +101,17 @@ class MqttBindingConfig(BaseModel):
     xml_path: str | None = None  # ET-XPath path when source_data_type=="xml"
 
 
+def _binding_signature(binding: Any) -> tuple[Any, ...]:
+    """What makes a binding new for its topic: another binding, or a changed one."""
+    return (
+        binding.id,
+        binding.datapoint_id,
+        json.dumps(binding.config, sort_keys=True, default=str),
+        binding.value_formula,
+        json.dumps(binding.value_map, sort_keys=True, default=str),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Adapter
 # ---------------------------------------------------------------------------
@@ -138,6 +149,9 @@ class MqttAdapter(AdapterBase):
         self._subscription_lock = asyncio.Lock()
         # set when a live subscription change failed; the session retries it
         self._resync_subscriptions = asyncio.Event()
+        # subscribed topics that gained a binding: subscribing them again makes the
+        # broker resend the retained message, so the new binding gets a value too
+        self._refresh_topics: set[str] = set()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -202,6 +216,8 @@ class MqttAdapter(AdapterBase):
         if self._cfg is None:
             return
 
+        previous = {topic: {_binding_signature(b) for b in bindings} for topic, bindings in self._topic_map.items()}
+
         # Rebuild topic → binding map for SOURCE/BOTH
         self._topic_map.clear()
         for binding in self._bindings:
@@ -213,6 +229,10 @@ class MqttAdapter(AdapterBase):
                 logger.warning("Invalid MQTT binding config for %s — skipped", binding.id)
                 continue
             self._topic_map.setdefault(bc.topic, []).append(binding)
+
+        for topic, bindings in self._topic_map.items():
+            if {_binding_signature(b) for b in bindings} - previous.get(topic, set()):
+                self._refresh_topics.add(topic)
 
         logger.info(
             "MQTT adapter: %d subscribe topic(s): %s",
@@ -236,19 +256,24 @@ class MqttAdapter(AdapterBase):
         """Subscribe new topics and unsubscribe dropped ones on ``client``."""
         async with self._subscription_lock:
             wanted = set(self._topic_map)
+            self._refresh_topics &= wanted
             for topic in sorted(self._subscribed - wanted):
                 await client.unsubscribe(topic)
                 self._subscribed.discard(topic)
                 logger.info("MQTT adapter unsubscribed: %s", topic)
-            for topic in sorted(wanted - self._subscribed):
+            # A topic subscribed again replaces its subscription, and the broker
+            # resends the retained message (MQTT 3.1.1 §3.8.4) for the new binding.
+            for topic in sorted((wanted - self._subscribed) | self._refresh_topics):
                 try:
                     await client.subscribe(topic)
                 except ValueError as exc:
                     # Paho rejects the topic itself (e.g. empty): no retry helps, and
                     # failing the whole sync would end the session publishing shares.
+                    self._refresh_topics.discard(topic)
                     logger.warning("MQTT adapter: cannot subscribe %r: %s — skipped", topic, exc)
                     continue
                 self._subscribed.add(topic)
+                self._refresh_topics.discard(topic)
                 logger.info("MQTT adapter subscribed: %s", topic)
 
     # ------------------------------------------------------------------
@@ -278,9 +303,6 @@ class MqttAdapter(AdapterBase):
                 ) as client:
                     try:
                         self._client = client
-                        # the full sync below also covers a pending retry of the last session
-                        self._resync_subscriptions.clear()
-                        await self._sync_subscriptions(client)
                         await self._publish_status(
                             True,
                             f"Connected to {cfg.host}:{cfg.port}",
@@ -289,7 +311,9 @@ class MqttAdapter(AdapterBase):
                         )
                         logger.info("MQTT adapter connected")
                         # Either worker failing ends the session; the TaskGroup cancels
-                        # and awaits the other before the client is closed.
+                        # and awaits the other before the client is closed. The resubscribe
+                        # worker also makes the first sync of the session, so a SUBSCRIBE
+                        # timeout cannot hold back publishing.
                         async with asyncio.TaskGroup() as workers:
                             workers.create_task(self._publish_worker(client), name="mqtt-adapter-pub")
                             workers.create_task(self._receive_worker(client), name="mqtt-adapter-sub")
@@ -327,11 +351,15 @@ class MqttAdapter(AdapterBase):
             logger.info("MQTT adapter → %s retain=%s", topic, retain)
 
     async def _resubscribe_worker(self, client: Any) -> None:
-        # A live subscription change that failed (e.g. a SUBSCRIBE timeout) is retried
-        # on the same connection; a broken connection ends the session elsewhere.
+        # Subscribes the topics of a new session, then retries a failed subscription
+        # change (e.g. a SUBSCRIBE timeout) on the same connection; a broken
+        # connection ends the session elsewhere.
+        first = True
         while True:
-            await self._resync_subscriptions.wait()
-            await asyncio.sleep(5)
+            if not first:
+                await self._resync_subscriptions.wait()
+                await asyncio.sleep(5)
+            first = False
             self._resync_subscriptions.clear()
             try:
                 await self._sync_subscriptions(client)

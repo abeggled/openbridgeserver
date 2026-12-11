@@ -137,3 +137,120 @@ async def test_live_reload_keeps_retrying_until_the_subscribe_succeeds(session):
         await asyncio.wait_for(subscribed.wait(), 0.5)
         assert subscribe.await_count == 3
         assert not adapter._resync_subscriptions.is_set()
+
+
+# ── Review findings on PR #1498 ──────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_new_binding_gets_retained_value_from_already_subscribed_topic(monkeypatch):
+    """A second binding on a subscribed topic triggers a new SUBSCRIBE, so the
+    broker resends the retained message instead of leaving the binding empty."""
+    from types import SimpleNamespace
+
+    topic = "sensor/state"
+    first = make_binding({"topic": topic}, direction="SOURCE")
+    second = make_binding({"topic": topic}, direction="SOURCE")
+    events = asyncio.Queue()
+    bus = AsyncMock()
+    bus.publish.side_effect = events.put
+
+    class BrokerSession:
+        def __init__(self):
+            self.inbox = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def subscribe(self, name):
+            assert name == topic
+            await self.inbox.put(SimpleNamespace(topic=name, payload=b"23", retain=True))
+
+        @property
+        async def messages(self):
+            while True:
+                yield await self.inbox.get()
+
+    async def value_for(binding):
+        async with asyncio.timeout(0.5):
+            while True:
+                event = await events.get()
+                if getattr(event, "datapoint_id", None) == binding.datapoint_id:
+                    return event.value
+
+    monkeypatch.setattr(aiomqtt, "Client", lambda **_: BrokerSession())
+    adapter = MqttAdapter(event_bus=bus, config={})
+    await adapter.connect()
+    try:
+        await adapter.reload_bindings([first])
+        assert await value_for(first) == 23
+        await adapter.reload_bindings([first, second])
+        assert await value_for(second) == 23
+        # an unchanged binding set does not subscribe again
+        assert adapter._refresh_topics == set()
+        await adapter.reload_bindings([first, second])
+        assert adapter._refresh_topics == set()
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_timeout_on_connect_does_not_block_publishing(monkeypatch):
+    source = make_binding({"topic": "in/value"}, direction="SOURCE")
+    dest = make_binding({"topic": "out/value"}, direction="DEST")
+    entered = asyncio.Event()
+    release_connection = asyncio.Event()
+    subscribed = asyncio.Event()
+    sent = asyncio.Event()
+
+    class BrokerSession:
+        async def __aenter__(self):
+            entered.set()
+            await release_connection.wait()
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def subscribe(self, topic):
+            assert topic == "in/value"
+            subscribed.set()
+            raise aiomqtt.MqttError("Operation timed out")
+
+        async def publish(self, topic, payload, *, retain):
+            assert (topic, payload) == ("out/value", "42")
+            sent.set()
+
+        @property
+        async def messages(self):
+            await asyncio.Event().wait()
+            if False:
+                yield
+
+    monkeypatch.setattr(aiomqtt, "Client", lambda **_: BrokerSession())
+    adapter = MqttAdapter(event_bus=AsyncMock(), config={})
+    await adapter.connect()
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await adapter.reload_bindings([source, dest])
+        await adapter.write(dest, 42)
+        release_connection.set()
+        await asyncio.wait_for(subscribed.wait(), 1)
+        await asyncio.wait_for(sent.wait(), 0.5)
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_rejected_topic_is_not_refreshed_again(session):
+    """A topic Paho rejects drops out of the refresh set as well."""
+    running, _, _, _, _, _ = session
+    async with running() as adapter:
+        await asyncio.wait_for(_connected(adapter), 1)
+        adapter._refresh_topics.add("")
+        await adapter.reload_bindings([make_binding({"topic": ""}, direction="SOURCE")])
+        assert adapter._refresh_topics == set()
+        assert adapter._subscribed == set()

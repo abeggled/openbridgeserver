@@ -581,9 +581,11 @@ class TestOnBindingsReloaded:
         adapter._cfg = MqttAdapterConfig(host="localhost")
         client = _make_mock_aiomqtt_client(None)
         adapter._client = client
+        kept = make_binding({"topic": "kept"}, direction="SOURCE")
+        adapter._topic_map = {"old": [make_binding({"topic": "old"}, direction="SOURCE")], "kept": [kept]}
         adapter._subscribed = {"old", "kept"}
         adapter._bindings = [
-            make_binding({"topic": "kept"}, direction="SOURCE"),
+            kept,
             make_binding({"topic": "new"}, direction="BOTH"),
             make_binding({"topic": "out"}, direction="DEST"),
         ]
@@ -895,23 +897,30 @@ class TestConnectionLoop:
         assert adapter._client is None
 
     @pytest.mark.asyncio
-    async def test_failing_initial_subscribe_reconnects(self, adapter, mock_bus):
+    async def test_failing_initial_subscribe_is_retried_on_the_same_connection(self, adapter, mock_bus):
+        """A failed first SUBSCRIBE keeps the session: publishing goes on, the subscribe is retried."""
         _ready(adapter)
         _add_binding(adapter, "in")
         client = _make_mock_aiomqtt_client(_blocking_messages())
-        client.subscribe.side_effect = RuntimeError("not authorised")
+        client.subscribe.side_effect = [RuntimeError("Operation timed out"), None]
         mock_aiomqtt = mock.MagicMock()
         mock_aiomqtt.Client.return_value = client
+        real_sleep = asyncio.sleep
 
-        async def stop(_seconds):
-            raise asyncio.CancelledError()
+        async def fast(_seconds):
+            await real_sleep(0)
 
         with (
             mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}),
-            mock.patch("asyncio.sleep", side_effect=stop),
-            pytest.raises(asyncio.CancelledError),
+            mock.patch("obs.adapters.mqtt.adapter.asyncio.sleep", side_effect=fast),
         ):
-            await adapter._connection_loop()
+            task = asyncio.create_task(adapter._connection_loop())
+            try:
+                async with asyncio.timeout(1):
+                    while adapter._subscribed != {"in"}:
+                        await real_sleep(0)
+            finally:
+                await _cancel(task)
 
-        assert adapter.connected is False
-        assert adapter._client is None
+        assert client.subscribe.await_count == 2
+        mock_aiomqtt.Client.assert_called_once()
