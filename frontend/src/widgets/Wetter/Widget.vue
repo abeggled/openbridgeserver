@@ -4,64 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { useFormatStore } from '@/stores/format'
 import type { DataPointValue } from '@/types'
 import { getJwt, getWriteContext } from '@/api/client'
-
-// ── OWM One Call API Typen ─────────────────────────────────────────────────────
-
-interface OWMWeatherCondition {
-  id: number
-  main: string
-  description: string
-  icon: string
-}
-
-interface OWMCurrent {
-  dt: number
-  sunrise: number
-  sunset: number
-  temp: number
-  feels_like: number
-  humidity: number
-  pressure: number
-  uvi: number
-  visibility: number
-  wind_speed: number
-  wind_deg: number
-  clouds: number
-  weather: OWMWeatherCondition[]
-}
-
-interface OWMDailyTemp {
-  min: number
-  max: number
-  day: number
-}
-
-interface OWMDaily {
-  dt: number
-  temp: OWMDailyTemp
-  weather: OWMWeatherCondition[]
-  pop: number
-  humidity: number
-  sunrise: number
-  sunset: number
-}
-
-interface OWMAlert {
-  sender_name: string
-  event: string
-  start: number
-  end: number
-  description: string
-}
-
-interface OWMData {
-  lat: number
-  lon: number
-  timezone: string
-  current: OWMCurrent
-  daily: OWMDaily[]
-  alerts?: OWMAlert[]
-}
+import { isOpenMeteoProvider, parseOpenMeteo, resolveProvider, type WeatherData } from './weather'
 
 // ── Props ──────────────────────────────────────────────────────────────────────
 
@@ -72,7 +15,7 @@ const props = defineProps<{
   statusValue: DataPointValue | null
   editorMode: boolean
 }>()
-const { locale } = useI18n()
+const { locale, t } = useI18n()
 // Zahlen und Uhrzeiten folgen dem konfigurierten Regionalformat (Issue #1073).
 const format = useFormatStore()
 
@@ -80,6 +23,8 @@ const format = useFormatStore()
 
 const label                    = computed(() => (props.config.label                    as string)  ?? '')
 const url                      = computed(() => (props.config.url                      as string)  ?? '')
+const provider                 = computed(() => resolveProvider(props.config))
+const openMeteo                = computed(() => isOpenMeteoProvider(provider.value))
 const refreshInterval          = computed(() => (props.config.refreshInterval          as number)  ?? 600)
 const units                    = computed(() => (props.config.units                    as string)  ?? 'metric')
 const showFeelsLike            = computed(() => (props.config.show_feels_like          as boolean) ?? true)
@@ -97,7 +42,7 @@ const showAlerts               = computed(() => (props.config.show_alerts       
 
 // ── Wetterdaten ────────────────────────────────────────────────────────────────
 
-const weatherData  = ref<OWMData | null>(null)
+const weatherData  = ref<WeatherData | null>(null)
 const loading      = ref(false)
 const errorMsg     = ref('')
 const lastUpdated  = ref<number | null>(null)
@@ -149,10 +94,19 @@ function fmtTime(unixTs: number): string {
   return format.fmtDateTime(unixTs * 1000, { hour: '2-digit', minute: '2-digit' })
 }
 
-function fmtDay(unixTs: number): string {
+function fmtDay(unixTs: number, timeZone: string): string {
   // Wochentagsnamen sind Übersetzungen — sie folgen bewusst der UI-Sprache,
-  // nicht dem Regionalformat (Issue #1073).
-  return new Date(unixTs * 1000).toLocaleDateString(locale.value || 'de', { weekday: 'short' })
+  // nicht dem Regionalformat (Issue #1073). Der Kalendertag ist der am
+  // Prognoseort: Open-Meteo liefert dessen Mitternacht, die in der Zone des
+  // Browsers auf den Vortag fallen kann.
+  const date = new Date(unixTs * 1000)
+  const lang = locale.value || 'de'
+  try {
+    return date.toLocaleDateString(lang, { weekday: 'short', timeZone: timeZone || undefined })
+  } catch {
+    // Unbekannte Zeitzone in der Antwort: Browser-Zone statt keiner Beschriftung.
+    return date.toLocaleDateString(lang, { weekday: 'short' })
+  }
 }
 
 function fmtPercent(v: number): string {
@@ -199,7 +153,14 @@ async function fetchWeather(): Promise<void> {
       throw new Error(detail)
     }
 
-    weatherData.value = await resp.json() as OWMData
+    const body: unknown = await resp.json()
+    if (openMeteo.value) {
+      const parsed = parseOpenMeteo(body, key => t(key))
+      if (!parsed) throw new Error(t('widgets.wetter.invalidResponse'))
+      weatherData.value = parsed
+    } else {
+      weatherData.value = body as WeatherData
+    }
     lastUpdated.value = Date.now()
   } catch (e) {
     errorMsg.value = e instanceof Error ? e.message : String(e)
@@ -351,13 +312,13 @@ const activeAlerts = computed(() => {
         <span v-if="showPressure">
           📊 {{ weatherData.current.pressure }} hPa
         </span>
-        <span v-if="showUvi">
+        <span v-if="showUvi && weatherData.current.uvi !== null" data-testid="wetter-uvi">
           ☀️ UV {{ fmtNum1(weatherData.current.uvi) }}
         </span>
         <span v-if="showClouds">
           ☁️ {{ weatherData.current.clouds }} %
         </span>
-        <span v-if="showVisibility">
+        <span v-if="showVisibility && weatherData.current.visibility !== null" data-testid="wetter-visibility">
           👁️ {{ fmtNum1(weatherData.current.visibility / 1000) }} km
         </span>
         <span v-if="showSunriseSunset">
@@ -381,7 +342,7 @@ const activeAlerts = computed(() => {
           class="flex flex-col items-center gap-0.5 min-w-[3rem] flex-1"
           data-testid="wetter-forecast-day"
         >
-          <span class="text-xs text-gray-400 dark:text-gray-500 capitalize">{{ fmtDay(day.dt) }}</span>
+          <span class="text-xs text-gray-400 dark:text-gray-500 capitalize">{{ fmtDay(day.dt, weatherData.timezone) }}</span>
           <span class="text-xl leading-none">{{ weatherIcon(day.weather[0]?.icon ?? '') }}</span>
           <span class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ fmtTemp(day.temp.max) }}</span>
           <span class="text-xs text-gray-400 dark:text-gray-500">{{ fmtTemp(day.temp.min) }}</span>
@@ -409,6 +370,15 @@ const activeAlerts = computed(() => {
           ⚠️ {{ alert.event }}
           <span v-if="alert.sender_name" class="text-orange-600 dark:text-orange-400 ml-1">({{ alert.sender_name }})</span>
         </div>
+      </div>
+
+      <!-- Quellenangabe (CC BY 4.0) ──────────────────────────────────────────── -->
+      <div
+        v-if="openMeteo"
+        class="mt-auto px-3 pb-1 text-[10px] text-gray-400 dark:text-gray-600 truncate shrink-0"
+        data-testid="wetter-attribution"
+      >
+        {{ $t('widgets.wetter.attributionOpenMeteo') }}<template v-if="provider === 'meteoswiss'"> · {{ $t('widgets.wetter.attributionMeteoSwiss') }}</template>
       </div>
 
     </template>
