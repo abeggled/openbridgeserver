@@ -90,6 +90,17 @@ watch(
 )
 
 const showBasicAuth  = computed(() => authType.value === 'basic')
+// Mit Zugangsdaten läuft das Bild immer über den Proxy (#1504): sie bleiben auf
+// dem Server und gehen nicht an die Browser der Visu.
+const hasCredentials = computed(() =>
+  (authType.value === 'basic' && !!username.value) ||
+  (authType.value === 'apikey' && !!apiKeyParam.value && !!apiKeyValue.value),
+)
+// Die Checkbox zeigt den Proxy dann als fest eingeschaltet; das Widget erzwingt ihn ohnehin.
+const proxyChecked = computed({
+  get: () => useProxy.value || hasCredentials.value,
+  set: (on: boolean) => { useProxy.value = on },
+})
 const showApiKeyAuth = computed(() => authType.value === 'apikey')
 const showRefresh    = computed(() => streamType.value === 'snapshot')
 
@@ -346,9 +357,6 @@ watch(tileSrc, (value) => {
           />
         </div>
       </div>
-      <p class="text-xs text-yellow-600">
-        {{ $t('widgets.kamera.credentialWarning') }}
-      </p>
     </template>
 
     <!-- API Key -->
@@ -375,13 +383,18 @@ watch(tileSrc, (value) => {
       </div>
     </template>
 
+    <p v-if="hasCredentials" class="text-xs text-gray-400" data-testid="kamera-credentials-proxy-hint">
+      {{ $t('widgets.kamera.credentialWarning') }}
+    </p>
+
     <!-- Proxy -->
     <div class="flex items-center gap-2">
       <input
         id="cam-proxy"
-        v-model="useProxy"
+        v-model="proxyChecked"
         type="checkbox"
-        class="rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-blue-500"
+        :disabled="hasCredentials"
+        class="rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-blue-500 disabled:opacity-60"
       />
       <label for="cam-proxy" class="text-xs text-gray-300 cursor-pointer">
         {{ $t('widgets.kamera.useProxy') }}
@@ -389,7 +402,14 @@ watch(tileSrc, (value) => {
       </label>
     </div>
     <p
-      v-if="useProxy && streamType === 'hls'"
+      v-if="hasCredentials && streamType === 'hls'"
+      class="text-xs text-amber-400"
+      data-testid="kamera-hls-credentials-hint"
+    >
+      {{ $t('widgets.kamera.hlsCredentialsUnsupported') }}
+    </p>
+    <p
+      v-else-if="useProxy && streamType === 'hls'"
       class="text-xs text-amber-400"
       data-testid="kamera-hls-proxy-hint"
     >

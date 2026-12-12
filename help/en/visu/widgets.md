@@ -26,6 +26,18 @@ console reports a CORS error. Safari and iOS, which can play HLS themselves, fal
 playback in that case, which needs no CORS. HLS cannot be played through the **proxy**, because it passes on
 only the playlist, not the video segments.
 
+### Credentials
+
+Under **Authentication** you can store a user name and password (Basic Auth) or an API key. These
+credentials stay on the server: Visu browsers never see the password or API key, only
+administrators see them in the Visu editor. As soon as credentials are set, the widget therefore
+always loads the picture through the OBS proxy, which reads them from the saved page itself. An
+**HLS stream with credentials** is not possible this way; for protected live streams use the
+**Camera server** source.
+
+Credentials written directly into the camera URL (`http://user:password@…`) are not protected by
+this — use the fields under **Authentication** instead.
+
 ### Camera server
 
 - **Camera server**, **Camera** — the instance and, for Frigate, the camera.

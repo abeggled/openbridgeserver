@@ -12,7 +12,6 @@ SSRF-Schutz:
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncGenerator
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -22,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from obs.api.auth import decode_token
+from obs.api.v1.camera_credentials import find_camera_config, normalize_camera_auth_type
 from obs.api.v1.sessions import validate_session
 from obs.db.database import Database, get_db
 from obs.security.url_targets import UrlTargetBlockedError, build_pinned_url_targets
@@ -76,64 +76,19 @@ async def _camera_auth(
     return None
 
 
-def _page_config_contains_camera_url(page_config: Any, url: str, username: str = "", password: str = "") -> bool:
-    if isinstance(page_config, str):
-        try:
-            page_config = json.loads(page_config)
-        except json.JSONDecodeError:
-            return False
-    if not isinstance(page_config, dict):
-        return False
-
-    widgets = page_config.get("widgets")
-    if not isinstance(widgets, list):
-        return False
-
-    expected_url = url.strip()
-    expected_username = username.strip()
-    expected_password = password
-
-    def _normalize_camera_auth_type(raw: Any) -> str:
-        value = "".join(ch for ch in str(raw or "none").lower() if ch.isalnum())
-        if value == "basic" or value.startswith("basicauth"):
-            return "basic"
-        if value == "apikey" or value.startswith("apikey"):
-            return "apikey"
-        return "none"
-
-    def _camera_target(config: dict[str, Any]) -> str:
-        target = str(config.get("url", "")).strip()
-        if _normalize_camera_auth_type(config.get("authType")) == "apikey":
-            api_key_param = str(config.get("apiKeyParam", "")).strip()
-            api_key_value = str(config.get("apiKeyValue", "")).strip()
-            if api_key_param and api_key_value:
-                target = _append_query_param(target, api_key_param, api_key_value)
-        return target
-
-    def _camera_credentials_match(config: dict[str, Any]) -> bool:
-        auth_type = _normalize_camera_auth_type(config.get("authType"))
-        if auth_type == "basic":
-            return str(config.get("username", "")).strip() == expected_username and str(config.get("password", "")) == expected_password
-        return not expected_username and not expected_password
-
-    def _is_camera_widget(widget: dict[str, Any]) -> bool:
-        widget_type = widget.get("type", widget.get("widgetType"))
-        return str(widget_type or "").lower() in {"kamera", "camera"}
-
-    def _contains_camera(widget: dict[str, Any]) -> bool:
-        config = widget.get("config")
-        if isinstance(config, dict):
-            if _is_camera_widget(widget) and _camera_target(config) == expected_url and _camera_credentials_match(config):
-                return True
-            mini_widgets = config.get("miniWidgets")
-            if isinstance(mini_widgets, list):
-                return any(isinstance(mini_widget, dict) and _contains_camera(mini_widget) for mini_widget in mini_widgets)
-        return False
-
-    for widget in widgets:
-        if isinstance(widget, dict) and _contains_camera(widget):
-            return True
-    return False
+def _camera_request(config: dict[str, Any]) -> tuple[str, tuple[str, str] | None]:
+    """Ziel-URL und Basic-Auth eines Kamera-Widgets aus dessen Konfiguration."""
+    target = str(config.get("url", "")).strip()
+    auth_type = normalize_camera_auth_type(config.get("authType"))
+    if auth_type == "apikey":
+        api_key_param = str(config.get("apiKeyParam", "")).strip()
+        api_key_value = str(config.get("apiKeyValue", ""))
+        if api_key_param and api_key_value:
+            target = _append_query_param(target, api_key_param, api_key_value)
+    username = str(config.get("username", "")).strip()
+    if auth_type == "basic" and username:
+        return target, (username, str(config.get("password", "")))
+    return target, None
 
 
 async def _ensure_camera_page_scope(
@@ -142,12 +97,16 @@ async def _ensure_camera_page_scope(
     url: str,
     user: str | None,
     session_token: str = "",
-    username: str = "",
-    password: str = "",
-) -> None:
+) -> dict[str, Any]:
+    """Prüft den Seitenzugriff und liefert die gespeicherte Konfiguration der Kamera *url*.
+
+    Die Zugangsdaten stammen ausschließlich aus dieser Konfiguration, nie vom Client (#1504).
+    """
     page_config = await _ensure_camera_page_access(db, page_id, user, session_token)
-    if not _page_config_contains_camera_url(page_config, url, username, password):
+    config = find_camera_config(page_config, url)
+    if config is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kamera nicht gefunden")
+    return config
 
 
 async def _ensure_camera_page_access(db: Database, page_id: str, user: str | None, session_token: str = "") -> Any:
@@ -194,11 +153,11 @@ async def _ensure_camera_editor_preview_access(db: Database, user: str | None) -
 
 @router.get("/proxy")
 async def proxy_camera(
-    url: str = Query(..., description="Vollständige Kamera-URL (http://…)"),
-    username: str = Query("", description="Basic-Auth Benutzername"),
-    password: str = Query("", description="Basic-Auth Passwort"),
-    apikey_param: str = Query("", description="API-Key Query-Parameter-Name"),
-    apikey_value: str = Query("", description="API-Key Wert"),
+    url: str = Query(..., description="Kamera-URL wie im Widget gespeichert (http://…)"),
+    username: str = Query("", description="Nur Editor-Vorschau: Basic-Auth Benutzername"),
+    password: str = Query("", description="Nur Editor-Vorschau: Basic-Auth Passwort"),
+    apikey_param: str = Query("", description="Nur Editor-Vorschau: API-Key Query-Parameter-Name"),
+    apikey_value: str = Query("", description="Nur Editor-Vorschau: API-Key Wert"),
     page_id: str = Query("", description="Visu-Seite, die das Kamera-Widget enthält"),
     session_token: str = Query("", description="PIN-Session-Token für geschützte Visu-Seiten"),
     editor_preview: bool = False,
@@ -207,6 +166,11 @@ async def proxy_camera(
 ) -> StreamingResponse:
     """Proxyt den Kamera-Stream vom Backend aus.
     Ermöglicht HTTPS-Browser → Server → HTTP-Kamera (Mixed-Content-Bypass).
+
+    Im Viewer liest der Proxy Ziel und Zugangsdaten aus der gespeicherten Seite;
+    Zugangsdaten im Query-String werden dort ignoriert (#1504). Nur die
+    Editor-Vorschau (Admin) darf Entwurfswerte mitschicken, die noch nicht
+    gespeichert sind.
     """
     # 1. Schema-Validierung
     if not url.startswith(("http://", "https://")):
@@ -215,27 +179,31 @@ async def proxy_camera(
             detail="Nur HTTP/HTTPS-URLs erlaubt",
         )
 
-    # 2. API-Key anhängen
-    target = url
-    if apikey_param and apikey_value:
-        target = _append_query_param(target, apikey_param, apikey_value)
-
-    # 3. Verpflichtender Visu-Page-Scope für Viewer-Widgets.
+    # 2. + 3. Verpflichtender Visu-Page-Scope für Viewer-Widgets.
     # Admin-Editor-Previews dürfen Draft-URLs testen, die noch nicht in
     # visu_nodes.page_config gespeichert sind.
     if editor_preview:
         await _ensure_camera_editor_preview_access(db, _user)
+        draft = {
+            "url": url,
+            "authType": "basic" if username.strip() else "apikey",
+            "username": username,
+            "password": password,
+            "apiKeyParam": apikey_param,
+            "apiKeyValue": apikey_value,
+        }
+        target, auth = _camera_request(draft)
     elif not isinstance(page_id, str) or not page_id.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Kamera-Page-Scope erforderlich",
         )
     else:
-        await _ensure_camera_page_scope(db, page_id.strip(), target, _user, session_token, username, password)
+        stored = await _ensure_camera_page_scope(db, page_id.strip(), url, _user, session_token)
+        target, auth = _camera_request(stored)
 
     # 4. SSRF-Prüfung und DNS-Pinning auf validierte Ziel-IP
     request_urls, pinned_headers, request_extensions = await _build_fetch_targets(target)
-    auth = (username, password) if username else None
 
     # 5. HEAD-Request: Erreichbarkeit prüfen + Content-Type holen
     content_type = "application/octet-stream"

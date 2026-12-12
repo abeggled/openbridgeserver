@@ -42,6 +42,17 @@ const aspectRatio     = computed(() => (props.config.aspectRatio     as string) 
 const objectFit       = computed(() => (props.config.objectFit       as string) ?? 'contain')
 const useProxy        = computed(() => (props.config.useProxy        as boolean) ?? false)
 
+// Zugangsdaten bleiben auf dem Server (#1504): Nicht-Admins bekommen sie nur
+// geschwärzt, und der Proxy liest sie selbst aus der gespeicherten Seite.
+// Sobald welche gesetzt sind, läuft das Bild deshalb immer über den Proxy.
+const hasCredentials = computed(() =>
+  (authType.value === 'basic' && !!username.value) ||
+  (authType.value === 'apikey' && !!apiKeyParam.value && !!apiKeyValue.value),
+)
+const viaProxy = computed(() => useProxy.value || hasCredentials.value)
+// HLS über den Proxy spielt nicht (nur die Playlist läuft durch, nicht die Segmente).
+const hlsWithCredentials = computed(() => streamType.value === 'hls' && hasCredentials.value)
+
 // ── Antippen: Seite öffnen oder zurück ──────────────────────────────────────
 // 'navigate' öffnet targetNodeId; 'back' springt zur zuvor besuchten Seite und
 // nimmt targetNodeId nur, wenn es keinen Verlauf gibt.
@@ -79,40 +90,28 @@ const streamUrl = computed(() => {
   if (!url.value) return ''
   const base = url.value.trim()
 
-  if (useProxy.value) {
+  if (viaProxy.value) {
     // Proxy-URL: /api/v1/camera/proxy?url=...&_token=...
     const p = new URLSearchParams({ url: base })
     if (jwt.value) p.set('_token', jwt.value)
-    if (props.editorMode) p.set('editor_preview', '1')
     if (props.pageId) p.set('page_id', props.pageId)
     if (props.sessionToken) p.set('session_token', props.sessionToken)
-    if (authType.value === 'basic' && username.value) {
-      p.set('username', username.value)
-      p.set('password', password.value)
-    } else if (authType.value === 'apikey' && apiKeyParam.value && apiKeyValue.value) {
-      p.set('apikey_param', apiKeyParam.value)
-      p.set('apikey_value', apiKeyValue.value)
+    // Nur die Editor-Vorschau (Admin) schickt Zugangsdaten mit: sie sind dort
+    // womöglich noch nicht gespeichert. Im Viewer liest der Proxy sie selbst.
+    if (props.editorMode) {
+      p.set('editor_preview', '1')
+      if (authType.value === 'basic' && username.value) {
+        p.set('username', username.value)
+        p.set('password', password.value)
+      } else if (authType.value === 'apikey' && hasCredentials.value) {
+        p.set('apikey_param', apiKeyParam.value)
+        p.set('apikey_value', apiKeyValue.value)
+      }
     }
     return `/api/v1/camera/proxy?${p.toString()}`
   }
 
-  // Direkt: Credentials in URL einbetten
-  let direct = base
-  if (authType.value === 'basic' && username.value) {
-    try {
-      const u = new URL(direct)
-      u.username = encodeURIComponent(username.value)
-      u.password = encodeURIComponent(password.value)
-      direct = u.toString()
-    } catch { /* ungültige URL – unverändert */ }
-  } else if (authType.value === 'apikey' && apiKeyParam.value && apiKeyValue.value) {
-    try {
-      const u = new URL(direct)
-      u.searchParams.set(apiKeyParam.value, apiKeyValue.value)
-      direct = u.toString()
-    } catch { /* ungültige URL – unverändert */ }
-  }
-  return direct
+  return base
 })
 
 // ── Snapshot-Refresh ────────────────────────────────────────────────────────
@@ -383,6 +382,15 @@ onUnmounted(() => document.removeEventListener('fullscreenchange', onFullscreenC
         @error="onStreamError"
         @load="onStreamLoad"
       />
+    </div>
+
+    <!-- HLS mit Zugangsdaten: geht nur über den Proxy, und der kann kein HLS (#1504) -->
+    <div
+      v-else-if="hlsWithCredentials"
+      class="flex-1 flex items-center justify-center text-center text-xs text-amber-400 px-4"
+      data-testid="kamera-hls-credentials"
+    >
+      {{ $t('widgets.kamera.hlsCredentialsUnsupported') }}
     </div>
 
     <!-- HLS: hls.js oder nativ (hlsPlayer.ts) -->

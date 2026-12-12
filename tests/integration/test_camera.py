@@ -11,8 +11,9 @@ Abgedeckt:
   6.  Kamera antwortet 401 → 502
   7.  Kamera antwortet 404 → 502
   8.  Auth via ?_token= Query-Param (statt Authorization-Header)
-  9.  Basic-Auth-Credentials werden an Kamera weitergeleitet
-  10. API-Key wird als Query-Parameter an Kamera-URL angehängt
+  9.  Basic-Auth-Credentials aus der gespeicherten Seite werden an Kamera weitergeleitet,
+      Zugangsdaten im Query-String ignoriert (#1504)
+  10. API-Key aus der gespeicherten Seite wird an die Kamera-URL angehängt (#1504)
   11. HEAD antwortet 405 (nicht unterstützt) → Proxy fährt trotzdem fort
 
 SSRF-Schutz:
@@ -50,13 +51,18 @@ def bypass_ssrf():
         yield
 
 
+def _stored_camera(**config):
+    """Ersetzt den Seiten-Scope durch ein gespeichertes Kamera-Widget mit *config*."""
+
+    async def _scope(db, page_id, url, user, session_token=""):
+        return {"url": url, **config}
+
+    return unittest.mock.patch.object(_camera_module, "_ensure_camera_page_scope", new=_scope)
+
+
 @pytest.fixture
 def bypass_page_scope():
-    with unittest.mock.patch.object(
-        _camera_module,
-        "_ensure_camera_page_scope",
-        new=unittest.mock.AsyncMock(return_value=None),
-    ):
+    with _stored_camera():
         yield
 
 
@@ -213,13 +219,14 @@ async def test_proxy_auth_via_query_token(client, auth_headers, bypass_ssrf, byp
 
 
 # 9. Basic-Auth-Credentials werden weitergeleitet
-async def test_proxy_basic_auth_forwarded(client, auth_headers, bypass_ssrf, bypass_page_scope):
+async def test_proxy_basic_auth_forwarded(client, auth_headers, bypass_ssrf):
     cam = _MockCameraServer()
     try:
-        resp = await client.get(
-            f"/api/v1/camera/proxy?url={cam.base_url}/cam&username=testuser&password=s3cr3t&page_id=page-camera",
-            headers=auth_headers,
-        )
+        with _stored_camera(authType="basic", username="testuser", password="s3cr3t"):
+            resp = await client.get(
+                f"/api/v1/camera/proxy?url={cam.base_url}/cam&username=evil&password=client-value&page_id=page-camera",
+                headers=auth_headers,
+            )
         assert resp.status_code == 200
         auth_val = cam.last_headers.get("authorization", "")
         assert auth_val.startswith("Basic ")
@@ -230,13 +237,14 @@ async def test_proxy_basic_auth_forwarded(client, auth_headers, bypass_ssrf, byp
 
 
 # 10. API-Key als Query-Parameter angehängt
-async def test_proxy_apikey_appended_to_url(client, auth_headers, bypass_ssrf, bypass_page_scope):
+async def test_proxy_apikey_appended_to_url(client, auth_headers, bypass_ssrf):
     cam = _MockCameraServer()
     try:
-        resp = await client.get(
-            f"/api/v1/camera/proxy?url={cam.base_url}/cam&apikey_param=token&apikey_value=secret123&page_id=page-camera",
-            headers=auth_headers,
-        )
+        with _stored_camera(authType="apikey", apiKeyParam="token", apiKeyValue="secret123"):
+            resp = await client.get(
+                f"/api/v1/camera/proxy?url={cam.base_url}/cam&page_id=page-camera",
+                headers=auth_headers,
+            )
         assert resp.status_code == 200
         params = parse_qs(urlparse(cam.last_path).query)
         assert params.get("token") == ["secret123"]
