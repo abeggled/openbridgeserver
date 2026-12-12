@@ -650,6 +650,7 @@
       "dpRSend": "Rot schreiben",
       "dpRStatus": "Rot lesen (Status, optional)",
       "dpSwitchSend": "Ein/Aus schreiben",
+      "dpSwitchSendOptional": "Ein/Aus zusätzlich schreiben (optional)",
       "dpSwitchStatus": "Ein/Aus lesen (Status, optional)",
       "dpTwSend": "Farbtemperatur schreiben (DPT 7.600 = Kelvin)",
       "dpTwStatus": "Farbtemperatur lesen (Status, optional)",
@@ -658,7 +659,13 @@
       "labelPlaceholder": "z.B. Wohnzimmer",
       "rgb": "RGB (je 0–255)",
       "showStateText": "EIN / AUS Beschriftung anzeigen",
+      "stateOff": "AUS",
+      "stateOn": "EIN",
       "switch": "Schalten (BOOLEAN)",
+      "switchMode": "Ein/Aus schalten über",
+      "switchModeChannels": "Farbkanäle (Aus = 0, Ein = letzte Farbe)",
+      "switchModeChannelsHint": "Für Gateways (z. B. KNX-DALI), deren Farbkanäle beim Schreiben eines Werts wieder einschalten. Aus schreibt 0 auf alle Farbkanäle, Ein stellt die zuletzt gesetzte Farbe wieder her. Der Ein/Aus-Status ergibt sich aus den Farbkanälen.",
+      "switchModeSwitch": "Schaltobjekt (Ein/Aus)",
       "title": "Licht",
       "type": "Typ",
       "typeDimm": "Ein/Aus + Dimmen",
@@ -667,7 +674,8 @@
       "typeRgbw": "Ein/Aus + Dimmen + RGBW",
       "typeTw": "Ein/Aus + Dimmen + Tunable White",
       "warmK": "Warm (K)",
-      "white": "Weisskanal (0–255)"
+      "white": "Weisskanal (0–255)",
+      "whiteShort": "Weiss"
     },
     "link": {
       "activeIndicator": "Aktive Seite markieren",
