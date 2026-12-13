@@ -364,3 +364,113 @@ def test_block_size_below_one_is_rejected(tmp_path: Path):
     rb = _rb(tmp_path)
     with pytest.raises(ValueError, match="batch_max_events"):
         asyncio.run(rb.reconfigure("file", batch_max_events=0))
+
+
+@pytest.mark.asyncio
+async def test_stop_during_window_flush_keeps_all_events(tmp_path: Path):
+    """Review #1487 [P1]: ``stop()`` waehrend der Timer schreibt, verliert nichts."""
+    rb = _rb(tmp_path, batch_window_seconds=0.05)
+    await rb.start()
+    original_append = rb.store.append
+    append_started = asyncio.Event()
+
+    async def _slow_append(events):
+        append_started.set()
+        await asyncio.sleep(0.2)  # langsamer Datentraeger
+        await original_append(events)
+
+    rb.store.append = _slow_append
+    for value in (1, 2, 3):
+        await _record(rb, value)
+    await asyncio.wait_for(append_started.wait(), timeout=2)
+    assert rb._pending == []
+
+    # Ein Ereignis, das waehrend stop() auf die Sperre wartet, startet keinen Timer mehr.
+    late = asyncio.create_task(_record(rb, 4))
+    await rb.stop()
+    await late
+    assert rb._pending == []
+    assert rb._flush_task is None
+
+    reopened = _rb(tmp_path)
+    await reopened.start()
+    try:
+        assert await _stored_total(reopened) == 3
+    finally:
+        await reopened.stop()
+
+
+@pytest.mark.asyncio
+async def test_failing_block_logs_one_summary(tmp_path: Path, caplog):
+    """Dauerfehler (z. B. Platte voll): eine Meldung je Block, nicht je Ereignis."""
+    rb = _rb(tmp_path, batch_window_seconds=60)
+    await rb.start()
+
+    async def _broken_append(events):
+        raise OSError("disk full")
+
+    rb.store.append = _broken_append
+    try:
+        for value in range(5):
+            await _record(rb, value)
+        caplog.clear()
+        await rb.query_v2()
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1
+        assert "5 von 5" in errors[0].getMessage()
+    finally:
+        del rb.store.append
+        await rb.stop()
+
+
+@pytest.mark.asyncio
+async def test_stats_api_reports_the_persisted_window_outside_segmented_mode(tmp_path: Path, monkeypatch):
+    """Review #1487 [P2]: ohne Segmentierung meldet ``/stats`` den gespeicherten Wert, nicht 0."""
+    from obs.api.v1 import ringbuffer as rb_api
+    from obs.db.database import Database
+    from obs.ringbuffer.persisted_config import DEFAULT_BATCH_WINDOW_SECONDS
+    from obs.ringbuffer.ringbuffer import reset_ringbuffer
+
+    db = Database(":memory:")
+    await db.connect()
+    reset_ringbuffer()
+    rb_api.set_ringbuffer_enabled(False)
+    monkeypatch.setattr(rb_api, "_ringbuffer_disk_path", lambda: str(tmp_path / "obs_ringbuffer.db"))
+    monkeypatch.setattr(rb_api, "_subscribe_ringbuffer", lambda _rb: None)
+    try:
+        await rb_api.configure_ringbuffer(rb_api.RingBufferConfig(enabled=True, segmented=False), request=None, _user="admin", db=db)
+        assert rb_api.get_optional_ringbuffer()._segmented is False
+        stats = await rb_api.ringbuffer_stats(_user="admin", db=db)
+        assert stats.batch_window_seconds == DEFAULT_BATCH_WINDOW_SECONDS
+        assert stats.batch_max_events == _BATCH_MAX_EVENTS
+        assert rb_api.RingBufferStats.model_fields["batch_window_seconds"].default == DEFAULT_BATCH_WINDOW_SECONDS
+    finally:
+        active = rb_api.get_optional_ringbuffer()
+        if active is not None:
+            await active.stop()
+        reset_ringbuffer()
+        await db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_block_written_one_by_one_without_loss_logs_nothing(tmp_path: Path, caplog):
+    """Scheitert nur der Block, aber jedes Einzelschreiben gelingt, geht nichts verloren."""
+    rb = _rb(tmp_path, batch_window_seconds=60)
+    await rb.start()
+    original_append = rb.store.append
+
+    async def _fails_for_blocks(events):
+        if len(events) > 1:
+            raise OSError("block too large")
+        await original_append(events)
+
+    rb.store.append = _fails_for_blocks
+    try:
+        for value in range(3):
+            await _record(rb, value)
+        caplog.clear()
+        assert [e.new_value for e in await rb.query_v2()] == [2, 1, 0]
+        assert [r for r in caplog.records if r.levelname == "ERROR"] == []
+    finally:
+        del rb.store.append
+        await rb.stop()

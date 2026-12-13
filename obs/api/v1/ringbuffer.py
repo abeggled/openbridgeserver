@@ -41,6 +41,8 @@ from obs.api.v1.application_audit import audit_application_contract, write_appli
 from obs.api.v1.services.knx_traceability import resolve_device_pas_to_group_addresses
 from obs.db.database import Database, get_db
 from obs.ringbuffer.persisted_config import (
+    DEFAULT_BATCH_MAX_EVENTS,
+    DEFAULT_BATCH_WINDOW_SECONDS,
     LEGACY_DECISION_DISCARDED,
     LEGACY_DECISION_KEEP,
     LEGACY_DECISION_MIGRATED,
@@ -189,8 +191,8 @@ async def _disabled_stats(db: Database) -> RingBufferStats:
         segment_max_bytes=cfg.get("segment_max_bytes"),
         segment_max_rows=cfg.get("segment_max_rows"),
         segment_max_age=cfg.get("segment_max_age"),
-        batch_window_seconds=cfg.get("batch_window_seconds", 0),
-        batch_max_events=cfg.get("batch_max_events", 100),
+        batch_window_seconds=cfg["batch_window_seconds"],
+        batch_max_events=cfg["batch_max_events"],
         file_size_bytes=0,
         **_segment_contract_stats(
             max_entries=cfg["max_entries"],
@@ -312,9 +314,9 @@ class RingBufferStats(BaseModel):
     segment_max_age_source: Literal["explicit", "derived", "disabled"] = "disabled"
     retention_unbounded: bool = False
     # Sammelfenster des Schreibpfads in Sekunden (#1484); 0 = sofort schreiben.
-    batch_window_seconds: float = 0
+    batch_window_seconds: float = DEFAULT_BATCH_WINDOW_SECONDS
     # Ein Block mit so vielen Ereignissen wird sofort geschrieben (#1484).
-    batch_max_events: int = 100
+    batch_max_events: int = DEFAULT_BATCH_MAX_EVENTS
     last_recovery_at: str | None = None
     last_recovery_file_count: int = 0
     # Segmentierter Store (#919) — nur im segmentierten Modus befüllt (``common``
@@ -2536,6 +2538,8 @@ async def ringbuffer_stats(
     # Persistierte Segment-Config mitgeben, damit der Config-Dialog die
     # gespeicherten Werte anzeigt (``rb.stats()`` liefert nur den Store-Snapshot).
     persisted = await load_persisted_ringbuffer_config(db, storage_path=_ringbuffer_disk_path())
+    # Ohne Segmentierung fehlen die Batch-Werte in ``rb.stats()``; der Dialog braucht die gespeicherten (#1484).
+    stats = {"batch_window_seconds": persisted["batch_window_seconds"], "batch_max_events": persisted["batch_max_events"], **stats}
     return RingBufferStats(
         enabled=True,
         segment_max_bytes=persisted.get("segment_max_bytes"),
@@ -2635,8 +2639,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
     resolved_segment_max_bytes = body.segment_max_bytes if "segment_max_bytes" in body.model_fields_set else persisted.get("segment_max_bytes")
     resolved_segment_max_rows = body.segment_max_rows if "segment_max_rows" in body.model_fields_set else persisted.get("segment_max_rows")
     resolved_segment_max_age = body.segment_max_age if "segment_max_age" in body.model_fields_set else persisted.get("segment_max_age")
-    resolved_batch_window = body.batch_window_seconds if body.batch_window_seconds is not None else persisted.get("batch_window_seconds", 0)
-    resolved_batch_max_events = body.batch_max_events if body.batch_max_events is not None else persisted.get("batch_max_events", 100)
+    resolved_batch_window = body.batch_window_seconds if body.batch_window_seconds is not None else persisted["batch_window_seconds"]
+    resolved_batch_max_events = body.batch_max_events if body.batch_max_events is not None else persisted["batch_max_events"]
     effective_segment_max_bytes = (
         resolved_segment_max_bytes if resolved_segment_max_bytes is not None else derive_segment_max_bytes(resolved_max_file_size)
     )

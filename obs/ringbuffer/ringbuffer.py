@@ -563,22 +563,25 @@ class RingBuffer:
             with suppress(asyncio.CancelledError, Exception):
                 await self._legacy_migration_task
         self._legacy_migration_task = None
-        await self._flush_pending()
-        if self._store is not None:
-            try:
-                await self._store.close()
-            except Exception:
-                # ``close()`` gibt alle Ressourcen best-effort frei und die Writer-Lease (#968,
-                # Codex :1033); den Fehler NUR loggen, NICHT propagieren (#968, Codex :547): ein
-                # propagierter close()-Fehler brach die Aufrufer (config-disable/mode-switch) ab,
-                # BEVOR sie den Singleton zurücksetzten oder neu aufbauten – zurück blieb ein
-                # enabled RingBuffer mit ``_store is None``, der neue Records still verwarf. Ein
-                # sauber gestoppter Buffer (Store gelöst) erlaubt den Aufrufern reset/rebuild.
-                logger.exception("RingBuffer: Store-Close beim Stop fehlgeschlagen (Ressourcen best-effort freigegeben)")
-            finally:
-                # ``_store`` IMMER lösen (#968, Codex :543): der Buffer ist gestoppt; ein
-                # Re-Subscribe/Reuse des alten Singleton mit geschlossenem Store scheiterte sonst.
-                self._store = None
+        # Immer unter der Sperre (#1484): schreibt der Timer gerade einen Block, wartet
+        # ``stop()`` auf ihn, statt den Store mitten im Schreiben zu schliessen.
+        async with self._lock:
+            await self._flush_pending_locked()
+            if self._store is not None:
+                try:
+                    await self._store.close()
+                except Exception:
+                    # ``close()`` gibt alle Ressourcen best-effort frei und die Writer-Lease (#968,
+                    # Codex :1033); den Fehler NUR loggen, NICHT propagieren (#968, Codex :547): ein
+                    # propagierter close()-Fehler brach die Aufrufer (config-disable/mode-switch) ab,
+                    # BEVOR sie den Singleton zurücksetzten oder neu aufbauten – zurück blieb ein
+                    # enabled RingBuffer mit ``_store is None``, der neue Records still verwarf. Ein
+                    # sauber gestoppter Buffer (Store gelöst) erlaubt den Aufrufern reset/rebuild.
+                    logger.exception("RingBuffer: Store-Close beim Stop fehlgeschlagen (Ressourcen best-effort freigegeben)")
+                finally:
+                    # ``_store`` IMMER lösen (#968, Codex :543): der Buffer ist gestoppt; ein
+                    # Re-Subscribe/Reuse des alten Singleton mit geschlossenem Store scheiterte sonst.
+                    self._store = None
         await self._close_connection()
 
     # ------------------------------------------------------------------
@@ -877,6 +880,9 @@ class RingBuffer:
                 metadata=metadata_obj,
             )
             async with self._lock:
+                # ``stop()`` kann den Store geschlossen haben, waehrend dieses Ereignis wartete.
+                if self._store is None:
+                    return
                 if self._batch_window <= 0:
                     await self._record_segmented_locked([event])
                     return
@@ -958,7 +964,7 @@ class RingBuffer:
             await self._flush_pending_locked()
 
     async def _flush_pending(self) -> None:
-        """Fuer Leser und ``stop()``: nimmt die Sperre nur, wenn etwas gesammelt ist."""
+        """Fuer Leser: nimmt die Sperre nur, wenn etwas gesammelt ist."""
         if self._pending:
             async with self._lock:
                 await self._flush_pending_locked()
@@ -1030,12 +1036,22 @@ class RingBuffer:
             # einziges defektes Ereignis (z. B. nicht serialisierbare Metadaten)
             # darf die uebrigen nicht mitreissen: einzeln schreiben, nur das
             # scheiternde verwerfen.
-            logger.exception("RingBuffer: Block mit %d Ereignissen nicht schreibbar, schreibe einzeln", len(events))
+            # Eine Meldung je Block: bei Dauerfehler (Platte voll) scheitert jedes Ereignis.
+            dropped = 0
+            first_error: Exception | None = None
             for event in events:
                 try:
                     await self._store.append([event])
-                except Exception:
-                    logger.exception("RingBuffer: Ereignis nicht schreibbar, verworfen")
+                except Exception as exc:  # noqa: BLE001 - wird unten als Block-Meldung geloggt
+                    dropped += 1
+                    first_error = first_error or exc
+            if first_error is not None:
+                logger.error(
+                    "RingBuffer: %d von %d Ereignissen nicht schreibbar, verworfen",
+                    dropped,
+                    len(events),
+                    exc_info=first_error,
+                )
         if await self._segment_rotation_due():
             await self._store.rotate()
             self._segment_created_at = _isoformat_utc(datetime.now(UTC))
