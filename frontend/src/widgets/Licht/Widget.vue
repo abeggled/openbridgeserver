@@ -5,6 +5,7 @@ import { datapoints } from '@/api/client'
 import type { WriteContext } from '@/api/client'
 import { useDatapointsStore } from '@/stores/datapoints'
 import type { DataPointValue } from '@/types'
+import { rememberColor as rememberSetColor, useChannelSet } from './channelSet'
 
 const props = defineProps<{
   config: Record<string, unknown>
@@ -227,26 +228,14 @@ const channelsOn = computed<boolean | null>(() => {
   return known.some(v => v > 0)
 })
 
-// The last colour > 0 is kept per channel set, so it survives a reload and is shared
-// by every widget that drives the same channels.
+// The last colour > 0 and the colour being written are kept per channel set and shared
+// by every widget that drives the same channels; the last colour also survives a reload.
 const memoryKey = computed(() => `obs.licht.lastColor:${channels.value.map(c => c.id).join('|')}`)
-const lastColor = ref<number[] | null>(null)
-
-function loadLastColor() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(memoryKey.value) ?? 'null')
-    lastColor.value = Array.isArray(parsed) && parsed.length === channels.value.length && parsed.every(v => typeof v === 'number')
-      ? parsed
-      : null
-  } catch {
-    lastColor.value = null
-  }
-}
+const channelSet = useChannelSet(() => memoryKey.value, () => channels.value.length)
+const lastColor = computed(() => channelSet().lastColor.value)
 
 function rememberColor(values: number[]) {
-  if (!values.some(v => v > 0)) return
-  lastColor.value = values
-  try { localStorage.setItem(memoryKey.value, JSON.stringify(values)) } catch { /* storage unavailable */ }
+  rememberSetColor(memoryKey.value, channelSet(), values)
 }
 
 // While switching off, the channels report zero one at a time. Those intermediate
@@ -265,26 +254,28 @@ function onlyDroppedToZero(values: number[], previous: (number | null)[] | undef
 }
 
 /**
- * The colour this widget is writing channel by channel. The channels acknowledge it one
- * at a time, and the mixes in between are not what the user chose: they are skipped
- * until every channel has reached its target, or a channel reports another value.
+ * The colour being written channel by channel (`ChannelSet.pendingTarget`), by this or
+ * another widget on the same channels. The channels acknowledge it one at a time, and the
+ * mixes in between are not what the user chose: they are skipped until every channel has
+ * reached its target, or a channel reports another value.
  */
-let pendingTarget: number[] | null = null
+function setPendingTarget(target: number[] | null) {
+  channelSet().pendingTarget = target
+}
 
-/** True while `values` are partial acknowledgements of `pendingTarget`. */
+/** True while `values` are partial acknowledgements of the pending target. */
 function acknowledgingTarget(values: number[], previous: (number | null)[] | undefined): boolean {
-  const target = pendingTarget
+  const target = channelSet().pendingTarget
   if (!target) return false
   if (values.every((v, i) => v === target[i])) {
-    pendingTarget = null
+    setPendingTarget(null)
     return false
   }
   if (values.every((v, i) => v === target[i] || v === previous?.[i])) return true
-  pendingTarget = null
+  setPendingTarget(null)
   return false
 }
 
-watch(memoryKey, loadLastColor)
 watch(channelValues, (values, previous) => {
   if (!channelSwitching.value || values.some(v => v === null)) return
   if (acknowledgingTarget(values as number[], previous)) return
@@ -313,7 +304,7 @@ function switchChannels(on: boolean): Promise<void> {
 async function runChannelWrites(target: Map<number, number>, seq: number) {
   if (seq !== switchSeq) return
   const values = channels.value.map(c => target.get(c.index) ?? c.store.value ?? 0)
-  pendingTarget = values
+  setPendingTarget(values)
   let failed = false
   for (const c of channels.value) {
     if (!target.has(c.index)) continue
@@ -322,8 +313,8 @@ async function runChannelWrites(target: Map<number, number>, seq: number) {
   }
   // A confirmed pick is the user's colour, even when it only zeroes a channel, which
   // the feedback watcher cannot tell apart from an off sequence.
-  if (failed) pendingTarget = null
-  else rememberColor(values)
+  if (!failed) rememberColor(values)
+  else if (channelSet().pendingTarget === values) setPendingTarget(null)
 }
 
 async function runSwitchSequence(on: boolean, seq: number) {
@@ -333,11 +324,13 @@ async function runSwitchSequence(on: boolean, seq: number) {
     offPending = false
     const wheel = [...hsvToRgb(hue.value, sat.value, 100), 0]
     values = lastColor.value ?? channels.value.map(c => wheel[c.index])
-    pendingTarget = values
+    setPendingTarget(values)
   } else {
-    if (!offPending) rememberColor(channelValues.value.map(v => v ?? 0))
+    // While a colour is still being acknowledged, the channels show a mix on the way to
+    // it, not the user's colour: the accepted colour is already remembered.
+    if (!offPending && !channelSet().pendingTarget) rememberColor(channelValues.value.map(v => v ?? 0))
     offPending = true
-    pendingTarget = null
+    setPendingTarget(null)
     values = channels.value.map(() => 0)
   }
   let failed = false
@@ -351,7 +344,7 @@ async function runSwitchSequence(on: boolean, seq: number) {
   // optimistic state so the indication follows them and the user can try again.
   if (failed && seq === switchSeq) {
     isOnOpt.value = null
-    pendingTarget = null
+    if (channelSet().pendingTarget === values) setPendingTarget(null)
   }
 }
 
@@ -501,7 +494,6 @@ async function onWheelPointerUp(e: PointerEvent) {
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 onMounted(() => {
-  loadLastColor()
   syncColorFromStore()
   nextTick(() => {
     if (hasColor.value && wheelContainer.value) {
