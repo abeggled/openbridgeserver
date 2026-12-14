@@ -81,7 +81,9 @@ def _camera_request(config: dict[str, Any]) -> tuple[str, tuple[str, str] | None
     target = str(config.get("url", "")).strip()
     auth_type = normalize_camera_auth_type(config.get("authType"))
     if auth_type == "apikey":
-        api_key_param = str(config.get("apiKeyParam", "")).strip()
+        # Wie das Widget: fehlt der Parametername, heißt er ``token``; leer bleibt leer.
+        raw_param = config.get("apiKeyParam")
+        api_key_param = "token" if raw_param is None else str(raw_param).strip()
         api_key_value = str(config.get("apiKeyValue", ""))
         if api_key_param and api_key_value:
             target = _append_query_param(target, api_key_param, api_key_value)

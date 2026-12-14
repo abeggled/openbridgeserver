@@ -322,6 +322,51 @@ async def test_proxy_camera_validates_api_key_target_against_page_scope(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("param_extra", "expected_url"),
+    [
+        # Ohne gespeicherten Parameternamen gilt wie im Widget ``token`` (#1504, Review).
+        ("", f"{CAMERA_URL}?token=secret"),
+        # Ein ausdrücklich leerer Parametername bleibt leer: kein Key an der URL.
+        (', "apiKeyParam": ""', CAMERA_URL),
+    ],
+)
+async def test_proxy_camera_api_key_parameter_defaults_like_the_widget(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Database,
+    param_extra: str,
+    expected_url: str,
+):
+    await _insert_camera_page(
+        db,
+        access="public",
+        config_extra=f', "authType": "apikey", "apiKeyValue": "secret"{param_extra}',
+    )
+    build_targets = AsyncMock(return_value=([expected_url], {}, {}))
+    monkeypatch.setattr(camera_api, "_build_fetch_targets", build_targets)
+    mock_head = MagicMock(status_code=200, headers={"content-type": "video/mjpeg"})
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    mock_client.head = AsyncMock(return_value=mock_head)
+    monkeypatch.setattr(camera_api.httpx, "AsyncClient", lambda **kw: mock_client)
+
+    result = await camera_api.proxy_camera(
+        url=CAMERA_URL,
+        username="",
+        password="",
+        apikey_param="",
+        apikey_value="",
+        page_id="page-camera",
+        _user=None,
+        db=db,
+    )
+
+    assert isinstance(result, StreamingResponse)
+    build_targets.assert_awaited_once_with(expected_url)
+
+
+@pytest.mark.asyncio
 async def test_proxy_camera_encodes_api_key_query_target_against_page_scope(monkeypatch: pytest.MonkeyPatch, db: Database):
     await _insert_camera_page(
         db,

@@ -3,6 +3,7 @@ import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { getJwt } from '@/api/client'
 import { AUTH_TOKEN_REFRESHED_EVENT } from '@/utils/authEvents'
 import { usePageNavigation } from '@/composables/usePageNavigation'
+import { useVisuStore } from '@/stores/visu'
 import type { DataPointValue } from '@/types'
 import type { PlayerMode } from './go2rtcPlayer'
 import { resolveTarget, snapshotUrl as buildStreamSnapshotUrl } from './streamSource'
@@ -85,6 +86,8 @@ onUnmounted(() => {
   window.removeEventListener('visu:unauthorized', syncJwt)
 })
 
+const visuStore = useVisuStore()
+
 /** Baut die finale Stream-URL — direkt oder über den Backend-Proxy */
 const streamUrl = computed(() => {
   if (!url.value) return ''
@@ -96,9 +99,11 @@ const streamUrl = computed(() => {
     if (jwt.value) p.set('_token', jwt.value)
     if (props.pageId) p.set('page_id', props.pageId)
     if (props.sessionToken) p.set('session_token', props.sessionToken)
-    // Nur die Editor-Vorschau (Admin) schickt Zugangsdaten mit: sie sind dort
-    // womöglich noch nicht gespeichert. Im Viewer liest der Proxy sie selbst.
-    if (props.editorMode) {
+    // Nur die Editor-Vorschau eines Admins schickt Zugangsdaten mit: sie sind dort
+    // womöglich noch nicht gespeichert. Im Viewer und im Editor eines delegierten
+    // Seiten-Bearbeiters liest der Proxy sie selbst aus der gespeicherten Seite;
+    // die Entwurfs-Route ist Admins vorbehalten (#1504).
+    if (props.editorMode && visuStore.isAdmin) {
       p.set('editor_preview', '1')
       if (authType.value === 'basic' && username.value) {
         p.set('username', username.value)
