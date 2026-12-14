@@ -44,7 +44,6 @@ widget:Text  # Visu widget help not written yet (#1183 follow-up).
 widget:Toggle  # Visu widget help not written yet (#1183 follow-up).
 widget:Uhr  # Visu widget help not written yet (#1183 follow-up).
 widget:ValueDisplay  # Visu widget help not written yet (#1183 follow-up).
-widget:Wetter  # Visu widget help not written yet (#1183 follow-up).
 widget:WidgetRef  # Visu widget help not written yet (#1183 follow-up).
 widget:Zeitschaltuhr  # Visu widget help not written yet (#1183 follow-up).
 

@@ -45,6 +45,7 @@ from obs.api.v1.camera_credentials import redact_camera_secrets, restore_camera_
 from obs.api.v1.content_disposition import attachment_header
 from obs.api.v1.datapoint_config import collect_datapoint_ids_from_config, is_uuid_str
 from obs.api.v1.sessions import create_session, validate_session
+from obs.api.v1.weather_config import restore_inactive_weather_urls, strip_inactive_weather_urls
 from obs.db.database import Database, get_db
 from obs.models.visu import (
     CopyNodeRequest,
@@ -309,6 +310,25 @@ async def _require_visu_generate(db: Database, principal: Principal, node_ids: l
     )
     if not decision.allowed:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Zugriff verweigert")
+
+
+async def _may_edit_page(db: Database, principal: Principal | None, node_id: str) -> bool:
+    """Darf *principal* die Seite bearbeiten? Steuert, was nur der Editor sieht."""
+    if principal is None:
+        return False
+    try:
+        await _require_visu_generate(db, principal, [node_id])
+    except HTTPException:
+        return False
+    return True
+
+
+async def _without_inactive_weather_urls(db: Database, principal: Principal | None, node_id: str, config: PageConfig) -> PageConfig:
+    """Seite ohne die gemerkte OpenWeatherMap-URL für alle, die nicht bearbeiten dürfen (#982)."""
+    stripped = strip_inactive_weather_urls(config)
+    if stripped is config or await _may_edit_page(db, principal, node_id):
+        return config
+    return stripped
 
 
 async def _require_visu_creation_parent(db: Database, principal: Principal, parent_id: str | None) -> None:
@@ -1056,6 +1076,8 @@ async def copy_node(
             new_pc = pc.model_copy(update={"widgets": new_widgets})
         else:
             new_pc = PageConfig()
+        # Die Kopie erhält Editor-Felder nur, wer die Quelle bearbeiten darf (#982).
+        new_pc = await _without_inactive_weather_urls(db, principal, node_id, new_pc)
         if source.type == "PAGE":
             await _check_page_datapoint_policy(
                 db,
@@ -1130,7 +1152,7 @@ async def export_node(
         if row["type"] == "PAGE":
             config = PageConfig.model_validate(page_config or {})
             await _check_page_read_access(db, nid, principal, config)
-            visible = _page_config_for(principal, config)
+            visible = await _without_inactive_weather_urls(db, principal, nid, _page_config_for(principal, config))
             if visible is not config:
                 page_config = visible.model_dump(mode="json")
         policy = await db.fetchone("SELECT access_mode FROM authz_visu_page_policies WHERE node_id = ?", (nid,))
@@ -1261,7 +1283,7 @@ async def get_page(
         config,
         session_token=request.headers.get("X-Session-Token"),
     )
-    return _page_config_for(principal, config)
+    return await _without_inactive_weather_urls(db, principal, node_id, _page_config_for(principal, config))
 
 
 @router.get("/widget-ref/{page_id}", response_model=list[WidgetRefInstance])
@@ -1303,6 +1325,8 @@ async def get_widget_ref(
     if access == "user":
         await _check_page_datapoint_policy(db, principal, _collect_page_datapoint_ids(pc), AuthzAction.READ)
     pc = _page_config_for(principal, pc)
+    # Eingebettete Widgets dienen nur der Anzeige (#982).
+    pc = strip_inactive_weather_urls(pc)
     return [
         WidgetRefInstance.model_validate(
             {
@@ -1329,6 +1353,8 @@ async def save_page(
         raise HTTPException(status_code=400, detail="Knoten ist keine Seite")
     # Geschwärzte Kamera-Zugangsdaten durch die gespeicherten ersetzen (#1504).
     config = restore_camera_secrets(config, node.page_config)
+    # Fehlt die gemerkte OpenWeatherMap-URL, bleibt die gespeicherte erhalten (#982).
+    config = restore_inactive_weather_urls(config, node.page_config)
 
     used_capability = False
     try:
