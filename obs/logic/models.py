@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 ControlClassName = Literal["room_local", "central_plant"]
 
@@ -24,7 +24,12 @@ class LogicNodeData(BaseModel):
 
 class LogicNode(BaseModel):
     id: str
-    type: str  # e.g. "and", "or", "datapoint_read"
+    type: str = Field(
+        description=(
+            'Node type identifier, e.g. "and", "or", "datapoint_read". Valid values are the `type` fields returned by '
+            "GET /api/v1/logic/node-types; create and update reject any other value except the `missing_node` import placeholder."
+        ),
+    )
     position: NodePosition
     data: dict[str, Any] = {}
 

@@ -52,7 +52,7 @@ from obs.logic.models import (
     NodeTypeDef,
 )
 from obs.logic.registry import get_node_type, list_node_types
-from obs.logic.validation import validate_timer_durations, validate_write_targets
+from obs.logic.validation import validate_node_types, validate_timer_durations, validate_write_targets
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,23 @@ def _validate_timer_durations(flow_data: FlowData) -> None:
         validate_write_targets(flow_data)
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+
+def _validate_node_types(flow_data: FlowData, stored_row: dict | None = None) -> None:
+    """Reject node types outside the catalogue; a stored graph's own types stay tolerated (#1517)."""
+    tolerated = _stored_node_types(stored_row) if stored_row is not None else set()
+    try:
+        validate_node_types(flow_data, tolerated)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+
+def _stored_node_types(row: dict) -> set[str]:
+    """The node types of a stored graph; none if its flow can no longer be parsed."""
+    try:
+        return {node.type for node in _flow_from_row(row).nodes}
+    except ValueError:
+        return set()
 
 
 def _without_positions(raw: dict) -> dict:
@@ -744,7 +761,11 @@ async def create_graph(
     _user: Principal | str = Depends(get_current_principal),
     db: Database = Depends(lambda: get_db()),
 ) -> LogicGraphOut:
-    """Create a Logic graph. See `GET /node-types` for the `flow_data` authoring contract."""
+    """Create a Logic graph. See `GET /node-types` for the `flow_data` authoring contract.
+
+    A node type outside that catalogue is rejected with 422; `missing_node` placeholders are allowed.
+    """
+    _validate_node_types(body.flow_data)
     _validate_timer_durations(body.flow_data)
     principal = _principal_from_mutation_dependency(_user)
     delegated = await _require_logic_graph_creation(
@@ -800,7 +821,10 @@ async def update_graph_full(
     _user: Principal | str = Depends(get_current_principal),
     db: Database = Depends(lambda: get_db()),
 ) -> LogicGraphOut:
-    """Replace a Logic graph's `flow_data` (full save). See `GET /node-types` for the authoring contract."""
+    """Replace a Logic graph's `flow_data` (full save). See `GET /node-types` for the authoring contract.
+
+    A node type outside that catalogue is rejected with 422, unless the stored graph already contains it.
+    """
     now = datetime.now(UTC).isoformat()
     row = await db.fetchone("SELECT * FROM logic_graphs WHERE id=?", (graph_id,))
     if not row:
@@ -815,6 +839,7 @@ async def update_graph_full(
         body.flow_data,
         control_class=control_class,
     )
+    _validate_node_types(body.flow_data, row)
     _validate_timer_durations(body.flow_data)
     try:
         layout_only = bool(row["enabled"]) == body.enabled and _normalized_without_positions(
@@ -865,6 +890,7 @@ async def update_graph_partial(
     _user: Principal | str = Depends(get_current_principal),
     db: Database = Depends(lambda: get_db()),
 ) -> LogicGraphOut:
+    """Update some fields of a Logic graph. A new `flow_data` is checked like a full save (`PUT`)."""
     now = datetime.now(UTC).isoformat()
     row = await db.fetchone("SELECT * FROM logic_graphs WHERE id=?", (graph_id,))
     if not row:
@@ -885,6 +911,7 @@ async def update_graph_partial(
     enabled = body.enabled if body.enabled is not None else bool(row["enabled"])
     control_class = body.control_class if body.control_class is not None else _row_control_class(row)
     if body.flow_data is not None:
+        _validate_node_types(body.flow_data, row)
         _validate_timer_durations(body.flow_data)
         flow_json = body.flow_data.model_dump_json()
     else:
