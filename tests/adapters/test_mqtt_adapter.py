@@ -369,20 +369,18 @@ class TestClientId:
         assert cfg.client_id == "my-device-001"
 
     @pytest.mark.asyncio
-    async def test_connect_generates_nonempty_client_ids(self, mock_bus):
-        """connect() must always set non-empty client IDs — zero-length IDs are rejected
+    async def test_connect_generates_a_nonempty_client_id(self, mock_bus):
+        """connect() must always set a non-empty client ID — zero-length IDs are rejected
         by brokers configured with allow_zero_length_clientid false."""
         adapter = MqttAdapter(event_bus=mock_bus, config={"host": "broker.example.com"})
         with mock.patch.object(asyncio, "create_task", side_effect=_mock_create_task):
             await adapter.connect()
 
-        assert adapter._pub_client_id
-        assert adapter._sub_client_id
-        assert len(adapter._pub_client_id) > 1
-        assert len(adapter._sub_client_id) > 1
+        assert adapter._client_id == f"obs-mqtt-{adapter._instance_id.hex[:8]}"
 
     @pytest.mark.asyncio
-    async def test_connect_uses_configured_client_id_as_base(self, mock_bus):
+    async def test_connect_uses_the_configured_client_id_unchanged(self, mock_bus):
+        """One connection per instance (#1265): the configured ID is used as is, without -pub/-sub."""
         adapter = MqttAdapter(
             event_bus=mock_bus,
             config={"host": "broker.example.com", "client_id": "my-device"},
@@ -390,18 +388,7 @@ class TestClientId:
         with mock.patch.object(asyncio, "create_task", side_effect=_mock_create_task):
             await adapter.connect()
 
-        assert adapter._pub_client_id == "my-device-pub"
-        assert adapter._sub_client_id == "my-device-sub"
-
-    @pytest.mark.asyncio
-    async def test_pub_and_sub_ids_differ(self, mock_bus):
-        """Publisher and subscriber must use different client IDs — a broker rejects
-        two simultaneous connections with the same ID."""
-        adapter = MqttAdapter(event_bus=mock_bus, config={"host": "broker.example.com"})
-        with mock.patch.object(asyncio, "create_task", side_effect=_mock_create_task):
-            await adapter.connect()
-
-        assert adapter._pub_client_id != adapter._sub_client_id
+        assert adapter._client_id == "my-device"
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +452,7 @@ class TestConnectionStatus:
     @pytest.mark.asyncio
     async def test_connect_does_not_report_connected_before_broker_responds(self, mock_bus):
         """connect() must not set connected=True — that happens only after the broker
-        accepts the MQTT CONNECT packet (inside _publisher_loop)."""
+        accepts the MQTT CONNECT packet (inside _connection_loop)."""
         adapter = MqttAdapter(event_bus=mock_bus, config={"host": "broker.example.com"})
         with mock.patch.object(asyncio, "create_task", side_effect=_mock_create_task):
             await adapter.connect()
@@ -493,38 +480,46 @@ class TestRead:
 
 class TestDisconnect:
     @pytest.mark.asyncio
-    async def test_disconnect_cancels_pub_and_sub_tasks(self, adapter, mock_bus):
+    async def test_disconnect_cancels_the_connection_task(self, adapter, mock_bus):
         async def sleeper():
             await asyncio.sleep(100)
 
-        adapter._pub_task = asyncio.create_task(sleeper())
-        adapter._sub_task = asyncio.create_task(sleeper())
+        task = asyncio.create_task(sleeper())
+        adapter._conn_task = task
         adapter._topic_map["t"] = [make_binding({"topic": "t"})]
 
         await adapter.disconnect()
 
-        assert adapter._pub_task is None
-        assert adapter._sub_task is None
+        assert task.cancelled()
+        assert adapter._conn_task is None
         assert adapter._topic_map == {}
         assert mock_bus.publish.called
 
     @pytest.mark.asyncio
-    async def test_disconnect_without_tasks_does_not_raise(self, adapter):
+    async def test_disconnect_without_task_does_not_raise(self, adapter):
         await adapter.disconnect()
-        assert adapter._pub_task is None
-        assert adapter._sub_task is None
+        assert adapter._conn_task is None
 
     @pytest.mark.asyncio
-    async def test_disconnect_with_only_pub_task(self, adapter):
-        async def sleeper():
+    async def test_repeated_connect_replaces_the_running_session(self, mock_bus):
+        """A second connect() must not leave a second session running (#1265)."""
+        adapter = MqttAdapter(event_bus=mock_bus, config={"host": "broker.example.com"})
+        started: list[asyncio.Task] = []
+
+        async def fake_loop():
+            started.append(asyncio.current_task())
             await asyncio.sleep(100)
 
-        adapter._pub_task = asyncio.create_task(sleeper())
+        with mock.patch.object(adapter, "_connection_loop", side_effect=fake_loop):
+            await adapter.connect()
+            await asyncio.sleep(0)
+            await adapter.connect()
+            await asyncio.sleep(0)
 
+        assert len(started) == 2
+        assert started[0].cancelled()
+        assert not started[1].done()
         await adapter.disconnect()
-
-        assert adapter._pub_task is None
-        assert adapter._sub_task is None
 
 
 # ---------------------------------------------------------------------------
@@ -570,29 +565,62 @@ class TestOnBindingsReloaded:
         assert len(adapter._topic_map) == 1
 
     @pytest.mark.asyncio
-    async def test_cancels_old_sub_task_on_reload(self, adapter):
+    async def test_reload_without_connection_only_rebuilds_the_map(self, adapter):
         adapter._cfg = MqttAdapterConfig(host="localhost")
-
-        async def sleeper():
-            await asyncio.sleep(100)
-
-        old_task = asyncio.create_task(sleeper())
-        adapter._sub_task = old_task
         adapter._bindings = [make_binding({"topic": "t"}, direction="SOURCE")]
 
-        with mock.patch.object(asyncio, "create_task", side_effect=_mock_create_task):
+        with mock.patch.object(adapter, "_sync_subscriptions") as sync:
             await adapter._on_bindings_reloaded()
 
-        assert old_task.cancelled()
+        sync.assert_not_called()
+        assert list(adapter._topic_map) == ["t"]
 
     @pytest.mark.asyncio
-    async def test_no_sub_task_when_only_dest_bindings(self, adapter):
+    async def test_reload_adjusts_subscriptions_on_the_live_connection(self, adapter):
+        """Binding changes subscribe/unsubscribe on the existing client instead of reconnecting."""
+        adapter._cfg = MqttAdapterConfig(host="localhost")
+        client = _make_mock_aiomqtt_client(None)
+        adapter._client = client
+        kept = make_binding({"topic": "kept"}, direction="SOURCE")
+        adapter._topic_map = {"old": [make_binding({"topic": "old"}, direction="SOURCE")], "kept": [kept]}
+        adapter._subscribed = {"old", "kept"}
+        adapter._bindings = [
+            kept,
+            make_binding({"topic": "new"}, direction="BOTH"),
+            make_binding({"topic": "out"}, direction="DEST"),
+        ]
+
+        await adapter._on_bindings_reloaded()
+        # The reload only signals the session's resubscribe worker, which runs the sync.
+        client.subscribe.assert_not_awaited()
+        assert adapter._resync_subscriptions.is_set()
+        await adapter._sync_subscriptions(client)
+
+        client.unsubscribe.assert_awaited_once_with("old")
+        client.subscribe.assert_awaited_once_with("new")
+        assert adapter._subscribed == {"kept", "new"}
+
+    @pytest.mark.asyncio
+    async def test_reload_does_not_wait_for_the_broker(self, adapter):
+        """A binding save returns while SUBACK is still outstanding (review on PR #1498)."""
+        adapter._cfg = MqttAdapterConfig(host="localhost")
+        client = _make_mock_aiomqtt_client(None)
+        client.subscribe.side_effect = asyncio.Event().wait
+        adapter._client = client
+        adapter._bindings = [make_binding({"topic": "new"}, direction="SOURCE")]
+
+        await asyncio.wait_for(adapter._on_bindings_reloaded(), 0.5)
+
+        client.subscribe.assert_not_awaited()
+        assert adapter._resync_subscriptions.is_set()
+
+    @pytest.mark.asyncio
+    async def test_only_dest_bindings_subscribe_nothing(self, adapter):
         adapter._cfg = MqttAdapterConfig(host="localhost")
         adapter._bindings = [make_binding({"topic": "t"}, direction="DEST")]
 
         await adapter._on_bindings_reloaded()
 
-        assert adapter._sub_task is None
         assert adapter._topic_map == {}
 
     @pytest.mark.asyncio
@@ -676,7 +704,7 @@ class TestWriteExceptionHandling:
 
 
 # ---------------------------------------------------------------------------
-# _subscriber_loop
+# _connection_loop — one client for publish and subscribe (#1265)
 # ---------------------------------------------------------------------------
 
 
@@ -686,55 +714,80 @@ def _make_mock_aiomqtt_client(messages_gen):
     client.__aenter__ = mock.AsyncMock(return_value=client)
     client.__aexit__ = mock.AsyncMock(return_value=None)
     client.subscribe = mock.AsyncMock()
+    client.unsubscribe = mock.AsyncMock()
+    client.publish = mock.AsyncMock()
     client.messages = messages_gen
     return client
 
 
-class TestSubscriberLoop:
+async def _blocking_messages(*messages):
+    for message in messages:
+        yield message
+    await asyncio.Event().wait()  # block until the task is cancelled
+
+
+def _message(topic: str, payload: bytes):
+    msg = mock.MagicMock()
+    msg.topic.__str__ = lambda self: topic
+    msg.payload = payload
+    return msg
+
+
+async def _cancel(task: asyncio.Task) -> None:
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def _ready(adapter: MqttAdapter, client_id: str = "obs-mqtt-test") -> None:
+    adapter._cfg = MqttAdapterConfig(host="broker.test", username="user", password="pw")
+    adapter._client_id = client_id
+    adapter._tls_context = None
+
+
+class TestConnectionLoop:
     @pytest.mark.asyncio
-    async def test_subscribes_and_dispatches_messages(self, adapter, mock_bus):
-        adapter._cfg = MqttAdapterConfig(host="broker.test")
-        adapter._sub_client_id = "obs-sub"
-        _add_binding(adapter, "t")
-
-        mock_msg = mock.MagicMock()
-        mock_msg.topic.__str__ = lambda self: "t"
-        mock_msg.payload = b"42"
-
-        dispatched = asyncio.Event()
+    async def test_one_client_publishes_and_receives(self, adapter, mock_bus):
+        """Publish and subscribe share one client and one client ID (#1265)."""
+        _ready(adapter)
+        _add_binding(adapter, "in")
+        published = asyncio.Event()
+        received = asyncio.Event()
         original = adapter._on_message
 
         async def tracking(topic, payload):
             await original(topic, payload)
-            dispatched.set()
+            received.set()
 
         adapter._on_message = tracking
-
-        async def fake_messages():
-            yield mock_msg
-            await asyncio.Event().wait()  # block until task is cancelled
-
-        mock_client = _make_mock_aiomqtt_client(fake_messages())
+        client = _make_mock_aiomqtt_client(_blocking_messages(_message("in", b"42")))
+        client.publish.side_effect = lambda *a, **k: published.set()
         mock_aiomqtt = mock.MagicMock()
-        mock_aiomqtt.Client.return_value = mock_client
+        mock_aiomqtt.Client.return_value = client
+        await adapter._publish_queue.put(("out", "on", True))
 
         with mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}):
-            task = asyncio.create_task(adapter._subscriber_loop())
-            await asyncio.wait_for(dispatched.wait(), timeout=2.0)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            task = asyncio.create_task(adapter._connection_loop())
+            await asyncio.wait_for(asyncio.gather(published.wait(), received.wait()), timeout=2.0)
+            assert adapter.connected is True
+            assert adapter._client is client
+            await _cancel(task)
 
+        mock_aiomqtt.Client.assert_called_once()
+        assert mock_aiomqtt.Client.call_args.kwargs["identifier"] == "obs-mqtt-test"
+        assert mock_aiomqtt.Client.call_args.kwargs["username"] == "user"
+        client.subscribe.assert_awaited_once_with("in")
+        client.publish.assert_awaited_once_with("out", "on", retain=True)
         assert mock_bus.publish.called
-        mock_client.subscribe.assert_called_once_with("t")
+        assert adapter._client is None
+        assert adapter._subscribed == set()
+        assert adapter._pending_publish is None
 
     @pytest.mark.asyncio
-    async def test_reconnects_on_connection_error(self, adapter):
-        adapter._cfg = MqttAdapterConfig(host="broker.test")
-        adapter._sub_client_id = "obs-sub"
-
+    async def test_reconnects_on_connection_error(self, adapter, mock_bus):
+        _ready(adapter)
         attempt = 0
 
         class FailingCM:
@@ -751,117 +804,116 @@ class TestSubscriberLoop:
         mock_aiomqtt = mock.MagicMock()
         mock_aiomqtt.Client.return_value = FailingCM()
 
-        with mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}), mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
-            task = asyncio.create_task(adapter._subscriber_loop())
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        with (
+            mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}),
+            mock.patch("asyncio.sleep", new_callable=mock.AsyncMock),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await adapter._connection_loop()
 
-        assert attempt >= 3
-
-
-# ---------------------------------------------------------------------------
-# _publisher_loop
-# ---------------------------------------------------------------------------
-
-
-class TestPublisherLoop:
-    @pytest.mark.asyncio
-    async def test_publishes_message_from_queue(self, adapter, mock_bus):
-        adapter._cfg = MqttAdapterConfig(host="broker.test")
-        adapter._pub_client_id = "obs-pub"
-        adapter._tls_context = None
-
-        published = asyncio.Event()
-
-        mock_client = mock.AsyncMock()
-        mock_client.__aenter__ = mock.AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = mock.AsyncMock(return_value=None)
-
-        async def track_publish(topic, payload, retain=False):
-            published.set()
-
-        mock_client.publish.side_effect = track_publish
-
-        mock_aiomqtt = mock.MagicMock()
-        mock_aiomqtt.Client.return_value = mock_client
-
-        await adapter._publish_queue.put(("home/lamp", "on", False))
-
-        with mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}):
-            task = asyncio.create_task(adapter._publisher_loop())
-            await asyncio.wait_for(published.wait(), timeout=2.0)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-        mock_client.publish.assert_called_once_with("home/lamp", "on", retain=False)
+        assert attempt == 3
+        assert adapter.connected is False
 
     @pytest.mark.asyncio
-    async def test_publisher_reports_connected_status(self, adapter, mock_bus):
-        adapter._cfg = MqttAdapterConfig(host="broker.test")
-        adapter._pub_client_id = "obs-pub"
-        adapter._tls_context = None
+    async def test_lost_connection_without_traffic_reconnects_and_resubscribes(self, adapter, mock_bus):
+        """The receive side notices a dropped connection even when nothing is published."""
+        _ready(adapter)
+        _add_binding(adapter, "in")
 
-        connected_event = asyncio.Event()
-        original_publish_status = adapter._publish_status
+        async def dropped():
+            raise RuntimeError("Disconnected during message iteration")
+            yield  # pragma: no cover — makes this an async generator
 
-        async def track_status(connected, detail="", severity="ok", *, code=None, params=None):
-            if connected:
-                connected_event.set()
-            await original_publish_status(connected, detail, severity, code=code, params=params)
-
-        adapter._publish_status = track_status
-
-        mock_client = mock.AsyncMock()
-        mock_client.__aenter__ = mock.AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = mock.AsyncMock(return_value=None)
-        mock_client.publish = mock.AsyncMock()
-
+        first = _make_mock_aiomqtt_client(dropped())
+        second = _make_mock_aiomqtt_client(_blocking_messages())
+        resubscribed = asyncio.Event()
+        second.subscribe.side_effect = lambda *a, **k: resubscribed.set()
         mock_aiomqtt = mock.MagicMock()
-        mock_aiomqtt.Client.return_value = mock_client
-
-        with mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}):
-            task = asyncio.create_task(adapter._publisher_loop())
-            await asyncio.wait_for(connected_event.wait(), timeout=2.0)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-        assert adapter.connected is True
-
-    @pytest.mark.asyncio
-    async def test_publisher_reconnects_on_connection_error(self, adapter, mock_bus):
-        adapter._cfg = MqttAdapterConfig(host="broker.test")
-        adapter._pub_client_id = "obs-pub"
-        adapter._tls_context = None
-
-        attempt = 0
-
-        class FailingCM:
-            async def __aenter__(self_cm):
-                nonlocal attempt
-                attempt += 1
-                if attempt >= 3:
-                    raise asyncio.CancelledError()
-                raise ConnectionRefusedError("publisher down")
-
-            async def __aexit__(self_cm, *args):
-                pass
-
-        mock_aiomqtt = mock.MagicMock()
-        mock_aiomqtt.Client.return_value = FailingCM()
+        mock_aiomqtt.Client.side_effect = [first, second]
 
         with mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}), mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
-            task = asyncio.create_task(adapter._publisher_loop())
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            task = asyncio.create_task(adapter._connection_loop())
+            await asyncio.wait_for(resubscribed.wait(), timeout=2.0)
+            await _cancel(task)
 
-        assert attempt >= 3
+        first.subscribe.assert_awaited_once_with("in")
+        second.subscribe.assert_awaited_once_with("in")
+
+    @pytest.mark.asyncio
+    async def test_failed_publish_is_retried_after_reconnect(self, adapter, mock_bus):
+        _ready(adapter)
+        first = _make_mock_aiomqtt_client(_blocking_messages())
+        first.publish.side_effect = RuntimeError("socket closed")
+        second = _make_mock_aiomqtt_client(_blocking_messages())
+        delivered = asyncio.Event()
+        second.publish.side_effect = lambda *a, **k: delivered.set()
+        mock_aiomqtt = mock.MagicMock()
+        mock_aiomqtt.Client.side_effect = [first, second]
+        await adapter._publish_queue.put(("out", "1", False))
+
+        with mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}), mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
+            task = asyncio.create_task(adapter._connection_loop())
+            await asyncio.wait_for(delivered.wait(), timeout=2.0)
+            await _cancel(task)
+
+        first.publish.assert_awaited_once_with("out", "1", retain=False)
+        second.publish.assert_awaited_once_with("out", "1", retain=False)
+        assert adapter._pending_publish is None
+        assert adapter._publish_queue.empty()
+
+    @pytest.mark.asyncio
+    async def test_ending_message_stream_ends_the_session(self, adapter, mock_bus):
+        _ready(adapter)
+
+        async def finished():
+            return
+            yield  # pragma: no cover — makes this an async generator
+
+        client = _make_mock_aiomqtt_client(finished())
+        mock_aiomqtt = mock.MagicMock()
+        mock_aiomqtt.Client.return_value = client
+        slept = asyncio.Event()
+
+        async def fake_sleep(_seconds):
+            slept.set()
+            raise asyncio.CancelledError()
+
+        with (
+            mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}),
+            mock.patch("asyncio.sleep", side_effect=fake_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await adapter._connection_loop()
+
+        assert slept.is_set()
+        assert adapter.connected is False
+        assert adapter._client is None
+
+    @pytest.mark.asyncio
+    async def test_failing_initial_subscribe_is_retried_on_the_same_connection(self, adapter, mock_bus):
+        """A failed first SUBSCRIBE keeps the session: publishing goes on, the subscribe is retried."""
+        _ready(adapter)
+        _add_binding(adapter, "in")
+        client = _make_mock_aiomqtt_client(_blocking_messages())
+        client.subscribe.side_effect = [RuntimeError("Operation timed out"), None]
+        mock_aiomqtt = mock.MagicMock()
+        mock_aiomqtt.Client.return_value = client
+        real_sleep = asyncio.sleep
+
+        async def fast(_seconds):
+            await real_sleep(0)
+
+        with (
+            mock.patch.dict("sys.modules", {"aiomqtt": mock_aiomqtt}),
+            mock.patch("obs.adapters.mqtt.adapter.asyncio.sleep", side_effect=fast),
+        ):
+            task = asyncio.create_task(adapter._connection_loop())
+            try:
+                async with asyncio.timeout(1):
+                    while adapter._subscribed != {"in"}:
+                        await real_sleep(0)
+            finally:
+                await _cancel(task)
+
+        assert client.subscribe.await_count == 2
+        mock_aiomqtt.Client.assert_called_once()
