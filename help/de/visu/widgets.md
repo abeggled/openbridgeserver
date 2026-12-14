@@ -94,3 +94,58 @@ wird je ein weiteres Objekt beschrieben und als zusätzliche Quelle eingetragen.
 
 Die Termine werden in der Zeitzone des Servers ausgewertet. Um Mitternacht rückt die Liste
 selbstständig weiter.
+
+## Wetter {#widget-wetter}
+
+Das **Wetter**-Widget zeigt das aktuelle Wetter und eine Tagesvorhersage für einen Ort: Symbol,
+Temperatur und Beschreibung, darunter wahlweise gefühlte Temperatur, Luftfeuchtigkeit, Wind,
+Luftdruck, UV-Index, Bewölkung, Sichtweite und Sonnenauf-/-untergang, dazu bis zu sieben
+Vorhersagetage mit Höchst- und Tiefstwert und Niederschlagswahrscheinlichkeit.
+
+Die Daten holt der Server, nicht der Browser. Er ruft dabei nur die Adresse ab, die im Widget
+gespeichert ist.
+
+### Wetterdienst wählen
+
+- **Open-Meteo** — weltweit, ohne Anmeldung und API-Key. Open-Meteo wählt für den Ort das
+  passende Wettermodell. Es genügen **Breiten- und Längengrad** in Dezimalgrad, z. B.
+  `47.3769` / `8.5417` für Zürich. In OpenStreetMap oder Google Maps zeigt ein Rechtsklick auf
+  den Ort die Koordinaten an.
+- **MeteoSwiss ICON-CH (via Open-Meteo)** — die hochaufgelösten Modelle ICON-CH1/CH2 von
+  MeteoSwiss (ca. 1–2 km Raster), abgerufen über Open-Meteo. Sie decken die Schweiz und die
+  angrenzenden Regionen ab und reichen rund **5 Tage** weit. **UV-Index und Sichtweite** liefern
+  diese Modelle nicht, das Widget blendet sie dann aus. Das Wettersymbol berechnet Open-Meteo
+  aus Bewölkung, Niederschlag und Temperatur.
+- **OpenWeatherMap** — die vollständige Adresse der One Call API 3.0 inklusive eigenem API-Key,
+  z. B. `https://api.openweathermap.org/data/3.0/onecall?lat=47.37&lon=8.54&appid=…&units=metric&lang=de`.
+  Nur dieser Dienst liefert **Wetterwarnungen**. Die Einheit in der Adresse (`units=`) muss zur
+  Einstellung **Einheiten** passen.
+
+::: warning Nutzungsbedingungen von Open-Meteo
+Die kostenlose Open-Meteo-API ist nur für **nicht-kommerzielle Nutzung** freigegeben
+(bis 10 000 Abfragen pro Tag). Wer OBS gewerblich einsetzt, etwa als Integrator bei Kunden,
+braucht dafür einen kostenpflichtigen Open-Meteo-Tarif. Die Daten stehen unter CC BY 4.0;
+das Widget zeigt deshalb die Quellenangabe „Wetterdaten: Open-Meteo.com“, beim
+MeteoSwiss-Modell zusätzlich „Quelle: MeteoSwiss“.
+:::
+
+::: warning API-Key von OpenWeatherMap
+Der API-Key ist Teil der Adresse und damit Teil der Seitenkonfiguration. Jeder, der die
+Visu-Seite öffnen darf, kann ihn auslesen. Nach einem Wechsel zu Open-Meteo merkt sich das
+Widget die Adresse für einen späteren Wechsel zurück; diese gemerkte Adresse sehen nur Benutzer,
+die die Seite bearbeiten dürfen. Kopiert jemand ohne dieses Recht die Seite, fehlt sie in der Kopie.
+:::
+
+### Einstellungen
+
+- **Bezeichnung (Ortname)** — Titel des Widgets. Leer lassen, um den Ort aus der Zeitzone der
+  Antwort zu übernehmen (z. B. „Zurich“).
+- **Einheiten** — metrisch (°C, m/s) oder imperial (°F, mph). Bei Open-Meteo wird die Abfrage
+  automatisch angepasst.
+- **Aktualisierung (Sekunden)** — Abrufintervall, mindestens 60 Sekunden. Jeder geöffnete
+  Visu-Client ruft selbst ab, ein Intervall von 10 Minuten (600) oder mehr schont die
+  Abfragekontingente.
+- **Aktuelle Wetterwerte anzeigen** — einzelne Werte ein- oder ausblenden.
+- **Tagesvorhersage anzeigen** — mit **Anzahl Tage** (1–7) und optional der
+  Niederschlagswahrscheinlichkeit.
+- **Wetterwarnungen anzeigen** — nur bei OpenWeatherMap.
