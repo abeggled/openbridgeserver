@@ -225,6 +225,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 async def _init_persisted_ringbuffer(db, bus, database_path: str, data_value_event_type) -> None:
     from obs.ringbuffer.persisted_config import (
+        DEFAULT_BATCH_MAX_EVENTS,
+        DEFAULT_BATCH_WINDOW_SECONDS,
         LEGACY_DECISION_PENDING,
         LEGACY_DECISIONS_PROTECTED,
         ensure_legacy_migration_decision,
@@ -285,6 +287,8 @@ async def _init_persisted_ringbuffer(db, bus, database_path: str, data_value_eve
         segment_max_rows=rb_cfg.get("segment_max_rows"),
         segment_max_age=rb_cfg.get("segment_max_age"),
         legacy_retention_protected=decision in LEGACY_DECISIONS_PROTECTED,
+        batch_window_seconds=rb_cfg.get("batch_window_seconds", DEFAULT_BATCH_WINDOW_SECONDS),
+        batch_max_events=rb_cfg.get("batch_max_events", DEFAULT_BATCH_MAX_EVENTS),
     )
     # Ist ein Offline-Migrations-Commit durch (Kopien promotet, Legacy detached), aber die
     # ``migrated``-Entscheidung wurde nie terminal persistiert (im Commit-Fenster unterbrochen
