@@ -40,9 +40,12 @@
             data-testid="select-direction"
           >
             <option v-if="!props.dpSystem" value="SOURCE">{{ $t('adapters.bindingForm.directionRead') }}</option>
-            <option v-if="selectedAdapterType !== 'ZEITSCHALTUHR'" value="DEST">{{ $t('adapters.bindingForm.directionWrite') }}</option>
-            <option v-if="selectedAdapterType !== 'ZEITSCHALTUHR' && !props.dpSystem" value="BOTH">{{ $t('adapters.bindingForm.directionReadWrite') }}</option>
+            <option v-if="selectedAdapterType !== 'ZEITSCHALTUHR' && !modbusReadOnly" value="DEST">{{ $t('adapters.bindingForm.directionWrite') }}</option>
+            <option v-if="selectedAdapterType !== 'ZEITSCHALTUHR' && !props.dpSystem && !modbusReadOnly" value="BOTH">{{ $t('adapters.bindingForm.directionReadWrite') }}</option>
           </select>
+          <p v-if="modbusReadOnly" class="hint" data-testid="modbus-string-read-only-hint">
+            {{ $t('adapters.bindingForm.modbusStringReadOnlyHint') }}
+          </p>
           <p v-if="selectedAdapterType === 'ZEITSCHALTUHR'" class="hint">
             {{ $t('adapters.bindingForm.timerReadOnlyHint') }}
           </p>
@@ -68,6 +71,8 @@
       <BindingFormModbus
         v-if="selectedAdapterType === 'MODBUS_TCP' || selectedAdapterType === 'MODBUS_RTU'"
           :cfg="cfg"
+          :dp-data-type="props.dpDataType"
+          :read-allowed="!props.dpSystem"
         />
 
       <!-- MQTT -->
@@ -337,6 +342,7 @@ import { dpApi, adapterApi } from '@/api/client'
 import Spinner    from '@/components/ui/Spinner.vue'
 import BindingFormKnx from '@/components/datapoints/binding-form/BindingFormKnx.vue'
 import BindingFormModbus from '@/components/datapoints/binding-form/BindingFormModbus.vue'
+import { isModbusStringFormat } from '@/utils/modbusBinding'
 import BindingFormMqtt from '@/components/datapoints/binding-form/BindingFormMqtt.vue'
 import BindingFormOnewire from '@/components/datapoints/binding-form/BindingFormOnewire.vue'
 import BindingFormHomeAssistant from '@/components/datapoints/binding-form/BindingFormHomeAssistant.vue'
@@ -1098,6 +1104,11 @@ async function loadMqttSample() {
 watch(() => cfg.source_data_type, sdt => {
   if (sdt === 'json' || sdt === 'xml') loadMqttSample()
 })
+
+// A Modbus text register (#1548) is only read: the server rejects DEST and BOTH.
+const modbusReadOnly = computed(() =>
+  (selectedAdapterType.value === 'MODBUS_TCP' || selectedAdapterType.value === 'MODBUS_RTU') && isModbusStringFormat(cfg))
+watch(modbusReadOnly, readOnly => { if (readOnly) form.direction = 'SOURCE' })
 
 // Force direction to SOURCE for adapters that observe values instead of writing.
 watch(selectedAdapterType, type => {

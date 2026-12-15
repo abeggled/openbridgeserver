@@ -458,6 +458,36 @@ not sent without the image, the error appears in the log, the adapter status and
 block, and its **Sent** output does not fire. Credentials from the image URL, the API token and
 the user key never appear in error messages.
 
+## Modbus: text registers {#adapters-modbus-string}
+
+Some devices store texts such as the model name, serial number or firmware version in
+several consecutive 16-bit registers. The data format **Text (ASCII)** reads such a block
+into an object of type **STRING**. It works the same for Modbus TCP and RTU.
+
+- **Object and direction** — The format is only offered for objects of type STRING and
+  only with direction **Read (from adapter)** (SOURCE). OBS writes no text to a device.
+- **Register type** — holding or input registers. Coils and discrete inputs hold no text.
+- **Register count** — size of the text block, 1 to 125 registers. Each register holds two
+  characters, so 20 characters take 10 registers. The block is read from the start address
+  in a single request and must lie completely within the address range 0–65535.
+- **Byte order** — order of the two characters in a register. With **Big endian** the high
+  byte is the first character: `0x5348` reads `SH`. **Little endian** swaps the two
+  characters of every register.
+- **Word order** — order in which the registers are joined into the text: **Ascending
+  addresses** (default) or **Descending addresses**.
+- **Character set** — printable ASCII (0x20–0x7E). Spaces and leading zeros in the text are
+  kept.
+- **End of the text** — The text ends at the first NUL byte (0x00). This supports both
+  NUL-terminated and NUL-padded texts. Without a NUL the text fills the whole block.
+- **Scale** — only applies to numbers and is hidden for text.
+
+Example: the registers `0x5348 0x3230 0x5400` read as the text `SH20T` with big endian and
+ascending addresses.
+
+If the device returns fewer registers than requested, or the text holds a byte outside
+printable ASCII, the read counts as failed: the object gets the quality **Bad**. If the
+characters come out swapped in pairs, the byte order usually does not match.
+
 ## Scheduling {#adapters-zeitschaltuhr}
 
 The scheduling adapter is a pure **source**: it writes to objects at defined points in time

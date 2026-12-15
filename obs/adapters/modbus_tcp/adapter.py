@@ -38,6 +38,8 @@ from obs.adapters.modbus_base import (
     decode_registers,
     encode_value,
     register_count,
+    validate_binding_data_type,
+    validate_binding_direction,
 )
 from obs.adapters.registry import register
 from obs.core.event_bus import DataValueEvent
@@ -160,6 +162,9 @@ class ModbusTcpAdapter(AdapterBase):
     adapter_type = "MODBUS_TCP"
     config_schema = ModbusTcpAdapterConfig
     binding_config_schema = ModbusBindingConfig
+    # Text registers (#1548): read-only, and only into a STRING object.
+    validate_binding_direction = staticmethod(validate_binding_direction)
+    validate_binding_data_type = staticmethod(validate_binding_data_type)
 
     def __init__(self, event_bus: Any, config: dict | None = None, **kwargs) -> None:
         super().__init__(event_bus, config, **kwargs)
@@ -848,7 +853,7 @@ class ModbusTcpAdapter(AdapterBase):
         if not self._client or not self._client.connected:
             return None
 
-        count = register_count(bc.data_format)
+        count = register_count(bc.data_format, bc.count)
 
         # Use _io_sem to serialize I/O when requested; lifecycle tracking remains
         # active even when serialize_reads=False.
@@ -878,7 +883,7 @@ class ModbusTcpAdapter(AdapterBase):
             if bc.register_type in ("coil", "discrete_input"):
                 return bool(r.bits[0])
 
-            return decode_registers(r.registers, bc.data_format, bc.byte_order, bc.word_order, bc.scale_factor)
+            return decode_registers(r.registers, bc.data_format, bc.byte_order, bc.word_order, bc.scale_factor, count=bc.count)
 
     async def _write_register(self, bc: ModbusBindingConfig, value: Any) -> None:
         # Use the same _io_sem as reads — a concurrent write and read on the same

@@ -951,3 +951,55 @@ describe('BindingForm — value_map included in submit', () => {
     w.unmount()
   })
 })
+
+// ─── Modbus text registers (#1548) ───────────────────────────────────────────
+
+describe('BindingForm — MODBUS_TCP text register', () => {
+  async function chooseText(w) {
+    await w.find('[data-testid="modbus-data-format"]').setValue('string')
+    await flushPromises()
+  }
+
+  const directions = w => w.find('[data-testid="select-direction"]').findAll('option').map(o => o.attributes('value'))
+
+  it('reads a text block into a STRING object', async () => {
+    const w = await mountForm({ dpDataType: 'STRING' })
+    await selectInstance(w, 'modbus-1')
+    await w.find('[data-testid="select-direction"]').setValue('BOTH')
+    await chooseText(w)
+    await w.find('[data-testid="modbus-string-count"]').setValue(10)
+
+    expect(directions(w)).toEqual(['SOURCE'])
+    expect(w.find('[data-testid="modbus-string-read-only-hint"]').exists()).toBe(true)
+
+    await submit(w)
+    expect(createBinding).toHaveBeenCalledWith('dp-1', expect.objectContaining({
+      adapter_instance_id: 'modbus-1',
+      direction:           'SOURCE',
+      config:              expect.objectContaining({ data_format: 'string', count: 10, register_type: 'holding' }),
+    }))
+    w.unmount()
+  })
+
+  it('offers every direction again for a numeric format', async () => {
+    const w = await mountForm({ dpDataType: 'STRING' })
+    await selectInstance(w, 'modbus-1')
+    await chooseText(w)
+    await w.find('[data-testid="modbus-data-format"]').setValue('uint16')
+    await flushPromises()
+
+    expect(directions(w)).toEqual(['SOURCE', 'DEST', 'BOTH'])
+    expect(w.find('[data-testid="modbus-string-read-only-hint"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('keeps a text binding to read only on another adapter type', async () => {
+    const w = await mountForm({ dpDataType: 'STRING' })
+    await selectInstance(w, 'modbus-1')
+    await chooseText(w)
+    await selectInstance(w, 'mqtt-1')
+
+    expect(directions(w)).toEqual(['SOURCE', 'DEST', 'BOTH'])
+    w.unmount()
+  })
+})

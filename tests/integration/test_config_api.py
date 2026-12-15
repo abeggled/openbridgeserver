@@ -1235,3 +1235,47 @@ async def test_import_db_requires_admin(client):
         files={"file": ("bad.db", b"x", "application/octet-stream")},
     )
     assert resp.status_code == 401
+
+
+async def test_import_rejects_a_modbus_string_binding_on_a_non_string_object(client, auth_headers):
+    """#1548: the restore checks the object type like the binding routes do."""
+    inst_id = str(uuid.uuid4())
+    dp_ok, dp_bad = str(uuid.uuid4()), str(uuid.uuid4())
+    ok_binding, bad_binding = str(uuid.uuid4()), str(uuid.uuid4())
+    config = {"register_type": "input", "address": 4989, "count": 3, "data_format": "string"}
+
+    def _dp(dp_id: str, data_type: str) -> dict:
+        return {"id": dp_id, "name": f"ModbusText-{uuid.uuid4().hex[:6]}", "data_type": data_type, "unit": None, "tags": [], "mqtt_alias": None}
+
+    def _binding(binding_id: str, dp_id: str) -> dict:
+        return {
+            "id": binding_id,
+            "datapoint_id": dp_id,
+            "adapter_type": "MODBUS_TCP",
+            "adapter_instance_id": inst_id,
+            "direction": "SOURCE",
+            "config": config,
+            "enabled": True,
+        }
+
+    payload = {
+        "obs_version": "5",
+        "exported_at": "2024-01-01T00:00:00",
+        "datapoints": [_dp(dp_ok, "STRING"), _dp(dp_bad, "INTEGER")],
+        "bindings": [_binding(ok_binding, dp_ok), _binding(bad_binding, dp_bad)],
+        "adapter_instances": [
+            {
+                "id": inst_id,
+                "adapter_type": "MODBUS_TCP",
+                "name": f"ModbusText-{uuid.uuid4().hex[:6]}",
+                "config": {"host": "127.0.0.1"},
+                "enabled": False,
+            }
+        ],
+    }
+    resp = await client.post("/api/v1/config/import", json=payload, headers=auth_headers)
+
+    assert resp.status_code == 200, resp.text
+    result = resp.json()
+    assert result["bindings_created"] == 1
+    assert any(bad_binding in e and "Typ STRING, nicht INTEGER" in e for e in result["errors"])

@@ -437,6 +437,30 @@ def _normalize_knx_group_addresses(adapter_type: str, config: dict[str, Any]) ->
     return normalized
 
 
+def _validate_binding_data_type(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
+    """Reject a binding config the target DataPoint type cannot take (#1548).
+
+    An adapter opts in with a ``validate_binding_data_type(binding_config, data_type)``
+    hook that raises ValueError, e.g. a Modbus text register on a non-STRING object.
+    Runs after ``_validate_adapter_binding()``, so the config already fits the schema.
+    """
+    from obs.adapters.registry import get_class
+
+    check = getattr(get_class(adapter_type), "validate_binding_data_type", None)
+    if check is None:
+        return
+    dp = get_registry().get(dp_id)
+    if dp is None:
+        return
+    try:
+        check(get_class(adapter_type).binding_config_schema(**config), dp.data_type)
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"Ungültige Binding-Config: {exc}",
+        ) from exc
+
+
 def _validate_timer_output_value(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
     """Reject a Zeitschaltuhr switching value that the target DataPoint type cannot hold.
 
@@ -603,6 +627,7 @@ async def create_binding(
     )
     _ensure_system_datapoint_binding_allowed(dp_id, adapter_type, body.direction)
     _validate_timer_output_value(adapter_type, config, dp_id)
+    _validate_binding_data_type(adapter_type, config, dp_id)
 
     effective_config = config
     if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -729,6 +754,7 @@ async def update_binding(
     _ensure_system_datapoint_binding_allowed(dp_id, row["adapter_type"], direction)
     if "config" in updates:
         _validate_timer_output_value(row["adapter_type"], config, dp_id)
+        _validate_binding_data_type(row["adapter_type"], config, dp_id)
     config_val = json.dumps(config)
 
     if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:

@@ -37,6 +37,7 @@ from obs.api.v1.bindings import (
     _json_config,
     _normalize_knx_group_addresses,
     _validate_adapter_binding,
+    _validate_binding_data_type,
     _webhook_config_with_token,
 )
 from obs.api.v1.knxproj import GroupAddressMergeConflict, _merge_conflicts, _save_group_address_style, _stored_group_address_style
@@ -989,6 +990,7 @@ async def import_config(
             # An existing binding keeps its DataPoint (the UPDATE below never moves it).
             effective_dp_id = existing_binding["datapoint_id"] if existing_binding is not None else b_data.datapoint_id
             _ensure_system_datapoint_binding_allowed(effective_dp_id, effective_adapter_type, b_data.direction)
+            _validate_binding_data_type(effective_adapter_type, config, uuid.UUID(str(effective_dp_id)))
             stored_config = config
             if effective_adapter_type == "WEBHOOK":
                 # Store the config the way the create route would: slug trimmed and

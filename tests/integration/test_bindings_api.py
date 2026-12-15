@@ -814,3 +814,117 @@ async def test_non_timer_binding_value_is_not_validated(client, auth_headers):
         headers=auth_headers,
     )
     assert resp.status_code == 201, resp.text
+
+
+# ---------------------------------------------------------------------------
+# Modbus text registers: data_format "string" (#1548)
+# ---------------------------------------------------------------------------
+
+_MODBUS_STRING_CFG = {"register_type": "input", "address": 4989, "count": 3, "data_format": "string"}
+
+
+async def _create_modbus_instance(client, auth_headers) -> dict:
+    resp = await client.post(
+        "/api/v1/adapters/instances",
+        json={
+            "adapter_type": "MODBUS_TCP",
+            "name": f"ModbusStringTest-{uuid.uuid4().hex[:6]}",
+            "config": {"host": "127.0.0.1", "port": 502},
+            "enabled": False,
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _create_modbus_binding(client, auth_headers, dp: dict, inst: dict, config: dict, direction: str = "SOURCE"):
+    return await client.post(
+        f"/api/v1/datapoints/{dp['id']}/bindings",
+        json={"adapter_instance_id": inst["id"], "direction": direction, "config": config},
+        headers=auth_headers,
+    )
+
+
+async def test_create_modbus_string_binding_on_a_string_object(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+
+    resp = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["config"]["data_format"] == "string"
+    assert resp.json()["config"]["count"] == 3
+
+
+@pytest.mark.parametrize(
+    ("config", "direction", "message"),
+    [
+        ({**_MODBUS_STRING_CFG, "register_type": "coil"}, "SOURCE", "Holding- und Input-Register"),
+        ({**_MODBUS_STRING_CFG, "count": 126}, "SOURCE", "zwischen 1 und 125"),
+        ({**_MODBUS_STRING_CFG, "address": 65534}, "SOURCE", "Adressbereich"),
+        (_MODBUS_STRING_CFG, "DEST", "nur die Richtung SOURCE"),
+        (_MODBUS_STRING_CFG, "BOTH", "nur die Richtung SOURCE"),
+    ],
+    ids=["coil", "count", "address-space", "dest", "both"],
+)
+async def test_create_modbus_string_binding_rejects_invalid_combinations(client, auth_headers, config, direction, message):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+
+    resp = await _create_modbus_binding(client, auth_headers, dp, inst, config, direction)
+
+    assert resp.status_code == 422, resp.text
+    assert message in resp.json()["detail"]
+
+
+async def test_create_modbus_string_binding_rejects_a_non_string_object(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "INTEGER")
+    inst = await _create_modbus_instance(client, auth_headers)
+
+    resp = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+
+    assert resp.status_code == 422, resp.text
+    assert "Typ STRING, nicht INTEGER" in resp.json()["detail"]
+
+
+async def test_create_modbus_numeric_binding_keeps_writing_on_any_object(client, auth_headers):
+    """Regression: numeric formats are not affected by the text checks."""
+    dp = await _create_typed_dp(client, auth_headers, "INTEGER")
+    inst = await _create_modbus_instance(client, auth_headers)
+
+    resp = await _create_modbus_binding(client, auth_headers, dp, inst, {"register_type": "holding", "address": 1, "data_format": "uint16"}, "BOTH")
+
+    assert resp.status_code == 201, resp.text
+
+
+async def test_update_modbus_binding_to_string_checks_the_object_type(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "FLOAT")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, {"register_type": "input", "address": 1, "data_format": "float32"})
+    assert created.status_code == 201, created.text
+
+    resp = await client.patch(
+        f"/api/v1/datapoints/{dp['id']}/bindings/{created.json()['id']}",
+        json={"config": _MODBUS_STRING_CFG},
+        headers=auth_headers,
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "Typ STRING, nicht FLOAT" in resp.json()["detail"]
+
+
+async def test_update_modbus_string_binding_direction_to_write_is_rejected(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    assert created.status_code == 201, created.text
+
+    resp = await client.patch(
+        f"/api/v1/datapoints/{dp['id']}/bindings/{created.json()['id']}",
+        json={"direction": "BOTH"},
+        headers=auth_headers,
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "nur die Richtung SOURCE" in resp.json()["detail"]
