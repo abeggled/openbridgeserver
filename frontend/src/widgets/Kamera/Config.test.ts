@@ -159,6 +159,49 @@ describe('Kamera Config.vue', () => {
     })
   })
 
+  describe('credentials stay on the server (#1504)', () => {
+    const proxyBox = '#cam-proxy'
+    const credentialHint = '[data-testid="kamera-credentials-proxy-hint"]'
+    const hlsCredentialHint = '[data-testid="kamera-hls-credentials-hint"]'
+
+    it.each([
+      ['basic', { authType: 'basic', username: 'admin', password: '[redacted]' }],
+      ['api key', { authType: 'apikey', apiKeyParam: 'token', apiKeyValue: '[redacted]' }],
+    ])('shows the proxy as forced for %s credentials without changing the config', (_name, auth) => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', useProxy: false, ...auth })
+      const box = wrapper.get(proxyBox).element as HTMLInputElement
+
+      expect(box.checked).toBe(true)
+      expect(box.disabled).toBe(true)
+      expect(wrapper.get(credentialHint).text()).toBe('Credential warning')
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    })
+
+    it('leaves the proxy optional without credentials and emits the choice', async () => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', authType: 'basic', username: '', useProxy: false })
+      const box = wrapper.get(proxyBox)
+
+      expect((box.element as HTMLInputElement).disabled).toBe(false)
+      expect(wrapper.find(credentialHint).exists()).toBe(false)
+      await box.setValue(true)
+      const emitted = wrapper.emitted('update:modelValue') ?? []
+      expect((emitted[emitted.length - 1]?.[0] as Record<string, unknown>).useProxy).toBe(true)
+    })
+
+    it('replaces the proxy hint with the credential hint for HLS', () => {
+      const wrapper = mountConfig({
+        url: 'http://cam/live.m3u8', streamType: 'hls', useProxy: true, authType: 'basic', username: 'admin',
+      })
+      expect(wrapper.get(hlsCredentialHint).text()).toBe('widgets.kamera.hlsCredentialsUnsupported')
+      expect(wrapper.find('[data-testid="kamera-hls-proxy-hint"]').exists()).toBe(false)
+    })
+
+    it('shows no HLS credential hint for other stream types', () => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', streamType: 'mjpeg', authType: 'basic', username: 'admin' })
+      expect(wrapper.find(hlsCredentialHint).exists()).toBe(false)
+    })
+  })
+
   describe('click action', () => {
     function lastPayload(wrapper: ReturnType<typeof mountConfig>) {
       const emitted = wrapper.emitted('update:modelValue') ?? []
