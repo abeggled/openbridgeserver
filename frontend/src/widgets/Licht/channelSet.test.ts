@@ -2,7 +2,7 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick, ref } from 'vue'
-import { rememberColor, useChannelSet, type ChannelSet } from './channelSet'
+import { rememberColor, startAction, useChannelSet, type ChannelSet } from './channelSet'
 
 const KEY = 'obs.licht.lastColor:r|g|b'
 const OTHER = 'obs.licht.lastColor:x|y|z'
@@ -105,6 +105,26 @@ describe('Licht channel set (#1373)', () => {
       expect(a.state().lastColor.value).toEqual([10, 20, 30])
     } finally {
       a.wrapper.unmount()
+    }
+  })
+
+  it('shares the action order between users and keeps actions unique across channel sets', () => {
+    const a = mountUser(() => KEY)
+    const b = mountUser(() => KEY)
+    const other = mountUser(() => OTHER)
+    try {
+      expect(a.state().currentAction).toBe(0)
+      const first = startAction(a.state())
+      const second = startAction(b.state())
+      expect(second).toBeGreaterThan(first)
+      expect(a.state().currentAction).toBe(second)
+      // Another set gets a new number, never one of this set.
+      expect(startAction(other.state())).toBeGreaterThan(second)
+      expect(a.state().currentAction).toBe(second)
+    } finally {
+      a.wrapper.unmount()
+      b.wrapper.unmount()
+      other.wrapper.unmount()
     }
   })
 })

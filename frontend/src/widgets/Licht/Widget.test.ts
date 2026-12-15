@@ -731,6 +731,59 @@ describe('Licht widget — channel switching sequences (#1373 review)', () => {
     expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
   })
 
+  it('keeps the latest colour when another widget finishes an older pick late', async () => {
+    const config = { mode: 'rgb', color_switch_mode: 'channels', ...RGB }
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const older = mountWidget(config)
+    const newer = mountWidget(config)
+
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    let delayFirstBlueWrite = true
+    writeMock.mockImplementation(async (id, value) => {
+      if (id === 'b' && value === 0 && delayFirstBlueWrite) {
+        delayFirstBlueWrite = false
+        await pending
+      }
+    })
+
+    try {
+      const red = { clientX: 120, clientY: 60, pointerId: 1 }
+      await older.get('canvas').trigger('pointerdown', red)
+      await older.get('canvas').trigger('pointerup', red)
+      await flushPromises()
+      expect(writes()).toEqual([['r', 255], ['g', 0], ['b', 0]])
+
+      writeMock.mockClear()
+      const green = { clientX: 30, clientY: 112, pointerId: 1 }
+      await newer.get('canvas').trigger('pointerdown', green)
+      await newer.get('canvas').trigger('pointerup', green)
+      await flushPromises()
+      expect(writes()).toEqual([['r', 0], ['g', 255], ['b', 0]])
+      setValue('r', 0)
+      setValue('g', 255)
+      setValue('b', 0)
+      await nextTick()
+
+      release()
+      await flushPromises()
+
+      setValue('g', 0) // Wall switch
+      await nextTick()
+      writeMock.mockClear()
+      await toggle(newer).trigger('click')
+      await flushPromises()
+      expect(writes()).toEqual([['r', 0], ['g', 255], ['b', 0]])
+    } finally {
+      release()
+      await flushPromises()
+      older.unmount()
+      writeMock.mockResolvedValue(undefined)
+    }
+  })
+
   it('restores the selected colour from another widget after staggered feedback', async () => {
     const config = { mode: 'rgb', color_switch_mode: 'channels', ...RGB }
     setValue('r', 100)

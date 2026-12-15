@@ -5,7 +5,7 @@ import { datapoints } from '@/api/client'
 import type { WriteContext } from '@/api/client'
 import { useDatapointsStore } from '@/stores/datapoints'
 import type { DataPointValue } from '@/types'
-import { rememberColor as rememberSetColor, useChannelSet } from './channelSet'
+import { rememberColor as rememberSetColor, startAction, useChannelSet } from './channelSet'
 
 const props = defineProps<{
   config: Record<string, unknown>
@@ -286,12 +286,16 @@ watch(channelValues, (values, previous) => {
 
 // Switch sequences and colour picks run one after another, and a sequence stops after
 // its write in flight once a newer action supersedes it, so the last action determines
-// the result.
-let switchSeq = 0
+// the result. The action order is shared per channel set: a newer action in another
+// widget on the same channels supersedes this widget's sequence as well.
 let switchQueue: Promise<void> = Promise.resolve()
 
+function isCurrentAction(seq: number): boolean {
+  return seq === channelSet().currentAction
+}
+
 function enqueueChannelSequence(run: (seq: number) => Promise<void>): Promise<void> {
-  const seq = ++switchSeq
+  const seq = startAction(channelSet())
   switchQueue = switchQueue.then(() => run(seq))
   return switchQueue
 }
@@ -302,14 +306,14 @@ function switchChannels(on: boolean): Promise<void> {
 
 /** Writes `target` (channel index → value) in channel order, as a colour pick. */
 async function runChannelWrites(target: Map<number, number>, seq: number) {
-  if (seq !== switchSeq) return
+  if (!isCurrentAction(seq)) return
   const values = channels.value.map(c => target.get(c.index) ?? c.store.value ?? 0)
   setPendingTarget(values)
   let failed = false
   for (const c of channels.value) {
     if (!target.has(c.index)) continue
     if (!await write(c.id, target.get(c.index))) failed = true
-    if (seq !== switchSeq) return
+    if (!isCurrentAction(seq)) return
   }
   // A confirmed pick is the user's colour, even when it only zeroes a channel, which
   // the feedback watcher cannot tell apart from an off sequence.
@@ -318,7 +322,7 @@ async function runChannelWrites(target: Map<number, number>, seq: number) {
 }
 
 async function runSwitchSequence(on: boolean, seq: number) {
-  if (seq !== switchSeq) return
+  if (!isCurrentAction(seq)) return
   let values: number[]
   if (on) {
     offPending = false
@@ -337,12 +341,12 @@ async function runSwitchSequence(on: boolean, seq: number) {
   // One after another: DALI gateways handle consecutive telegrams more reliably than a burst.
   for (const [i, c] of channels.value.entries()) {
     if (!await write(c.id, values[i])) failed = true
-    if (seq !== switchSeq) return
+    if (!isCurrentAction(seq)) return
   }
   await write(dpSwitch.value, on)
   // A rejected channel write leaves the light where the channels say it is: drop the
   // optimistic state so the indication follows them and the user can try again.
-  if (failed && seq === switchSeq) {
+  if (failed && isCurrentAction(seq)) {
     isOnOpt.value = null
     if (channelSet().pendingTarget === values) setPendingTarget(null)
   }
