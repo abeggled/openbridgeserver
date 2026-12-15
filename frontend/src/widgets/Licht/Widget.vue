@@ -294,9 +294,22 @@ function isCurrentAction(seq: number): boolean {
   return seq === channelSet().currentAction
 }
 
+// This widget's latest action. Its optimistic state (`isOnOpt`, `offPending`) belongs to it.
+let localAction = 0
+
 function enqueueChannelSequence(run: (seq: number) => Promise<void>): Promise<void> {
   const seq = startAction(channelSet())
-  switchQueue = switchQueue.then(() => run(seq))
+  localAction = seq
+  switchQueue = switchQueue.then(async () => {
+    await run(seq)
+    // Another widget's action superseded this widget's latest one: its intent no longer
+    // holds, so the indication follows the channels again. A newer action of this widget
+    // keeps the state it set.
+    if (seq === localAction && !isCurrentAction(seq)) {
+      isOnOpt.value = null
+      offPending = false
+    }
+  })
   return switchQueue
 }
 

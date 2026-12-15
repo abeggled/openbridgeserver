@@ -919,4 +919,51 @@ describe('Licht widget — channel switching sequences (#1373 review)', () => {
       probe.unmount()
     }
   })
+
+  it('clears the old widget’s Off intent when a second widget keeps the light on', async () => {
+    const config = { mode: 'rgb', color_switch_mode: 'channels', ...RGB }
+    setValue('r', 90)
+    setValue('g', 40)
+    setValue('b', 20)
+    const older = mountWidget(config)
+    const newer = mountWidget(config)
+
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    writeMock.mockImplementationOnce(async () => { await pending })
+
+    try {
+      await toggle(older).trigger('click')
+      await flushPromises()
+      expect(writes()).toEqual([['r', 0]])
+
+      // Acknowledge the first Off write. Green and blue are still lit.
+      setValue('r', 0)
+      await nextTick()
+
+      const green = { clientX: 30, clientY: 112, pointerId: 1 }
+      await newer.get('canvas').trigger('pointerdown', green)
+      await newer.get('canvas').trigger('pointerup', green)
+      await flushPromises()
+      expect(writes().slice(1)).toEqual([['r', 0], ['g', 255], ['b', 0]])
+      setValue('g', 255)
+      setValue('b', 0)
+      await nextTick()
+
+      release()
+      await flushPromises()
+      expect(newer.text()).toContain('widgets.licht.stateOn')
+      expect(older.text()).toContain('widgets.licht.stateOn')
+
+      writeMock.mockClear()
+      await toggle(older).trigger('click')
+      await flushPromises()
+      expect(writes()).toEqual([['r', 0], ['g', 0], ['b', 0]])
+    } finally {
+      release()
+      await flushPromises()
+      older.unmount()
+      newer.unmount()
+    }
+  })
 })
