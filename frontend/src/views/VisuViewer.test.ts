@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent } from 'vue'
 import VisuViewer from './VisuViewer.vue'
+import { WidgetRegistry } from '@/widgets/registry'
 
 const mocks = vi.hoisted(() => {
   const node = {
@@ -494,5 +496,43 @@ describe('VisuViewer embedded as alarm popup', () => {
     await flushPromises()
     expect(embedded.find('header').exists()).toBe(false)
     embedded.unmount()
+  })
+})
+
+describe('VisuViewer widget page context', () => {
+  const Probe = defineComponent({
+    props: { pageId: { type: String, default: null }, widgetPath: { type: Array, default: null } },
+    template: '<div class="probe" :data-page-id="pageId" :data-widget-path="widgetPath && widgetPath.join(\'/\')"></div>',
+  })
+
+  afterEach(() => {
+    mocks.store.pageConfig = null
+  })
+
+  it('tells cameras and floor plans their widget id for the camera proxy (#1504)', async () => {
+    for (const type of ['Kamera', 'Grundriss', 'Chart', 'Toggle']) {
+      WidgetRegistry.register({
+        type, label: type, icon: '', minW: 1, minH: 1, defaultW: 1, defaultH: 1,
+        component: Probe, configComponent: Probe, defaultConfig: {}, compatibleTypes: ['*'],
+      })
+    }
+    mocks.getJwt.mockReturnValue('jwt-1')
+    mocks.node.access = 'public'
+    const widget = (id: string, type: string) => ({
+      id, name: id, type, datapoint_id: null, status_datapoint_id: null, x: 0, y: 0, w: 1, h: 1, config: {},
+    })
+    ;(mocks.store as { pageConfig: unknown }).pageConfig = {
+      widgets: [widget('cam-1', 'Kamera'), widget('plan', 'Grundriss'), widget('chart-1', 'Chart'), widget('toggle-1', 'Toggle')],
+    }
+    const wrapper = mountViewer()
+    await flushPromises()
+
+    const probe = (id: string) => wrapper.get(`[data-widget-id="${id}"] .probe`)
+    expect(probe('cam-1').attributes('data-widget-path')).toBe('cam-1')
+    expect(probe('plan').attributes('data-widget-path')).toBe('plan')
+    expect(probe('chart-1').attributes('data-page-id')).toBe('page-1')
+    expect(probe('chart-1').attributes('data-widget-path')).toBeUndefined()
+    expect(probe('toggle-1').attributes('data-page-id')).toBeUndefined()
+    wrapper.unmount()
   })
 })

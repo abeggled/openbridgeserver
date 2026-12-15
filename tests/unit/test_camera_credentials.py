@@ -163,6 +163,21 @@ def test_find_camera_config_matches_trimmed_url():
     assert find_camera_config(page, "  ") is None
 
 
+def test_find_camera_config_selects_the_widget_by_its_path():
+    page = {
+        "widgets": [
+            _camera("cam-1", password="first"),
+            _camera("cam-2", password="second"),
+            {**_grundriss(_mini_camera(password="mini")), "type": "Grundriss"},
+        ]
+    }
+    assert find_camera_config(page, URL)["password"] == "first"
+    assert find_camera_config(page, URL, ["cam-2"])["password"] == "second"
+    assert find_camera_config(page, URL, ("plan", "mini-1"))["password"] == "mini"
+    assert find_camera_config(page, URL, ["mini-1"]) is None
+    assert find_camera_config(page, "http://192.0.2.99/", ["cam-2"]) is None
+
+
 # ── Antworten der Visu-API (visu.py) ─────────────────────────────────────────
 
 

@@ -17,7 +17,7 @@ Zugangsdaten, die direkt im Feld ``url`` stehen, deckt dieses Modul nicht ab (#1
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from obs.api.v1.redaction import REDACTED
@@ -110,12 +110,21 @@ def restore_camera_secrets(page_config: PageConfig, stored: PageConfig | None) -
     return PageConfig.model_validate(data) if changed else page_config
 
 
-def find_camera_config(page_config: Any, url: str) -> dict[str, Any] | None:
-    """Erstes Kamera-Widget der Seite, dessen URL genau *url* ist."""
+def find_camera_config(page_config: Any, url: str, widget_path: Sequence[str] = ()) -> dict[str, Any] | None:
+    """Kamera-Widget der Seite, dessen URL genau *url* ist.
+
+    *widget_path* ist die Widget-ID, bei einem Mini-Widget im Grundriss zuerst die
+    des Grundrisses. Damit trifft der Proxy genau das anfragende Widget, auch wenn
+    mehrere Widgets dieselbe URL mit verschiedenen Zugangsdaten nutzen. Ohne Pfad
+    (ältere Clients) gilt das erste Widget mit dieser URL.
+    """
     expected = url.strip()
     if not expected:
         return None
-    for _key, config in iter_camera_configs(page_config):
+    path = tuple(widget_path)
+    for key, config in iter_camera_configs(page_config):
+        if path and key != path:
+            continue
         if str(config.get("url", "")).strip() == expected:
             return config
     return None

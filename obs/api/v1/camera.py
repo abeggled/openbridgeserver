@@ -12,8 +12,8 @@ SSRF-Schutz:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
-from typing import Any
+from collections.abc import AsyncGenerator, Sequence
+from typing import Annotated, Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
@@ -99,13 +99,15 @@ async def _ensure_camera_page_scope(
     url: str,
     user: str | None,
     session_token: str = "",
+    widget_path: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Prüft den Seitenzugriff und liefert die gespeicherte Konfiguration der Kamera *url*.
 
+    *widget_path* wählt das Widget (bzw. Grundriss und Mini-Widget) auf der Seite aus.
     Die Zugangsdaten stammen ausschließlich aus dieser Konfiguration, nie vom Client (#1504).
     """
     page_config = await _ensure_camera_page_access(db, page_id, user, session_token)
-    config = find_camera_config(page_config, url)
+    config = find_camera_config(page_config, url, widget_path)
     if config is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kamera nicht gefunden")
     return config
@@ -161,6 +163,10 @@ async def proxy_camera(
     apikey_param: str = Query("", description="Nur Editor-Vorschau: API-Key Query-Parameter-Name"),
     apikey_value: str = Query("", description="Nur Editor-Vorschau: API-Key Wert"),
     page_id: str = Query("", description="Visu-Seite, die das Kamera-Widget enthält"),
+    widget_id: Annotated[
+        tuple[str, ...],
+        Query(description="Widget-ID des Kamera-Widgets; bei einem Mini-Widget zuerst die ID des Grundrisses"),
+    ] = (),
     session_token: str = Query("", description="PIN-Session-Token für geschützte Visu-Seiten"),
     editor_preview: bool = False,
     _user: str | None = Depends(_camera_auth),
@@ -201,7 +207,7 @@ async def proxy_camera(
             detail="Kamera-Page-Scope erforderlich",
         )
     else:
-        stored = await _ensure_camera_page_scope(db, page_id.strip(), url, _user, session_token)
+        stored = await _ensure_camera_page_scope(db, page_id.strip(), url, _user, session_token, widget_id)
         target, auth = _camera_request(stored)
 
     # 4. SSRF-Prüfung und DNS-Pinning auf validierte Ziel-IP

@@ -18,6 +18,8 @@ const props = defineProps<{
   editorMode: boolean
   pageId?: string | null
   sessionToken?: string | null
+  /** Widget-ID auf der Seite, bei einem Mini-Widget zuerst die des Grundrisses. */
+  widgetPath?: string[]
 }>()
 
 type AuthType = 'none' | 'basic' | 'apikey'
@@ -98,6 +100,9 @@ const streamUrl = computed(() => {
     const p = new URLSearchParams({ url: base })
     if (jwt.value) p.set('_token', jwt.value)
     if (props.pageId) p.set('page_id', props.pageId)
+    // Mehrere Widgets können dieselbe URL mit verschiedenen Zugangsdaten nutzen;
+    // der Proxy wählt die Konfiguration deshalb über die Widget-ID (#1504).
+    for (const id of props.widgetPath ?? []) p.append('widget_id', id)
     if (props.sessionToken) p.set('session_token', props.sessionToken)
     // Nur die Editor-Vorschau eines Admins schickt Zugangsdaten mit: sie sind dort
     // womöglich noch nicht gespeichert. Im Viewer und im Editor eines delegierten

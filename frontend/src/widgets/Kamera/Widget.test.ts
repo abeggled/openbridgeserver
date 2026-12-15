@@ -31,6 +31,7 @@ function mountWidget(
   editorMode = false,
   pageId?: string | null,
   sessionToken?: string | null,
+  widgetPath?: string[],
 ) {
   return mount(KameraWidget, {
     props: {
@@ -41,6 +42,7 @@ function mountWidget(
       editorMode,
       pageId,
       sessionToken,
+      widgetPath,
     },
     global: {
       mocks: { $t: (key: string) => key },
@@ -244,6 +246,14 @@ describe('Kamera Widget.vue', () => {
     expect(params.get('url')).toBe('http://camera.local/stream')
     expect(params.get('_token')).toBe('jwt-1')
     expect(params.get('page_id')).toBe('page-1')
+  })
+
+  it('names the requesting widget so the proxy picks its own configuration', () => {
+    const wrapper = mountWidget(undefined, false, 'page-1', null, ['plan', 'mini-1'])
+
+    const src = wrapper.get('img').attributes('src') ?? ''
+    const params = new URLSearchParams(src.split('?')[1])
+    expect(params.getAll('widget_id')).toEqual(['plan', 'mini-1'])
   })
 
   it('adds the protected page session token to proxied camera URLs', () => {

@@ -50,6 +50,7 @@ import {
 } from '@/utils/backgroundPresentation'
 import { getAutoContrastText } from '@/utils/colorContrast'
 import type { PageConfig, WidgetInstance } from '@/types'
+import { widgetPathProps } from '@/widgets/widgetPath'
 import { rectFromPoints, widgetsInRect, computeGroupMove } from '@/utils/multiSelect'
 
 import '@/widgets/ValueDisplay/index'
@@ -1001,6 +1002,7 @@ const showSettings = ref(false)
                 :page-id="isNew ? null : props.id"
                 :session-token="editorPageSessionToken"
                 :h="w.h"
+                v-bind="widgetPathProps(w.type, w.id)"
               />
               <MissingWidget v-else :widget-type="w.type" />
             </div>
