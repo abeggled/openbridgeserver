@@ -27,6 +27,7 @@ WidgetRegistry.register({
     dp_r_status: '', dp_g_status: '', dp_b_status: '',
     dp_w: '',
     dp_w_status: '',
+    color_switch_mode: 'switch',
   },
   compatibleTypes: ['*'],
   noDatapoint: true,

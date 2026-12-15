@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { datapoints } from '@/api/client'
 import type { WriteContext } from '@/api/client'
 import { useDatapointsStore } from '@/stores/datapoints'
 import type { DataPointValue } from '@/types'
+import { rememberColor as rememberSetColor, startAction, useChannelSet } from './channelSet'
 
 const props = defineProps<{
   config: Record<string, unknown>
@@ -16,6 +18,7 @@ const props = defineProps<{
 }>()
 
 const dpStore = useDatapointsStore()
+const { t } = useI18n()
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const label         = computed(() => (props.config.label          as string)  ?? '—')
@@ -24,6 +27,9 @@ const showStateText = computed(() => props.config.show_state_text !== false)
 const hasTw     = computed(() => mode.value === 'tw')
 const hasColor  = computed(() => ['rgb', 'rgbw'].includes(mode.value))
 const hasWhite  = computed(() => mode.value === 'rgbw')
+// rgb/rgbw only: 'channels' switches by writing 0 to the colour channels and restores
+// the last colour on "on" — for DALI gateways that expose every channel on its own (#1373).
+const channelSwitching = computed(() => hasColor.value && props.config.color_switch_mode === 'channels')
 
 // DP IDs
 const dpSwitch       = computed(() => (props.config.dp_switch        as string) || null)
@@ -65,25 +71,16 @@ function getNumber(id: string | null): number | null {
   return isNaN(p) ? null : p
 }
 
-async function write(id: string | null, value: unknown) {
-  if (!id || props.editorMode || props.readonly) return
+/** Resolves to false only when the server rejected the write. */
+async function write(id: string | null, value: unknown): Promise<boolean> {
+  if (!id || props.editorMode || props.readonly) return true
   try {
     if (props.writeContext) await datapoints.write(id, value, props.writeContext)
     else await datapoints.write(id, value)
-  } catch { /* ignore */ }
-}
-
-// ── Switch ────────────────────────────────────────────────────────────────────
-const isOnStore = computed(() => getBool(dpSwitchStatus.value ?? dpSwitch.value))
-const isOnOpt   = ref<boolean | null>(null)
-watch(isOnStore, () => { isOnOpt.value = null })
-const isOn = computed(() => isOnOpt.value ?? isOnStore.value ?? false)
-
-async function toggleSwitch() {
-  if (props.editorMode || props.readonly) return
-  const next = !isOn.value
-  isOnOpt.value = next
-  await write(dpSwitch.value, next)
+    return true
+  } catch {
+    return false
+  }
 }
 
 // ── Brightness (dim) ──────────────────────────────────────────────────────────
@@ -137,6 +134,13 @@ async function onWChange(e: Event) {
   localW.value = val
   if (wTimer) clearTimeout(wTimer)
   wTimer = setTimeout(() => { localW.value = null }, 5000)
+  if (channelSwitching.value) {
+    offPending = false
+    if (val > 0) isOnOpt.value = true
+    // Behind a switch sequence still writing, so its zero cannot override this level.
+    await enqueueChannelSequence(seq => runChannelWrites(new Map([[3, val]]), seq))
+    return
+  }
   await write(dpW.value, val)
 }
 
@@ -195,7 +199,8 @@ const bStore = computed(() => getNumber(dpBStatus.value ?? dpB.value))
 
 function syncColorFromStore() {
   const r = rStore.value, g = gStore.value, b = bStore.value
-  if (r !== null && g !== null && b !== null) {
+  // Black (a switched-off light) carries no hue — keep the wheel where it was.
+  if (r !== null && g !== null && b !== null && Math.max(r, g, b) > 0) {
     const [h, s] = rgbToHsv(r, g, b)
     hue.value = h
     sat.value = s
@@ -203,6 +208,184 @@ function syncColorFromStore() {
 }
 
 watch([rStore, gStore, bStore], syncColorFromStore)
+
+// ── Channel switching (#1373) ─────────────────────────────────────────────────
+// Configured channels in R, G, B[, W] order; `index` points into that order.
+const channels = computed(() => {
+  const all = [
+    { id: dpR.value, store: rStore },
+    { id: dpG.value, store: gStore },
+    { id: dpB.value, store: bStore },
+    { id: dpW.value, store: wStore },
+  ].slice(0, hasWhite.value ? 4 : 3)
+  return all.map((c, index) => ({ id: c.id, store: c.store, index })).filter(c => c.id)
+})
+const channelValues = computed(() => channels.value.map(c => c.store.value))
+/** On as soon as one channel is above 0, off once every known channel is 0. */
+const channelsOn = computed<boolean | null>(() => {
+  const known = channelValues.value.filter((v): v is number => v !== null)
+  if (known.length === 0) return null
+  return known.some(v => v > 0)
+})
+
+// The last colour > 0 and the colour being written are kept per channel set and shared
+// by every widget that drives the same channels; the last colour also survives a reload.
+const memoryKey = computed(() => `obs.licht.lastColor:${channels.value.map(c => c.id).join('|')}`)
+const channelSet = useChannelSet(() => memoryKey.value, () => channels.value.length)
+const lastColor = computed(() => channelSet().lastColor.value)
+
+function rememberColor(values: number[]) {
+  rememberSetColor(memoryKey.value, channelSet(), values)
+}
+
+// While switching off, the channels report zero one at a time. Those intermediate
+// colours are not what the user chose, so the colour captured before the off command
+// is kept until every channel is at 0 or the light is switched on again.
+let offPending = false
+
+/**
+ * Only channels dropping to 0: the light is being switched off, here or by anyone
+ * else (another widget, another device, a wall switch). Such a colour is skipped,
+ * so a widget that merely observes the off sequence keeps the colour from before.
+ */
+function onlyDroppedToZero(values: number[], previous: (number | null)[] | undefined): boolean {
+  if (!previous || previous.some(v => v === null)) return false
+  return values.every((v, i) => v === previous[i] || v === 0)
+}
+
+/**
+ * The colour being written channel by channel (`ChannelSet.pendingTarget`), by this or
+ * another widget on the same channels. The channels acknowledge it one at a time, and the
+ * mixes in between are not what the user chose: they are skipped until every channel has
+ * reached its target, or a channel reports another value.
+ */
+function setPendingTarget(target: number[] | null) {
+  channelSet().pendingTarget = target
+}
+
+/** True while `values` are partial acknowledgements of the pending target. */
+function acknowledgingTarget(values: number[], previous: (number | null)[] | undefined): boolean {
+  const target = channelSet().pendingTarget
+  if (!target) return false
+  if (values.every((v, i) => v === target[i])) {
+    setPendingTarget(null)
+    return false
+  }
+  if (values.every((v, i) => v === target[i] || v === previous?.[i])) return true
+  setPendingTarget(null)
+  return false
+}
+
+watch(channelValues, (values, previous) => {
+  if (!channelSwitching.value || values.some(v => v === null)) return
+  if (acknowledgingTarget(values as number[], previous)) return
+  if (channelsOn.value === false) offPending = false
+  if (offPending || onlyDroppedToZero(values as number[], previous)) return
+  rememberColor(values as number[])
+})
+
+// Switch sequences and colour picks run one after another, and a sequence stops after
+// its write in flight once a newer action supersedes it, so the last action determines
+// the result. The action order is shared per channel set: a newer action in another
+// widget on the same channels supersedes this widget's sequence as well.
+let switchQueue: Promise<void> = Promise.resolve()
+
+function isCurrentAction(seq: number): boolean {
+  return seq === channelSet().currentAction
+}
+
+// This widget's latest action. Its optimistic state (`isOnOpt`, `offPending`) belongs to it.
+let localAction = 0
+
+function enqueueChannelSequence(run: (seq: number) => Promise<void>): Promise<void> {
+  const seq = startAction(channelSet())
+  localAction = seq
+  switchQueue = switchQueue.then(async () => {
+    await run(seq)
+    // Another widget's action superseded this widget's latest one: its intent no longer
+    // holds, so the indication follows the channels again. A newer action of this widget
+    // keeps the state it set.
+    if (seq === localAction && !isCurrentAction(seq)) {
+      isOnOpt.value = null
+      offPending = false
+    }
+  })
+  return switchQueue
+}
+
+function switchChannels(on: boolean): Promise<void> {
+  return enqueueChannelSequence(seq => runSwitchSequence(on, seq))
+}
+
+/** Writes `target` (channel index → value) in channel order, as a colour pick. */
+async function runChannelWrites(target: Map<number, number>, seq: number) {
+  if (!isCurrentAction(seq)) return
+  const values = channels.value.map(c => target.get(c.index) ?? c.store.value ?? 0)
+  setPendingTarget(values)
+  let failed = false
+  for (const c of channels.value) {
+    if (!target.has(c.index)) continue
+    if (!await write(c.id, target.get(c.index))) failed = true
+    if (!isCurrentAction(seq)) return
+  }
+  // A confirmed pick is the user's colour, even when it only zeroes a channel, which
+  // the feedback watcher cannot tell apart from an off sequence.
+  if (!failed) rememberColor(values)
+  else if (channelSet().pendingTarget === values) setPendingTarget(null)
+}
+
+async function runSwitchSequence(on: boolean, seq: number) {
+  if (!isCurrentAction(seq)) return
+  let values: number[]
+  if (on) {
+    offPending = false
+    const wheel = [...hsvToRgb(hue.value, sat.value, 100), 0]
+    values = lastColor.value ?? channels.value.map(c => wheel[c.index])
+    setPendingTarget(values)
+  } else {
+    // While a colour is still being acknowledged, the channels show a mix on the way to
+    // it, not the user's colour: the accepted colour is already remembered.
+    if (!offPending && !channelSet().pendingTarget) rememberColor(channelValues.value.map(v => v ?? 0))
+    offPending = true
+    setPendingTarget(null)
+    values = channels.value.map(() => 0)
+  }
+  let failed = false
+  // One after another: DALI gateways handle consecutive telegrams more reliably than a burst.
+  for (const [i, c] of channels.value.entries()) {
+    if (!await write(c.id, values[i])) failed = true
+    if (!isCurrentAction(seq)) return
+  }
+  await write(dpSwitch.value, on)
+  // A rejected channel write leaves the light where the channels say it is: drop the
+  // optimistic state so the indication follows them and the user can try again.
+  if (failed && isCurrentAction(seq)) {
+    isOnOpt.value = null
+    if (channelSet().pendingTarget === values) setPendingTarget(null)
+  }
+}
+
+// ── Switch ────────────────────────────────────────────────────────────────────
+const isOnStore = computed(() => channelSwitching.value
+  ? channelsOn.value
+  : getBool(dpSwitchStatus.value ?? dpSwitch.value))
+const isOnOpt   = ref<boolean | null>(null)
+watch(isOnStore, () => { isOnOpt.value = null })
+const isOn = computed(() => isOnOpt.value ?? isOnStore.value ?? false)
+const canToggle = computed(() => channelSwitching.value
+  ? Boolean(dpR.value && dpG.value && dpB.value)
+  : Boolean(dpSwitch.value))
+
+async function toggleSwitch() {
+  if (props.editorMode || props.readonly) return
+  const next = !isOn.value
+  isOnOpt.value = next
+  if (channelSwitching.value) {
+    await switchChannels(next)
+    return
+  }
+  await write(dpSwitch.value, next)
+}
 
 // Current display color (for lamp icon tint)
 const currentRgb = computed(() => hsvToRgb(hue.value, sat.value, 100))
@@ -311,6 +494,14 @@ async function onWheelPointerUp(e: PointerEvent) {
   if (hs) { hue.value = hs.h; sat.value = hs.s }
   // Send current color to KNX (V=100; brightness controlled separately via dp_dim)
   const [r, g, b] = hsvToRgb(hue.value, sat.value, 100)
+  // A colour write switches a channel-switched light on (the gateway does the same).
+  if (channelSwitching.value) {
+    isOnOpt.value = true
+    offPending = false
+    // Behind a switch sequence still writing, so its zeros cannot override this colour.
+    await enqueueChannelSequence(seq => runChannelWrites(new Map([[0, r], [1, g], [2, b]]), seq))
+    return
+  }
   await Promise.all([
     write(dpR.value, r),
     write(dpG.value, g),
@@ -375,7 +566,7 @@ onUnmounted(() => {
       <button
         class="relative w-12 h-6 rounded-full transition-colors duration-200 focus:outline-none"
         :class="isOn ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'"
-        :disabled="editorMode || readonly || !dpSwitch"
+        :disabled="editorMode || readonly || !canToggle"
         @click="toggleSwitch"
       >
         <span
@@ -384,7 +575,7 @@ onUnmounted(() => {
         />
       </button>
       <span v-if="showStateText" class="text-xs font-medium" :class="isOn ? 'text-blue-500' : 'text-gray-400'">
-        {{ isOn ? 'EIN' : 'AUS' }}
+        {{ isOn ? t('widgets.licht.stateOn') : t('widgets.licht.stateOff') }}
       </span>
     </div>
 
@@ -409,7 +600,7 @@ onUnmounted(() => {
         <button
           class="relative w-10 h-5 rounded-full transition-colors duration-200 focus:outline-none shrink-0"
           :class="isOn ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'"
-          :disabled="editorMode || readonly || !dpSwitch"
+          :disabled="editorMode || readonly || !canToggle"
           @click="toggleSwitch"
         >
           <span
@@ -418,7 +609,7 @@ onUnmounted(() => {
           />
         </button>
         <span v-if="showStateText" class="text-xs font-medium" :class="isOn ? 'text-blue-500' : 'text-gray-400'">
-          {{ isOn ? 'EIN' : 'AUS' }}
+          {{ isOn ? t('widgets.licht.stateOn') : t('widgets.licht.stateOff') }}
         </span>
       </div>
 
@@ -479,7 +670,7 @@ onUnmounted(() => {
       <!-- White slider (RGBW) -->
       <div v-if="hasWhite" class="shrink-0">
         <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mb-1">
-          <span>Weiss</span>
+          <span>{{ t('widgets.licht.whiteShort') }}</span>
           <span class="tabular-nums">{{ Math.round(shownW) }}</span>
         </div>
         <input
