@@ -20,6 +20,7 @@ import {
   parseBackgroundPresentation,
 } from '@/utils/backgroundPresentation'
 import type { WidgetInstance } from '@/types'
+import { widgetPathProps } from '@/widgets/widgetPath'
 import { isEmbedded } from '@/utils/embed'
 
 // Alle Widgets registrieren (self-registering via import)
@@ -86,6 +87,13 @@ const widgetPageContext = computed(() => {
     sessionToken: getSessionToken(definingId) ?? undefined,
   }
 })
+
+// Kamera und Grundriss (mit Kamera-Mini-Widgets) nennen dem Proxy zusätzlich
+// ihre Widget-ID, damit er bei gleicher URL die richtige Konfiguration nimmt (#1504).
+function pageContextFor(w: WidgetInstance) {
+  if (!['Kamera', 'Grundriss', 'Chart', 'ValueDisplay'].includes(w.type)) return {}
+  return { ...widgetPageContext.value, ...widgetPathProps(w.type, w.id) }
+}
 
 // Haupt-Datenpunkt-IDs
 const datapointIds = computed(() =>
@@ -399,7 +407,7 @@ function widgetChrome(w: WidgetInstance): string {
             :editor-mode="false"
             :readonly="isReadOnly"
             :h="w.h"
-            v-bind="['Kamera', 'Grundriss', 'Chart', 'ValueDisplay'].includes(w.type) ? widgetPageContext : {}"
+            v-bind="pageContextFor(w)"
           />
           <MissingWidget v-else :widget-type="w.type" />
         </div>
