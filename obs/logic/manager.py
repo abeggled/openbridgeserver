@@ -218,6 +218,10 @@ def _copy_graph_worker_state(state: dict[str, Any]) -> tuple[dict[str, Any], dic
     return base, _safe_deepcopy_state(base)
 
 
+# The largest magnitude up to which a float represents every integer exactly (#1551).
+_MAX_SAFE_FLOAT_INTEGER = 2**53 - 1
+
+
 def _same_value(a: Any, b: Any) -> bool:
     """Equal and of the same type — so True is not taken for an already written 1."""
     return type(a) is type(b) and a == b
@@ -3753,6 +3757,9 @@ class LogicManager:
                     write_val = node_out.get("_write_value")
                     if not w_dp or write_val is None:
                         continue
+                    # Downstream reads see what the publish below writes: the value
+                    # fitted to the target object's type (e.g. 42.0 → 42, #1551).
+                    write_val = self._value_for_target(w_dp, write_val)
                     # A value the write-side filters would suppress is never
                     # actually written — it must not seed downstream reads.
                     if not self._write_filters_allow(wnode.data, graph_state.get(wnode.id, {}), write_val, now):
@@ -3760,7 +3767,8 @@ class LogicManager:
                     for rnode in flow.nodes:
                         if rnode.type != "datapoint_read" or rnode.data.get("datapoint_id") != w_dp:
                             continue
-                        if seeds.get(rnode.id, {}).get("value") != write_val:
+                        # By type as well: a stale float seed 42.0 equals the written int 42.
+                        if not _same_value(seeds.get(rnode.id, {}).get("value"), write_val):
                             seeds[rnode.id] = {"value": write_val, "changed": False}
                             unseeded.discard(rnode.id)
                             settled = False
@@ -8916,6 +8924,10 @@ class LogicManager:
           (#1551). Arithmetic and constants deliver ``42`` as ``42.0``. A
           fractional value stays as it is and is refused like in the REST API;
           a transformation such as ``round(x)`` makes it an int explicitly.
+          Beyond ±(2**53 - 1) a float no longer holds every integer exactly:
+          ``9007199254740993`` arrives as ``9007199254740992.0``. Such a value
+          is not converted either, so no other integer than the intended one
+          reaches the bindings.
 
         A malformed id (persisted ``node.data`` is not schema-checked) is left to
         the per-write error handling, so later Write Objects still run.
@@ -8929,7 +8941,7 @@ class LogicManager:
         data_type = getattr(dp, "data_type", None)
         if data_type == "STRING" and isinstance(value, list | dict):
             return json.dumps(value, ensure_ascii=False, default=str)
-        if data_type == "INTEGER" and isinstance(value, float) and value.is_integer():
+        if data_type == "INTEGER" and isinstance(value, float) and value.is_integer() and abs(value) <= _MAX_SAFE_FLOAT_INTEGER:
             return int(value)
         return value
 

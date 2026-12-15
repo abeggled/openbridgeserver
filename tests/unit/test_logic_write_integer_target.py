@@ -153,3 +153,72 @@ def test_non_float_value_to_integer_object_is_unchanged():
     rows = [1, 2]
 
     assert mgr._value_for_target(str(dst), rows) is rows
+
+
+def _init_chain_flow(src: uuid.UUID, intermediate: uuid.UUID, dst: uuid.UUID) -> FlowData:
+    """Read src → Write intermediate; Read intermediate → String Concat → Write dst."""
+    nodes = [
+        ("source", "datapoint_read", {"datapoint_id": str(src)}),
+        ("write_int", "datapoint_write", {"datapoint_id": str(intermediate)}),
+        ("read_int", "datapoint_read", {"datapoint_id": str(intermediate)}),
+        ("text", "string_concat", {}),
+        ("output", "datapoint_write", {"datapoint_id": str(dst)}),
+    ]
+    edges = [
+        ("source", "value", "write_int", "value"),
+        ("read_int", "value", "text", "in_1"),
+        ("text", "result", "output", "value"),
+    ]
+    return FlowData.model_validate(
+        {
+            "nodes": [{"id": node, "type": kind, "position": {"x": 0, "y": 0}, "data": data} for node, kind, data in nodes],
+            "edges": [
+                {"id": str(i), "source": start, "sourceHandle": out, "target": end, "targetHandle": inp}
+                for i, (start, out, end, inp) in enumerate(edges)
+            ],
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("src_value", "stored_intermediate"),
+    [(42.0, 7), (42, 42.0)],
+    ids=["float-source", "stale-float-seed"],
+)
+async def test_initialization_reads_the_converted_integer_in_the_same_graph(src_value, stored_intermediate):
+    """Review on PR #1553: a Read Object of the written object sees the int, not the float."""
+    src, intermediate, dst = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    mgr = _manager(
+        {src: "FLOAT", intermediate: "INTEGER", dst: "STRING"},
+        values={src: src_value, intermediate: stored_intermediate},
+    )
+    mgr._graphs = {"g": ("init-chain", True, _init_chain_flow(src, intermediate, dst))}
+
+    await mgr.initialize_graph("g")
+
+    written = {call.args[0].datapoint_id: call.args[0].value for call in mgr._event_bus.publish.await_args_list}
+    assert type(written[intermediate]) is int
+    assert written[intermediate] == 42
+    assert written[dst] == "42"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("const", ["9007199254740993", "-9007199254740993", "9007199254740992"])
+async def test_large_decimal_constant_does_not_write_the_wrong_integer(const):
+    """Review on PR #1553: beyond 2**53 a float may already be another integer."""
+    event = await _run_const("INTEGER", const)
+
+    assert type(event.value) is float
+    write_bindings, router_registry = await _route(event, "INTEGER")
+    write_bindings.assert_not_awaited()
+    router_registry.report_type_mismatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("const, expected", [("9007199254740991", 2**53 - 1), ("-9007199254740991", -(2**53 - 1))])
+async def test_largest_safe_integer_is_still_written_exactly(const, expected):
+    event = await _run_const("INTEGER", const)
+
+    assert type(event.value) is int
+    assert event.value == expected
