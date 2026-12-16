@@ -76,6 +76,7 @@ async function mountSettingsView(user = { id: 'u1', username: 'admin', is_admin:
         HierarchyManager: true,
         VisuDevicesPanel: { template: '<div data-testid="visu-devices-panel-stub" />' },
         VisuAlarmsPanel: { template: '<div data-testid="visu-alarms-panel-stub" />' },
+        TelemetrySettingsPanel: { template: '<div data-testid="telemetry-panel-stub" />' },
         Modal: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /><slot name="footer" /></div>' },
         ConfirmDialog: true,
         IconPicker: true,
@@ -146,5 +147,19 @@ describe('SettingsView — Visu alarms tab', () => {
     await alarmsTab(demo).trigger('click')
     await flushPromises()
     expect(demo.get('[data-testid="visualarms-tab"]').classes()).toContain('pointer-events-none')
+  })
+})
+
+describe('SettingsView — usage statistics tab (#1238)', () => {
+  const telemetryTab = (wrapper) => wrapper.findAll('button').find(button => button.text() === 'Nutzungsstatistik')
+
+  it('opens the panel for admins and stays hidden from everyone else', async () => {
+    const wrapper = await mountSettingsView()
+    expect(wrapper.find('[data-testid="telemetry-panel-stub"]').exists()).toBe(false)
+    await telemetryTab(wrapper).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="telemetry-tab"]').find('[data-testid="telemetry-panel-stub"]').exists()).toBe(true)
+
+    expect(telemetryTab(await mountSettingsView({ id: 'u3', username: 'demo', is_admin: false }))).toBeUndefined()
   })
 })

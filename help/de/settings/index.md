@@ -18,6 +18,7 @@ Administratoren.
 | [Sicherheit](./security) | Sicherheitsprüfung und sicherheitsrelevante Ereignisse |
 | [Support](./support) | Diagnosepaket, Debug-Modus und Fernwartungs-Zugang |
 | [Updates](./updates) | Update-Kanal, Update-Prüfung, Release Notes und Systemdatenpunkte |
+| [Nutzungsstatistik](./telemetry) | Anonyme Nutzungsstatistik: Zustimmung, Inhalt, Abschalten (nur Administratoren) |
 | [Links](./links) | Eigene Verknüpfungen in der Seitenleiste |
 | [Visu-Geräte](./visu-devices) | Startseite und automatischer Rücksprung je Visu-Gerät |
 | [Visu-Alarme](./visu-alarms) | Meldungen oder Seiten bei Ereignissen in der Visu in den Vordergrund holen |
