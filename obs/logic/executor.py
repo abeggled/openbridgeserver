@@ -1687,7 +1687,8 @@ class GraphExecutor:
         if dtype == "bool":
             return self._to_bool(value)
         if dtype == "number":
-            return self._to_num(value)
+            # A NotWholeFloat already is a number; _to_num would drop its marker (#1551).
+            return value if isinstance(value, NotWholeFloat) else self._to_num(value)
         if dtype == "string":
             return "" if value is None else str(value)
         return value

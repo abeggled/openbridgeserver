@@ -377,3 +377,82 @@ async def test_formula_on_a_plain_value_still_converts_it_to_a_number():
     writer, _ = await _route(event, "INTEGER")
     writer.assert_awaited_once()
     assert writer.await_args.args[1] == 42
+
+
+# ---------------------------------------------------------------------------
+# The NotWholeFloat marker through a Memory block and its persisted state
+# ---------------------------------------------------------------------------
+
+
+def _memory_flow(dst: uuid.UUID, const: str, data_type: str) -> FlowData:
+    payload = _const_write_flow(dst, const).model_dump()
+    payload["nodes"].append({"id": "m", "type": "memory", "position": {"x": 0, "y": 0}, "data": {"data_type": data_type, "persist_state": True}})
+    payload["edges"] = [
+        {"id": "in", "source": "c", "sourceHandle": "value", "target": "m", "targetHandle": "in"},
+        {"id": "out", "source": "m", "sourceHandle": "out", "target": "w", "targetHandle": "value"},
+    ]
+    return FlowData.model_validate(payload)
+
+
+async def _run_memory(const: str, data_type: str, restart: bool):
+    dst = uuid.uuid4()
+    flow = _memory_flow(dst, const, data_type)
+    manager = _manager({dst: "INTEGER"})
+    manager._graphs["g"] = ("memory", True, flow)
+    await manager.execute_graph("g")
+    if restart:
+        snapshot = next(call.args[1][0] for call in reversed(manager._db.execute_and_commit.await_args_list) if "SET node_state" in call.args[0])
+        manager = _manager({dst: "INTEGER"})
+        manager._db.fetchall = AsyncMock(
+            return_value=[{"id": "g", "name": "memory", "enabled": True, "flow_data": flow.model_dump_json(), "node_state": snapshot}]
+        )
+        await manager._load_graphs()
+    manager._event_bus.publish.reset_mock()
+    await manager.execute_graph("g")
+    return manager._event_bus.publish.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("data_type", "restart"), [("number", False), ("auto", True), ("number", True)])
+async def test_memory_keeps_the_not_whole_marker(data_type, restart):
+    """Review on PR #1553: Festwert abc → Memory → INTEGER object writes nothing, also after a restart."""
+    event = await _run_memory("abc", data_type, restart)
+
+    writer, router_registry = await _route(event, "INTEGER")
+    writer.assert_not_awaited()
+    router_registry.report_type_mismatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("data_type", "restart"), [("number", False), ("auto", True)])
+async def test_memory_still_writes_a_valid_zero_festwert(data_type, restart):
+    event = await _run_memory("0", data_type, restart)
+
+    writer, _ = await _route(event, "INTEGER")
+    writer.assert_awaited_once()
+    assert writer.await_args.args[1] == 0
+    assert type(writer.await_args.args[1]) is int
+
+
+def test_persisted_state_round_trips_the_not_whole_marker():
+    import json
+
+    from obs.logic.manager import _decode_persisted_value, _escape_persist_collision, _persist_default
+
+    state = {"value": NotWholeFloat(1.0), "nested": [NotWholeFloat(0.0), 2.0]}
+
+    decoded = _decode_persisted_value(json.loads(json.dumps(_escape_persist_collision(state), default=_persist_default)))
+
+    assert decoded == {"value": 1.0, "nested": [0.0, 2.0]}
+    assert isinstance(decoded["value"], NotWholeFloat)
+    assert isinstance(decoded["nested"][0], NotWholeFloat)
+    assert type(decoded["nested"][1]) is float
+
+
+@pytest.mark.parametrize("value", ["1", True, None])
+def test_malformed_not_whole_float_tag_is_kept_as_it_is(value):
+    from obs.logic.manager import _PERSIST_TYPE_TAG, _decode_persisted_value
+
+    tag = {_PERSIST_TYPE_TAG: "not_whole_float", "value": value}
+
+    assert _decode_persisted_value(tag) == tag

@@ -436,6 +436,10 @@ _PERSIST_ISOFORMAT_TYPES: dict[str, Callable[[str], Any]] = {
 # _decode_persisted_value can always tell a generated type tag apart from
 # arbitrary application data, however deeply nested.
 _PERSIST_ESCAPED_TAG = "escaped"
+# A NotWholeFloat (#1551) a stateful node holds, e.g. a Memory storing an
+# unparsable Festwert's 0.0. Restored as a plain float, it would be written to an
+# INTEGER object as a whole number after a restart.
+_NOT_WHOLE_FLOAT_TAG = "not_whole_float"
 
 # Bumped whenever the node_state envelope/tagging format changes. Only a
 # row saved *under* this exact version is guaranteed to have every
@@ -542,6 +546,11 @@ def _escape_persist_collision(v: Any) -> Any:
     while work:
         operation, current = work.pop()
         if operation == "visit":
+            if isinstance(current, NotWholeFloat):
+                # json.dumps writes a float subclass as a plain number without
+                # calling default=, so the marker is tagged here (#1551).
+                results.append({_PERSIST_TYPE_TAG: _NOT_WHOLE_FLOAT_TAG, "value": float(current)})
+                continue
             if isinstance(current, _OpaqueRecoveredStr):
                 tag = {_PERSIST_TYPE_TAG: "opaque_str", "value": str(current)}
                 if current.type_name:
@@ -642,6 +651,9 @@ def _decode_persisted_value_recursive(v: Any) -> Any:
                 return Decimal(v.get("value", ""))
             except (InvalidOperation, TypeError):
                 return v
+        if tag == _NOT_WHOLE_FLOAT_TAG:
+            value = v.get("value")
+            return NotWholeFloat(value) if isinstance(value, int | float) and not isinstance(value, bool) else v
         if tag == "opaque_str":
             # _persist_default's catch-all for a type it doesn't otherwise
             # recognize — the original type can't be reconstructed, only its
@@ -723,7 +735,7 @@ def _decode_persisted_value(v: Any) -> Any:
                 continue
 
             tag = current.get(_PERSIST_TYPE_TAG)
-            if tag in {"bytes", "decimal", "opaque_str", *tuple(_PERSIST_ISOFORMAT_TYPES)}:
+            if tag in {"bytes", "decimal", "opaque_str", _NOT_WHOLE_FLOAT_TAG, *tuple(_PERSIST_ISOFORMAT_TYPES)}:
                 results.append(_decode_persisted_value_recursive(current))
                 continue
             if tag == _PERSIST_ESCAPED_TAG:
