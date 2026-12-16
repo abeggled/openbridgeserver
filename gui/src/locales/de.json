@@ -1422,7 +1422,8 @@
       "connectFailed": "Verbindungsversuch fehlgeschlagen",
       "modbusTlsConfigError": "TLS-Konfiguration ungültig: {error}",
       "modbusTlsCertificateRejected": "TLS-Zertifikat von {host}:{port} abgelehnt: {reason}",
-      "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}"
+      "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}",
+      "modbusTlsNoResponse": "TLS-Verbindung zu {host}:{port} aufgebaut, aber keine Modbus-Antwort: {reason}. Verlangt der Server ein Clientzertifikat, Zertifikat, Schlüssel und CA prüfen."
     },
     "allowlist": {
       "bindingLabel": "Erlaubte Netze (CIDR)",

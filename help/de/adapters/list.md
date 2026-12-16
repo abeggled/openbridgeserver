@@ -540,7 +540,10 @@ Einschränkung bei mTLS: Lehnt ein Server mit TLS 1.3 das Clientzertifikat ab (f
 oder von einer unbekannten CA), erfährt OBS das erst nach dem Verbindungsaufbau und ohne Grund.
 Der Status wechselt dann zwischen *Verbunden* und einem allgemeinen Verbindungsfehler, die Werte
 haben Qualität *bad*. In diesem Fall Clientzertifikat, Schlüssel und die beim Server hinterlegte
-CA prüfen. Der Knopf **Verbindung testen** zeigt dagegen die übrigen TLS-Fehler mit Ursache an.
+CA prüfen. Der Knopf **Verbindung testen** zeigt die übrigen TLS-Fehler mit Ursache an. Bei TLS
+meldet er Erfolg erst, wenn der Server auf eine Modbus-Leseanfrage geantwortet hat (Holding-Register
+0, Unit-ID 1; auch eine Modbus-Fehlerantwort zählt). Lehnt der Server das Clientzertifikat ab,
+meldet der Test *TLS-Verbindung aufgebaut, aber keine Modbus-Antwort*.
 
 ## Modbus: Textregister {#adapters-modbus-string}
 

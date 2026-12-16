@@ -282,6 +282,10 @@ def _mbap_tls_client_class() -> Any:
 # Status codes precise enough to replace the generic result of a connection test.
 _TLS_FAILURE_CODES = frozenset({"modbusTlsConfigError", "modbusTlsCertificateRejected", "modbusTlsHandshakeFailed"})
 
+# Read-only request the connection test sends over TLS (see verify_test_connection).
+_PROBE_ADDRESS = 0
+_PROBE_UNIT_ID = 1
+
 
 # ---------------------------------------------------------------------------
 # Adapter
@@ -702,6 +706,69 @@ class ModbusTcpAdapter(AdapterBase):
             await self._write_register(bc, value)
         except Exception:
             logger.exception("Modbus TCP write failed for binding %s", binding.id)
+
+    async def verify_test_connection(self) -> tuple[str, str, dict] | None:
+        """Connection test only: confirm that a TLS server really answers Modbus.
+
+        With TLS 1.3 the client completes its handshake before the server checks the
+        client certificate, so a missing or rejected certificate only shows as a
+        closed session afterwards — ``connected`` alone would report success. A read
+        of one holding register proves the session; any answer counts, a Modbus
+        exception response included. Returns ``(detail, code, params)`` on failure,
+        ``None`` on success. Plain Modbus TCP keeps the plain connect check.
+        """
+        if self._sslctx is None:
+            return None
+        reason = None
+        try:
+            async with self._modbus_io_context() as client:
+                if client is None:
+                    reason = "connection closed"
+                else:
+                    await self._probe_request(client)
+        except Exception as exc:  # noqa: BLE001 -- any failure means the server did not answer; reported as the test result
+            reason = str(exc) or type(exc).__name__
+        if reason is None:
+            return None
+        host, port = self._adp_cfg.host, self._adp_cfg.port
+        logger.warning("Modbus TCP: TLS session to %s:%s did not answer a Modbus request: %s", host, port, reason)
+        return (
+            f"TLS connection to {host}:{port} established, but no Modbus response: {reason}",
+            "modbusTlsNoResponse",
+            {"host": host, "port": port, "reason": reason},
+        )
+
+    async def _probe_request(self, client: Any) -> None:
+        """Send the probe read; fail as soon as the server closes the session.
+
+        pymodbus reconnects on its own and would retry the request until every
+        timeout ran out, although the server's EOF arrives at once.
+        """
+        ctx = getattr(client, "ctx", None)
+        original = getattr(ctx, "callback_disconnected", None)
+        lost = asyncio.Event()
+        if original is not None:
+
+            def _disconnected(exc: Exception | None) -> None:
+                lost.set()
+                original(exc)
+
+            ctx.callback_disconnected = _disconnected
+        request = asyncio.ensure_future(self._modbus_call(client.read_holding_registers, _PROBE_ADDRESS, 1, unit_id=_PROBE_UNIT_ID))
+        watcher = asyncio.ensure_future(lost.wait())
+        try:
+            await asyncio.wait({request, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            watcher.cancel()
+            if original is not None:
+                ctx.callback_disconnected = original
+        if request.done():
+            request.result()  # raises the request's own error
+            return
+        request.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await request
+        raise ConnectionError("server closed the connection")
 
     # ------------------------------------------------------------------
     # Low-level Modbus operations

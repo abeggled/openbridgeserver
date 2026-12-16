@@ -176,6 +176,23 @@ def _connect_failed_result(test_instance: Any) -> TestResult:
     return TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed")
 
 
+async def _test_connection_failure(test_instance: Any) -> TestResult | None:
+    """Failure of a test connection, read before disconnect(); None when it works.
+
+    ``connected`` alone can be too optimistic: an adapter may define
+    ``verify_test_connection()`` to prove the session, e.g. Modbus over TLS 1.3, where a
+    server rejects the client certificate only after the handshake (issue #1448).
+    """
+    if not test_instance.connected:
+        return _connect_failed_result(test_instance)
+    verify = getattr(test_instance, "verify_test_connection", None)
+    problem = await verify() if verify is not None else None
+    if problem is None:
+        return None
+    detail, code, params = problem
+    return TestResult(success=False, detail=detail, detail_code=code, detail_params=params)
+
+
 def _bulk_summary(request: Request | None, *, count: int, payload: Any, error_count: int | None = None) -> None:
     if request is not None:
         set_contract_audit_summary(request, resource_count=count, payload=payload)
@@ -861,10 +878,9 @@ async def test_instance(
             if _connect_failed_result(test_instance).detail_code != "connectFailed":
                 break  # the adapter already reported a definitive cause (e.g. TLS config)
             await asyncio.sleep(0.1)
-        connected = test_instance.connected
-        failure = None if connected else _connect_failed_result(test_instance)
+        failure = await _test_connection_failure(test_instance)
         await test_instance.disconnect()
-        if connected:
+        if failure is None:
             return TestResult(
                 success=True,
                 detail=f"Verbindung zu {row['adapter_type']} erfolgreich",
@@ -2546,10 +2562,9 @@ async def test_adapter(
             if _connect_failed_result(test_instance).detail_code != "connectFailed":
                 break  # the adapter already reported a definitive cause (e.g. TLS config)
             await asyncio.sleep(0.1)
-        connected = test_instance.connected
-        failure = None if connected else _connect_failed_result(test_instance)
+        failure = await _test_connection_failure(test_instance)
         await test_instance.disconnect()
-        if connected:
+        if failure is None:
             return TestResult(
                 success=True,
                 detail=f"Verbindung zu {adapter_type} erfolgreich",

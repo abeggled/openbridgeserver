@@ -707,3 +707,41 @@ async def test_instance_test_plain_modbus_connect_failure_keeps_the_generic_code
     )
 
     assert resp.json()["detail_code"] == "connectFailed"
+
+
+# Modbus over TLS 1.3 (#1448): a server that demands a client certificate only rejects
+# it after the client finished its handshake, so `connected` alone reported success.
+from tests.adapters.test_modbus_tcp_tls import pki  # noqa: F401  (module-scoped TLS fixture)
+
+
+@pytest.mark.parametrize("stored_instance", [False, True])
+@pytest.mark.parametrize("with_identity", [False, True])
+async def test_tls13_connection_test_checks_mutual_authentication(client, auth_headers, monkeypatch, pki, stored_instance, with_identity):  # noqa: F811
+    import ssl
+
+    from tests.adapters import test_modbus_tcp_tls as tls
+
+    original = tls._server_context
+
+    def tls13_context(*args, **kwargs):
+        context = original(*args, **kwargs)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        return context
+
+    monkeypatch.setattr(tls, "_server_context", tls13_context)
+    if stored_instance:
+        instance = await _create_instance(client, auth_headers, adapter_type="MODBUS_TCP")
+        url = f"/api/v1/adapters/instances/{instance['id']}/test"
+    else:
+        url = "/api/v1/adapters/MODBUS_TCP/test"
+
+    async with tls._tls_server(pki.server, client_ca=pki.ca) as (port, _):
+        config = {"host": "127.0.0.1", "port": port, "timeout": 2.0, "tls": True, "tls_ca_file": pki.ca}
+        if with_identity:
+            config["tls_client_cert_file"] = pki.client_combined
+        response = await client.post(url, json={"config": config}, headers=auth_headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["success"] is with_identity, response.text
+    assert body["detail_code"] == ("connectOk" if with_identity else "modbusTlsNoResponse")

@@ -510,8 +510,10 @@ Limitation with mTLS: if a server using TLS 1.3 rejects the client certificate (
 or from an unknown CA), OBS only learns about it after the connection is set up, and without a
 reason. The status then alternates between *Connected* and a generic connection error, and the
 values have quality *bad*. In that case check the client certificate, the key and the CA
-configured on the server. **Test connection**, in contrast, shows the other TLS errors with
-their cause.
+configured on the server. **Test connection** shows the other TLS errors with their cause. With
+TLS it reports success only once the server has answered a Modbus read request (holding register
+0, unit ID 1; a Modbus exception response counts too). If the server rejects the client
+certificate, the test reports *TLS connection established, but no Modbus response*.
 
 ## Modbus: text registers {#adapters-modbus-string}
 

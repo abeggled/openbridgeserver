@@ -1422,7 +1422,8 @@
       "connectFailed": "Connection attempt failed",
       "modbusTlsConfigError": "Invalid TLS configuration: {error}",
       "modbusTlsCertificateRejected": "TLS certificate of {host}:{port} rejected: {reason}",
-      "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}"
+      "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}",
+      "modbusTlsNoResponse": "TLS connection to {host}:{port} established, but no Modbus response: {reason}. If the server requires a client certificate, check the certificate, key and CA."
     },
     "allowlist": {
       "bindingLabel": "Allowed networks (CIDR)",
