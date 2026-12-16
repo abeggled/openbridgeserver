@@ -105,7 +105,7 @@ async def test_list_to_unknown_datapoint_is_unchanged():
 def test_invalid_datapoint_id_leaves_value_unchanged(bad_id):
     mgr = _manager({})
 
-    assert mgr._serialize_structured_for_target(bad_id, _ROWS) is _ROWS
+    assert mgr._value_for_target(bad_id, _ROWS) is _ROWS
     mgr._registry.get.assert_not_called()
 
 
