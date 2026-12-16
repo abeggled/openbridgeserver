@@ -917,3 +917,54 @@ class TestConnectionLoop:
 
         assert client.subscribe.await_count == 2
         mock_aiomqtt.Client.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# _on_message — own MQTT alias (#1556)
+# ---------------------------------------------------------------------------
+
+
+class TestOnMessageOwnAlias:
+    """A binding reading its own DataPoint's alias would loop OBS's publications back."""
+
+    @staticmethod
+    def _registry(binding, alias):
+        from types import SimpleNamespace
+
+        points = {binding.datapoint_id: SimpleNamespace(mqtt_alias=alias)}
+        return SimpleNamespace(get=points.get)
+
+    @pytest.mark.asyncio
+    async def test_message_on_own_alias_is_skipped(self, adapter, mock_bus):
+        binding = _add_binding(adapter, "test/status")
+        with mock.patch("obs.core.registry.get_registry", return_value=self._registry(binding, "test/status")):
+            await adapter._on_message("test/status", b'{"v": "online", "q": "good"}')
+
+        mock_bus.publish.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("alias", ["test/other", None])
+    async def test_message_on_another_topic_than_the_alias_is_delivered(self, adapter, mock_bus, alias):
+        binding = _add_binding(adapter, "test/status")
+        with mock.patch("obs.core.registry.get_registry", return_value=self._registry(binding, alias)):
+            await adapter._on_message("test/status", b"online")
+
+        assert mock_bus.publish.call_args[0][0].value == "online"
+
+    @pytest.mark.asyncio
+    async def test_binding_of_an_unknown_datapoint_is_delivered(self, adapter, mock_bus):
+        from types import SimpleNamespace
+
+        _add_binding(adapter, "test/status")
+        with mock.patch("obs.core.registry.get_registry", return_value=SimpleNamespace(get=lambda _id: None)):
+            await adapter._on_message("test/status", b"online")
+
+        mock_bus.publish.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_without_registry_the_message_is_delivered(self, adapter, mock_bus):
+        _add_binding(adapter, "test/status")
+        with mock.patch("obs.core.registry.get_registry", side_effect=RuntimeError("not initialized")):
+            await adapter._on_message("test/status", b"online")
+
+        mock_bus.publish.assert_called_once()

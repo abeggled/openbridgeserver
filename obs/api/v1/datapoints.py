@@ -35,9 +35,11 @@ from obs.api.authz_service import (
 from obs.api.capabilities import ConfigCapability, audit_config_capability_use, require_config_capability
 from obs.api.v1.application_audit import audit_application_contract, write_application_success
 from obs.api.v1.datapoint_config import collect_datapoint_ids_from_config
+from obs.api.v1.mqtt_alias import conflict_error, find_binding_reading_alias
 from obs.api.v1.services.knx_traceability import KnxDatapointContextOut, build_datapoint_knx_context
 from obs.api.v1.sessions import validate_session
 from obs.core.event_bus import DataValueEvent, get_event_bus
+from obs.core.json import exceeds_nesting
 from obs.core.registry import _row_to_datapoint, get_registry
 from obs.core.system_datapoints import is_system_datapoint
 from obs.db.database import Database, get_db
@@ -127,6 +129,9 @@ class DataPointOut(BaseModel):
     def _serialize_value(self, v: Any) -> Any:
         if isinstance(v, (bytes, bytearray)):
             return v.hex()
+        if exceeds_nesting(v):
+            # Not serializable; the DataPoint must stay editable to repair it (#1556).
+            return None
         return v
 
 
@@ -144,6 +149,10 @@ class ValueOut(BaseModel):
     unit: str | None
     quality: str
     ts: str | None
+
+    @field_serializer("value")
+    def _serialize_value(self, v: Any) -> Any:
+        return None if exceeds_nesting(v) else v
 
 
 class WriteValueIn(BaseModel):
@@ -191,6 +200,13 @@ def _enrich(dp: Any) -> DataPointOut:
         quality=state.quality if state else None,
         diagnostics=list(state.diagnostics.values()) if state else [],
     )
+
+
+async def _reject_alias_read_by_binding(db: Database, alias: str) -> None:
+    """422 when an MQTT binding reads the alias OBS publishes to (#1556)."""
+    conflict = await find_binding_reading_alias(db, get_registry(), alias)
+    if conflict is not None:
+        raise conflict_error(conflict)
 
 
 _SYSTEM_DATAPOINT_DETAIL = "System DataPoint is read-only"
@@ -385,6 +401,8 @@ async def create_datapoint(
             f"Unknown data_type '{body.data_type}'. Available: {DataTypeRegistry.names()}",
         )
     reg = get_registry()
+    if body.mqtt_alias:
+        await _reject_alias_read_by_binding(get_db(), body.mqtt_alias)
     dp = await reg.create(body)
     if request is not None:
         set_contract_audit_resource_id(request, dp.id)
@@ -684,6 +702,9 @@ async def update_datapoint(
                     status.HTTP_422_UNPROCESSABLE_CONTENT,
                     f"Unknown data_type '{body.data_type}'",
                 )
+
+        if body.mqtt_alias and body.mqtt_alias != current_dp.mqtt_alias:
+            await _reject_alias_read_by_binding(db, body.mqtt_alias)
 
         coerced: Any = None
         quality: str | None = None

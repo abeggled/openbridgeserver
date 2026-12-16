@@ -840,6 +840,20 @@ describe('BindingForm — submit error', () => {
     w.unmount()
   })
 
+  it('explains a topic that reads an MQTT alias (#1556)', async () => {
+    createBinding.mockRejectedValue({
+      response: { status: 422, data: { detail: {
+        code: 'mqttAliasReadTopic', alias: 'test/status', topic: 'test/#', datapoint_id: 'dp-2', datapoint_name: 'Status', message: 'x',
+      } } },
+    })
+    const w = await mountForm()
+    await selectInstance(w, 'mqtt-1')
+    await submit(w)
+    expect(w.text()).toContain('Das Topic „test/#“ liest den MQTT-Alias „test/status“ des Datenpunkts „Status“.')
+    expect(w.text()).not.toContain('[object Object]')
+    w.unmount()
+  })
+
   it('shows common saveError when rejection has no detail', async () => {
     createBinding.mockRejectedValue(new Error('network'))
     const w = await mountForm()

@@ -159,7 +159,8 @@
         "time": "Time",
         "radiation": "Radiation",
         "other": "Other"
-      }
+      },
+      "mqttAliasReadTopic": "The MQTT alias “{alias}” is read by an MQTT binding of data point “{datapoint}” with topic “{topic}”. OBS would read its own values back. Please choose another alias."
     },
     "delete": {
       "confirm": "Really delete data point?",
@@ -430,7 +431,8 @@
         "knxGroupAddressMissing": "Please enter a group address, for example {example}.",
         "knxGroupAddressInvalid": "“{value}” is not a valid {field}. An address in this project looks like this: {example}",
         "knxFieldGroupAddress": "group address",
-        "knxFieldStateGroupAddress": "feedback group address"
+        "knxFieldStateGroupAddress": "feedback group address",
+        "mqttAliasReadTopic": "The topic “{topic}” reads the MQTT alias “{alias}” of data point “{datapoint}”. OBS would read its own values back. Please choose another topic or remove the alias."
       },
       "knxSection": "KNX binding",
       "dptLabel": "DPT *",

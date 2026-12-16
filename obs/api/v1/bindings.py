@@ -29,6 +29,7 @@ from obs.api.authz_service import (
     load_role_grants,
     resolve_datapoint_targets,
 )
+from obs.api.v1.mqtt_alias import conflict_error, find_alias_read_by_binding
 from obs.api.v1.redaction import REDACTED
 from obs.core.registry import get_registry
 from obs.core.system_datapoints import is_system_datapoint
@@ -437,6 +438,13 @@ def _normalize_knx_group_addresses(adapter_type: str, config: dict[str, Any]) ->
     return normalized
 
 
+def _reject_binding_reading_alias(adapter_type: str, direction: str, config: Any) -> None:
+    """422 when an MQTT binding would read a DataPoint's MQTT alias (#1556)."""
+    conflict = find_alias_read_by_binding(get_registry(), adapter_type, direction, config)
+    if conflict is not None:
+        raise conflict_error(conflict)
+
+
 def _validate_timer_output_value(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
     """Reject a Zeitschaltuhr switching value that the target DataPoint type cannot hold.
 
@@ -603,6 +611,7 @@ async def create_binding(
     )
     _ensure_system_datapoint_binding_allowed(dp_id, adapter_type, body.direction)
     _validate_timer_output_value(adapter_type, config, dp_id)
+    _reject_binding_reading_alias(adapter_type, body.direction, config)
 
     effective_config = config
     if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -729,6 +738,8 @@ async def update_binding(
     _ensure_system_datapoint_binding_allowed(dp_id, row["adapter_type"], direction)
     if "config" in updates:
         _validate_timer_output_value(row["adapter_type"], config, dp_id)
+    if "config" in updates or "direction" in updates:
+        _reject_binding_reading_alias(row["adapter_type"], direction, config)
     config_val = json.dumps(config)
 
     if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:

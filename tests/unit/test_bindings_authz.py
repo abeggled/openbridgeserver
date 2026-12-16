@@ -26,6 +26,9 @@ class _RegistryStub:
             return self._dp
         return None
 
+    def all(self):
+        return [self._dp]
+
 
 @pytest.fixture
 async def db() -> Database:

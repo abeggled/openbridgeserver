@@ -81,6 +81,21 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def _reads_own_alias(binding: Any, topic: str) -> bool:
+    """Whether *topic* is the MQTT alias of the binding's own DataPoint (#1556).
+
+    OBS publishes every value change there as an OBS payload; read back, it
+    would come in as a new value and go out again, nested deeper, without end.
+    """
+    from obs.core.registry import get_registry
+
+    try:
+        datapoint = get_registry().get(binding.datapoint_id)
+    except RuntimeError:  # no registry (adapter used on its own)
+        return False
+    return datapoint is not None and getattr(datapoint, "mqtt_alias", None) == topic
+
+
 class MqttAdapterConfig(BaseModel):
     host: str = "localhost"
     port: int = 1883
@@ -392,6 +407,15 @@ class MqttAdapter(AdapterBase):
             auto_value = raw
 
         for binding in entries:
+            if _reads_own_alias(binding, topic):
+                logger.warning(
+                    "MQTT: skipping message on topic=%s for binding %s: it is the MQTT alias of its own DataPoint %s, "
+                    "which OBS publishes to — remove the alias or read another topic",
+                    topic,
+                    binding.id,
+                    binding.datapoint_id,
+                )
+                continue
             pub_value = auto_value
             try:
                 bc = MqttBindingConfig(**binding.config)

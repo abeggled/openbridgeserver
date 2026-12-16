@@ -17,6 +17,26 @@ def json_dumps(value: Any) -> str:
     return json.dumps(value, default=json_default)
 
 
+#: Nesting the API still serializes; Pydantic gives up at about 255 levels (#1556).
+MAX_SERIALIZED_NESTING = 200
+
+
+def exceeds_nesting(value: Any, limit: int = MAX_SERIALIZED_NESTING) -> bool:
+    """Whether lists/dicts in *value* nest deeper than *limit* levels (iterative, cycle-safe)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        item, depth = stack.pop()
+        if not isinstance(item, dict | list | tuple):
+            continue
+        if depth >= limit or id(item) in seen:
+            return True
+        seen.add(id(item))
+        children = item.values() if isinstance(item, dict) else item
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
+
 def jsonable(value: Any) -> Any:
     """Return JSON-compatible runtime values without following cycles."""
     return _jsonable(value, set())

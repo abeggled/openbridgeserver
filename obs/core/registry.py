@@ -129,7 +129,8 @@ class DataPointRegistry:
                 import json as _json
 
                 value = _json.loads(row["value"])
-            except (_json.JSONDecodeError, TypeError):
+            except (_json.JSONDecodeError, TypeError, RecursionError):
+                # RecursionError: a value nested by an MQTT alias loop (#1556).
                 value = row["value"]
             if dp.data_type in {"DATE", "TIME", "DATETIME"}:
                 try:
@@ -140,6 +141,11 @@ class DataPointRegistry:
                         dp.data_type,
                         dp.id,
                     )
+            if not DataTypeRegistry.get(dp.data_type).accepts(value):
+                # Stored before values were type-checked here (#1556); it is not
+                # a value of this object and could not be served by the API.
+                logger.warning("DataPointRegistry: dropped persisted %s value for %s of another type", dp.data_type, dp.id)
+                continue
             state.value = value
             state.quality = "good"
             from datetime import datetime
@@ -388,6 +394,14 @@ class DataPointRegistry:
         dp = self._points.get(event.datapoint_id)
         if dp is None:
             logger.debug("ValueEvent for unknown DataPoint %s — ignored", event.datapoint_id)
+            return
+
+        if event.value is not None and not DataTypeRegistry.get(dp.data_type).accepts(event.value):
+            # The WriteRouter refuses and reports it as a type mismatch; it is not
+            # stored or published either. Published on the MQTT alias, a binding
+            # reading that topic would deliver it back nested one level deeper,
+            # without end (#1556).
+            logger.debug("DataPointRegistry: ignored %s value for %s dp=%s", type(event.value).__name__, dp.data_type, dp.id)
             return
 
         state = self._values[event.datapoint_id]

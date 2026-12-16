@@ -814,3 +814,92 @@ async def test_non_timer_binding_value_is_not_validated(client, auth_headers):
         headers=auth_headers,
     )
     assert resp.status_code == 201, resp.text
+
+
+# ---------------------------------------------------------------------------
+# MQTT alias read by an MQTT binding (issue #1556)
+# ---------------------------------------------------------------------------
+
+
+async def _create_mqtt_instance(client, auth_headers) -> dict:
+    resp = await client.post(
+        "/api/v1/adapters/instances",
+        json={
+            "adapter_type": "MQTT",
+            "name": f"AliasLoop-{uuid.uuid4().hex[:6]}",
+            "config": {"host": "localhost", "port": 1883},
+            "enabled": False,
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _mqtt_binding(client, auth_headers, dp_id, inst_id, topic: str, direction: str = "SOURCE"):
+    return await client.post(
+        f"/api/v1/datapoints/{dp_id}/bindings",
+        json={"adapter_instance_id": inst_id, "direction": direction, "config": {"topic": topic}},
+        headers=auth_headers,
+    )
+
+
+def _assert_alias_conflict(resp, alias: str, topic: str, dp: dict) -> None:
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert detail["code"] == "mqttAliasReadTopic"
+    assert (detail["alias"], detail["topic"], detail["datapoint_id"]) == (alias, topic, dp["id"])
+
+
+async def test_alias_read_by_an_mqtt_binding_is_rejected(client, auth_headers):
+    topic = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+    reader = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_mqtt_instance(client, auth_headers)
+    assert (await _mqtt_binding(client, auth_headers, reader["id"], inst["id"], topic)).status_code == 201
+
+    # Own alias = own read topic: the loop of the issue.
+    own = await client.patch(f"/api/v1/datapoints/{reader['id']}", json={"mqtt_alias": topic}, headers=auth_headers)
+    _assert_alias_conflict(own, topic, topic, reader)
+
+    # Another DataPoint's alias on the read topic overwrites its source.
+    created = await client.post(
+        "/api/v1/datapoints/",
+        json={"name": f"AliasLoop-{uuid.uuid4().hex[:6]}", "data_type": "FLOAT", "mqtt_alias": topic},
+        headers=auth_headers,
+    )
+    _assert_alias_conflict(created, topic, topic, reader)
+
+
+async def test_alias_on_a_free_topic_is_saved_and_kept(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    alias = f"alias-loop/{uuid.uuid4().hex[:8]}/free"
+
+    first = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias}, headers=auth_headers)
+    again = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias, "unit": "x"}, headers=auth_headers)
+
+    assert first.status_code == 200, first.text
+    assert again.status_code == 200, again.text
+    assert again.json()["mqtt_alias"] == alias
+
+
+async def test_mqtt_binding_reading_an_alias_is_rejected(client, auth_headers):
+    base = f"alias-loop/{uuid.uuid4().hex[:8]}"
+    alias = f"{base}/status"
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    assert (await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias}, headers=auth_headers)).status_code == 200
+    inst = await _create_mqtt_instance(client, auth_headers)
+
+    _assert_alias_conflict(await _mqtt_binding(client, auth_headers, dp["id"], inst["id"], f"{base}/#"), alias, f"{base}/#", dp)
+
+    # Writing to the alias topic reads nothing back.
+    dest = await _mqtt_binding(client, auth_headers, dp["id"], inst["id"], alias, direction="DEST")
+    assert dest.status_code == 201, dest.text
+    url = f"/api/v1/datapoints/{dp['id']}/bindings/{dest.json()['id']}"
+    _assert_alias_conflict(await client.patch(url, json={"direction": "BOTH"}, headers=auth_headers), alias, alias, dp)
+
+    source = await _mqtt_binding(client, auth_headers, dp["id"], inst["id"], f"{base}/other")
+    assert source.status_code == 201, source.text
+    url = f"/api/v1/datapoints/{dp['id']}/bindings/{source.json()['id']}"
+    _assert_alias_conflict(await client.patch(url, json={"config": {"topic": alias}}, headers=auth_headers), alias, alias, dp)
+    unrelated = await client.patch(url, json={"enabled": False}, headers=auth_headers)
+    assert unrelated.status_code == 200, unrelated.text
