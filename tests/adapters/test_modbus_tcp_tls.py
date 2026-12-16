@@ -648,7 +648,11 @@ class TestConnectFailedResult:
 
 @contextlib.asynccontextmanager
 async def _unit_server(answers, *, sslctx=None, requests=None):
-    """Minimal MBAP server: ``answers[unit]`` is the reply PDU, "close", or missing = silent."""
+    """Minimal MBAP server: ``answers[unit]`` is the reply PDU, "close", or missing = silent.
+
+    The reply carries the function code of the request, as pymodbus >= 3.16.3 demands;
+    the PDU only contributes its exception bit.
+    """
     writers = []
 
     async def handler(reader, writer):
@@ -663,7 +667,8 @@ async def _unit_server(answers, *, sslctx=None, requests=None):
                 if answer == "close":
                     break
                 if answer is not None:
-                    writer.write(request[:4] + (len(answer) + 1).to_bytes(2) + bytes([unit]) + answer)
+                    pdu = bytes([request[7] | answer[0] & 0x80]) + answer[1:]
+                    writer.write(request[:4] + (len(pdu) + 1).to_bytes(2) + bytes([unit]) + pdu)
                     await writer.drain()
         writer.close()
 
@@ -741,7 +746,7 @@ class TestConnectionTestProbe:
     @pytest.mark.parametrize(("register_type", "function"), [("holding", 3), ("input", 4), ("coil", 1), ("discrete_input", 2)])
     async def test_an_explicit_unit_borrows_the_register_of_its_binding(self, register_type, function):
         requests = []
-        async with _unit_server({9: bytes([0x80 | function, 2])}, requests=requests) as port:
+        async with _unit_server({9: _ILLEGAL_ADDRESS}, requests=requests) as port:
             adapter = _adapter({"host": "127.0.0.1", "port": port, "timeout": 0.5})
             await adapter.connect()
             try:
