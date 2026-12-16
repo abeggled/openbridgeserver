@@ -399,7 +399,7 @@ async def test_db_restore_reloads_the_update_status(monkeypatch, tmp_path, varia
 
 async def test_config_export_leaves_out_the_update_settings(db, registry, monkeypatch):
     monkeypatch.setattr(config_api, "get_registry", lambda: registry)
-    for key, value in (("update.channel", "nightly"), ("update.check_state", "{}"), ("language", "en")):
+    for key, value in (("update.channel", "nightly"), ("update.check_state", "{}"), ("telemetry.basic_consent", "true"), ("language", "en")):
         await db.execute_and_commit(
             "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, value),
@@ -407,7 +407,7 @@ async def test_config_export_leaves_out_the_update_settings(db, registry, monkey
     export = await config_api.export_config(_user="admin", db=db)
     keys = {s.key for s in export.app_settings}
     assert "language" in keys
-    assert not any(key.startswith("update.") for key in keys)
+    assert not any(key.startswith(("update.", "telemetry.")) for key in keys)
 
 
 async def test_knx_import_leaves_a_system_datapoint_and_its_dest_binding_alone(db, registry, monkeypatch):

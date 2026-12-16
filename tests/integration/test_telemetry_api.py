@@ -122,12 +122,17 @@ async def test_without_service_is_503(client, auth_headers, monkeypatch):
     assert (await client.get(BASE, headers=auth_headers)).status_code == 503
 
 
-async def test_consent_stays_out_of_export_and_import(client, auth_headers, telemetry):
+async def test_an_import_brings_no_consent(client, auth_headers, telemetry):
     await client.put(BASE, json={"basic_consent": False}, headers=auth_headers)
-    export = (await client.get("/api/v1/config/export", headers=auth_headers)).json()
-    assert not [s for s in export["app_settings"] if s["key"].startswith("telemetry.")]
-
-    export["app_settings"].append({"key": "telemetry.basic_consent", "value": "true"})
-    assert (await client.post("/api/v1/config/import", json=export, headers=auth_headers)).status_code == 200
+    backup = {
+        "obs_version": "test",
+        "exported_at": "2026-12-16T00:00:00Z",
+        "datapoints": [],
+        "bindings": [],
+        "app_settings": [{"key": "telemetry.basic_consent", "value": "true"}],
+    }
+    resp = await client.post("/api/v1/config/import", json=backup, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["app_settings_upserted"] == 0
     await telemetry.load()
     assert telemetry.state.basic_consent is False
