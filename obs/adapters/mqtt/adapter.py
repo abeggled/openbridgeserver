@@ -367,7 +367,7 @@ class MqttAdapter(AdapterBase):
                 continue
             # only a completed publish is dropped; a connection failure is retried after reconnect
             self._pending_publish = None
-            logger.info("MQTT adapter → %s retain=%s", topic, retain)
+            logger.debug("MQTT adapter → %s retain=%s", topic, retain)
 
     async def _resubscribe_worker(self, client: Any) -> None:
         # Subscribes the topics of a new session, then applies every binding change
@@ -454,7 +454,7 @@ class MqttAdapter(AdapterBase):
                 continue
             except Exception:
                 logger.exception("MQTT: error processing binding %s", binding.id)
-            logger.info(
+            logger.debug(
                 "MQTT adapter received: topic=%s → dp=%s value=%r",
                 topic,
                 binding.datapoint_id,
@@ -498,7 +498,7 @@ class MqttAdapter(AdapterBase):
                     payload = json_dumps(raw_value)
 
             await self._publish_queue.put((topic, payload, bc.retain))
-            logger.info(
+            logger.debug(
                 "MQTT adapter write queued: topic=%s value=%r retain=%s",
                 topic,
                 value,

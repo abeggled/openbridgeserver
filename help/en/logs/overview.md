@@ -14,7 +14,9 @@ The level selector in the top right changes the currently effective log level of
 running backend process (DEBUG/INFO/WARNING/ERROR) — only effective for admins; for
 non-admins the server silently rejects the change. A lower level (e.g. DEBUG) produces
 significantly more messages but isn't persistent — after a server restart, the
-configured default level applies again. "Refresh" reloads the list once; the status badge
+configured default level applies again. At INFO, OBS only reports state changes such as
+connections, start-up and configuration changes; single value changes, KNX telegrams and writes
+only appear at DEBUG. "Refresh" reloads the list once; the status badge
 shows whether new entries are also arriving live over the WebSocket connection.
 
 ## Filters and table {#logs-table}

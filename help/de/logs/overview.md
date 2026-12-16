@@ -14,7 +14,9 @@ Der Level-Auswahl oben rechts ändert den aktuell wirksamen Log-Level des laufen
 Backend-Prozesses (DEBUG/INFO/WARNING/ERROR) — nur für Admins wirksam; bei
 Nicht-Admins wird die Änderung vom Server stillschweigend abgelehnt. Ein niedrigerer
 Level (z. B. DEBUG) erzeugt deutlich mehr Meldungen, ist aber nicht persistent — nach
-einem Neustart des Servers gilt wieder der konfigurierte Standard-Level. „Aktualisieren"
+einem Neustart des Servers gilt wieder der konfigurierte Standard-Level. Auf INFO meldet
+OBS nur Zustandswechsel wie Verbindungen, Start und Konfigurationsänderungen; einzelne
+Wertänderungen, KNX-Telegramme und Schreibvorgänge erscheinen erst auf DEBUG. „Aktualisieren"
 lädt die Liste einmalig neu; das Status-Badge zeigt, ob neue Einträge zusätzlich live über
 die WebSocket-Verbindung eintreffen.
 
