@@ -560,6 +560,20 @@ async def _has_write_semantic_binding(db: Database, dp_id: uuid.UUID) -> bool:
     return row is not None
 
 
+async def _reject_incompatible_binding(db: Database, dp_id: uuid.UUID, data_type: str) -> None:
+    """422 for a type change that an existing binding of the object cannot follow (#1548).
+
+    Without it the binding would survive the change, and every later save of it
+    from the Admin GUI, as well as restoring a JSON export, would fail on the
+    type check.
+    """
+    from obs.api.v1.bindings import find_binding_rejecting_data_type
+
+    message = await find_binding_rejecting_data_type(db, dp_id, data_type)
+    if message is not None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, message)
+
+
 @asynccontextmanager
 async def _maybe_lock(lock: asyncio.Lock, condition: bool):
     """Only serializes via `lock` when `condition` is true — an enable-PATCH
@@ -661,7 +675,11 @@ async def update_datapoint(
     # Without this, each side's check could observe the other's
     # not-yet-committed state and both changes could land together
     # (Codex review).
-    async with _maybe_lock(reg.external_write_lock, enabling_external_write):
+    # A request carrying a type takes the lock too: creating or editing a binding
+    # checks the object's type under it, so neither can slip in between the binding
+    # check below and the persist. Whether the type changes is decided under the
+    # lock, against the type stored then (#1548).
+    async with _maybe_lock(reg.external_write_lock, enabling_external_write or body.data_type is not None):
         if enabling_external_write and await _has_write_semantic_binding(db, dp_id):
             # A DataPoint with any enabled, non-MESSAGE adapter binding already
             # has an authoritative external source/sink — a SOURCE-only binding
@@ -684,6 +702,8 @@ async def update_datapoint(
                     status.HTTP_422_UNPROCESSABLE_CONTENT,
                     f"Unknown data_type '{body.data_type}'",
                 )
+            if body.data_type != (reg.get(dp_id) or current_dp).data_type:
+                await _reject_incompatible_binding(db, dp_id, body.data_type)
 
         coerced: Any = None
         quality: str | None = None
