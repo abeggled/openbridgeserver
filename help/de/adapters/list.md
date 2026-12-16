@@ -486,6 +486,39 @@ Die Nachricht wird nicht ohne Bild versendet, der Fehler erscheint im Log, im Ad
 am Logikbaustein, und dessen Ausgang **Gesendet** wird nicht ausgelöst. Zugangsdaten aus der
 Bild-URL, API-Token und User-Key erscheinen dabei nie in Fehlermeldungen.
 
+## Modbus: Textregister {#adapters-modbus-string}
+
+Manche Geräte legen Texte wie Modellbezeichnung, Seriennummer oder Firmwareversion in
+mehreren aufeinanderfolgenden 16-Bit-Registern ab. Das Datenformat **Text (ASCII)** liest
+einen solchen Block in ein Objekt vom Typ **STRING**. Es gilt für Modbus TCP und RTU gleich.
+
+- **Objekt und Richtung** — Das Format steht nur für Objekte vom Typ STRING zur Auswahl und
+  nur mit Richtung **Lesen (von Adapter)** (SOURCE). OBS schreibt keine Texte auf ein Gerät.
+- **Registertyp** — Holding- oder Input-Register. Coils und Discrete Inputs enthalten
+  keinen Text.
+- **Anz. Register** — Größe des Textblocks, 1 bis 125 Register. Jedes Register enthält
+  zwei Zeichen, für 20 Zeichen also 10 Register. Der Block wird ab der Startadresse in einer
+  einzigen Anfrage gelesen und muss vollständig im Adressbereich 0–65535 liegen.
+- **Byte-Reihenfolge** — Reihenfolge der beiden Zeichen in einem Register. Bei **Big
+  Endian** ist das höherwertige Byte das erste Zeichen: `0x5348` ergibt `SH`. **Little
+  Endian** vertauscht die beiden Zeichen jedes Registers.
+- **Word-Reihenfolge** — Reihenfolge, in der die Register zum Text zusammengesetzt werden:
+  **Aufsteigende Adressen** (Standard) oder **Absteigende Adressen**.
+- **Zeichensatz** — druckbares ASCII (0x20–0x7E). Leerzeichen und führende Nullen im Text
+  bleiben erhalten.
+- **Ende des Texts** — Der Text endet am ersten NUL-Byte (0x00). Damit funktionieren sowohl
+  NUL-terminierte als auch mit NUL aufgefüllte Texte. Ohne NUL füllt der Text den ganzen
+  Block.
+- **Skalierung** — wirkt nur auf Zahlen und ist bei Text ausgeblendet.
+
+Beispiel: Die Register `0x5348 0x3230 0x5400` ergeben mit Big Endian und aufsteigenden
+Adressen den Text `SH20T`.
+
+Liefert das Gerät weniger Register als angefordert oder steht im Text ein Byte außerhalb
+von druckbarem ASCII, gilt der Lesevorgang als fehlgeschlagen: Das Objekt erhält die
+Qualität **Schlecht**. Erscheinen dabei Zeichen vertauscht, passt meist die
+Byte-Reihenfolge nicht.
+
 ## Zeitschaltuhr {#adapters-zeitschaltuhr}
 
 Die Zeitschaltuhr ist eine reine **Quelle**: sie schreibt zu definierten Zeitpunkten in

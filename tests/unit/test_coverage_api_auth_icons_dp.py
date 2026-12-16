@@ -2015,7 +2015,8 @@ class TestUpdateBinding:
         inst_name_row = _make_row(id=inst_id, name="KNX Instance")
 
         db = _DbStub(rows=[inst_name_row])
-        db._fetchone_side_effects = [current_row, updated_row]
+        # The row is read again under the lock before the update (#1548).
+        db._fetchone_side_effects = [current_row, current_row, updated_row]
 
         monkeypatch.setattr(bindings_api, "_reload_adapter_instance", AsyncMock())
         monkeypatch.setattr(bindings_api, "get_registry", lambda: _RegistryStub())

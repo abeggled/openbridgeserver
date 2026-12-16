@@ -437,6 +437,62 @@ def _normalize_knx_group_addresses(adapter_type: str, config: dict[str, Any]) ->
     return normalized
 
 
+def _validate_binding_data_type(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
+    """Reject a binding config the target DataPoint type cannot take (#1548).
+
+    An adapter opts in with a ``validate_binding_data_type(binding_config, data_type)``
+    hook that raises ValueError, e.g. a Modbus text register on a non-STRING object.
+    Runs after ``_validate_adapter_binding()``, so the config already fits the schema.
+    """
+    from obs.adapters.registry import get_class
+
+    check = getattr(get_class(adapter_type), "validate_binding_data_type", None)
+    if check is None:
+        return
+    dp = get_registry().get(dp_id)
+    if dp is None:
+        return
+    try:
+        check(get_class(adapter_type).binding_config_schema(**config), dp.data_type)
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"Ungültige Binding-Config: {exc}",
+        ) from exc
+
+
+async def find_binding_rejecting_data_type(db: Database, dp_id: uuid.UUID, data_type: str) -> str | None:
+    """Name the first binding of *dp_id* that cannot feed an object of *data_type* (#1548).
+
+    The same ``validate_binding_data_type`` hook decides that guards creating and
+    editing a binding, e.g. a Modbus text register needs a STRING object. Disabled
+    bindings count too: enabling them again takes no config check.
+    Returns the message for the caller to report, or ``None``.
+    """
+    from obs.adapters.registry import get_class
+
+    rows = await db.fetchall(
+        "SELECT id, adapter_type, config FROM adapter_bindings WHERE datapoint_id=? ORDER BY created_at, id",
+        (str(dp_id),),
+    )
+    for row in rows:
+        adapter_class = get_class(row["adapter_type"])
+        check = getattr(adapter_class, "validate_binding_data_type", None)
+        if check is None:
+            continue
+        try:
+            binding_config = adapter_class.binding_config_schema(**_json_config(row["config"]))
+        except (TypeError, ValueError):
+            # A config outside the schema fails on its own binding route already;
+            # it does not decide over the object's type.
+            continue
+        try:
+            check(binding_config, data_type)
+        except ValueError as exc:
+            return f"Typwechsel auf {data_type} nicht möglich: Verknüpfung {row['id']} ({row['adapter_type']}) passt nicht dazu. {exc}"
+    return None
+
+
 def _validate_timer_output_value(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
     """Reject a Zeitschaltuhr switching value that the target DataPoint type cannot hold.
 
@@ -629,6 +685,9 @@ async def create_binding(
     # then observes correctly (Codex review, see datapoints.py).
     reg = get_registry()
     async with reg.external_write_lock:
+        # Inside the lock, which a DataPoint type change also takes, so the
+        # type cannot change between this check and the insert.
+        _validate_binding_data_type(adapter_type, config, dp_id)
         # Inside the lock, which every other binding create/update also takes,
         # so two concurrent creates cannot both pass the uniqueness check.
         if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -677,6 +736,31 @@ async def update_binding(
     body: AdapterBindingUpdate,
     _user: Principal | str = Depends(get_current_principal),
     db: Database = Depends(lambda: get_db()),
+) -> BindingOut:
+    # The row is read and validated before the lock is taken. When another request
+    # changed it meanwhile, the update starts over on the fresh row instead of
+    # writing back the fields it read before (#1548).
+    for _attempt in range(_STALE_BINDING_ATTEMPTS):
+        try:
+            return await _update_binding_once(dp_id, binding_id, body, _user, db)
+        except _StaleBindingRow:
+            continue
+    raise HTTPException(status.HTTP_409_CONFLICT, "Binding wird gerade von einer anderen Anfrage geändert, bitte erneut versuchen")
+
+
+class _StaleBindingRow(Exception):
+    """The binding row changed between reading it and taking the lock."""
+
+
+_STALE_BINDING_ATTEMPTS = 3
+
+
+async def _update_binding_once(
+    dp_id: uuid.UUID,
+    binding_id: uuid.UUID,
+    body: AdapterBindingUpdate,
+    _user: Principal | str,
+    db: Database,
 ) -> BindingOut:
     principal = _principal_from_dependency(_user)
     await _ensure_binding_mutation_scope(db, principal, dp_id)
@@ -752,6 +836,12 @@ async def update_binding(
     # above and datapoints.py's update_datapoint() for why (Codex review).
     reg = get_registry()
     async with reg.external_write_lock:
+        current = await db.fetchone("SELECT * FROM adapter_bindings WHERE id=? AND datapoint_id=?", (str(binding_id), str(dp_id)))
+        if current is None or dict(current) != dict(row):
+            raise _StaleBindingRow
+        # See create_binding(): the type check belongs inside the lock.
+        if "config" in updates:
+            _validate_binding_data_type(row["adapter_type"], config, dp_id)
         # See create_binding(): the uniqueness check belongs inside the lock.
         if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:
             await _ensure_webhook_slug_free(
