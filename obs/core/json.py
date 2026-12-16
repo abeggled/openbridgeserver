@@ -22,18 +22,36 @@ MAX_SERIALIZED_NESTING = 200
 
 
 def exceeds_nesting(value: Any, limit: int = MAX_SERIALIZED_NESTING) -> bool:
-    """Whether lists/dicts in *value* nest deeper than *limit* levels (iterative, cycle-safe)."""
-    stack: list[tuple[Any, int]] = [(value, 0)]
-    seen: set[int] = set()
+    """Whether lists/dicts in *value* nest deeper than *limit* levels, or form a cycle.
+
+    Iterative depth-first walk. Only a container on the current path counts as a
+    cycle: one referenced twice side by side (``[item, item]``) is a valid value.
+    The nesting height of every finished container is remembered, so a container
+    shared many times is walked once instead of once per reference.
+    """
+    heights: dict[int, int] = {}
+    on_path: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(value, False)]
     while stack:
-        item, depth = stack.pop()
+        item, leaving = stack.pop()
         if not isinstance(item, dict | list | tuple):
             continue
-        if depth >= limit or id(item) in seen:
+        key = id(item)
+        children = list(item.values()) if isinstance(item, dict) else list(item)
+        if leaving:
+            on_path.discard(key)
+            heights[key] = 1 + max((heights[id(child)] for child in children if isinstance(child, dict | list | tuple)), default=0)
+            continue
+        if key in heights:
+            # Reached again, maybe deeper than the first time.
+            if len(on_path) + heights[key] > limit:
+                return True
+            continue
+        if key in on_path or len(on_path) >= limit:
             return True
-        seen.add(id(item))
-        children = item.values() if isinstance(item, dict) else item
-        stack.extend((child, depth + 1) for child in children)
+        on_path.add(key)
+        stack.append((item, True))
+        stack.extend((child, False) for child in children)
     return False
 
 

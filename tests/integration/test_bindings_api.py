@@ -984,3 +984,51 @@ async def test_alias_topic_on_an_independent_broker_still_delivers_values(client
                 await asyncio.sleep(0.1)
         assert response.json()["value"] == "online", response.text
         await client.delete(f"/api/v1/adapters/instances/{inst['id']}", headers=auth_headers)
+
+
+async def test_mqtt_instance_moved_to_the_system_broker_is_checked_against_aliases(client, auth_headers, mosquitto_port):
+    """Review on PR #1558: a reading binding of another broker must not become an alias read by a broker change."""
+    topic = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+    source = await _create_typed_dp(client, auth_headers, "STRING")
+    owner = await _create_typed_dp(client, auth_headers, "STRING")
+    alias = await client.patch(f"/api/v1/datapoints/{owner['id']}", json={"mqtt_alias": topic}, headers=auth_headers)
+    assert alias.status_code == 200, alias.text
+    instance = await _create_mqtt_instance(client, auth_headers, mosquitto_port + 1)
+    binding = await _mqtt_binding(client, auth_headers, source["id"], instance["id"], topic)
+    assert binding.status_code == 201, binding.text
+    url = f"/api/v1/adapters/instances/{instance['id']}"
+    system = {"host": "127.0.0.1", "port": mosquitto_port}
+
+    _assert_alias_conflict(await client.patch(url, json={"config": system, "enabled": True}, headers=auth_headers), topic, topic, owner)
+    _assert_alias_conflict(await client.patch(url, json={"config": system}, headers=auth_headers), topic, topic, owner)
+    stored = await client.get(url, headers=auth_headers)
+    assert stored.json()["config"]["port"] == mosquitto_port + 1
+
+    # Still on the other broker: renaming and enabling stay possible.
+    renamed = await client.patch(url, json={"name": f"AliasLoop-{uuid.uuid4().hex[:6]}", "enabled": True}, headers=auth_headers)
+    assert renamed.status_code == 200, renamed.text
+    disabled = await client.patch(url, json={"enabled": False}, headers=auth_headers)
+    assert disabled.status_code == 200, disabled.text
+
+    # Without an enabled reading binding on the alias the move goes through.
+    off = await client.patch(f"/api/v1/datapoints/{source['id']}/bindings/{binding.json()['id']}", json={"enabled": False}, headers=auth_headers)
+    assert off.status_code == 200, off.text
+    moved = await client.patch(url, json={"config": system}, headers=auth_headers)
+    assert moved.status_code == 200, moved.text
+
+
+async def test_api_keeps_an_acyclic_value_with_a_reused_container(client, auth_headers):
+    """Review on PR #1558: [item, item] is served as it is, not as null."""
+    from obs.core.event_bus import DataValueEvent
+    from obs.core.registry import get_registry
+
+    dp = await _create_typed_dp(client, auth_headers, "UNKNOWN")
+    item = {"label": "online"}
+    await get_registry().handle_value_event(
+        DataValueEvent(datapoint_id=uuid.UUID(dp["id"]), value=[item, item], quality="good", source_adapter="logic")
+    )
+
+    response = await client.get(f"/api/v1/datapoints/{dp['id']}", headers=auth_headers)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["value"] == [item, item]

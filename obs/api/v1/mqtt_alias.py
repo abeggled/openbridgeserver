@@ -118,6 +118,29 @@ async def find_binding_reading_alias(db: Any, registry: Any, alias: str) -> Alia
     return None
 
 
+async def find_alias_read_by_instance(db: Any, instance_id: str, instance_config: Any) -> AliasConflict | None:
+    """The first DataPoint alias an enabled reading binding of the MQTT instance would read with *instance_config*.
+
+    For a change of the instance itself: its bindings were checked against the
+    broker they had then, and a move to the system broker can make one of them
+    read an alias OBS publishes to.
+    """
+    rows = await db.fetchall(
+        "SELECT direction, config FROM adapter_bindings WHERE adapter_instance_id=? AND adapter_type=? AND enabled=1 ORDER BY created_at, id",
+        (instance_id, MQTT_ADAPTER_TYPE),
+    )
+    if not rows:
+        return None
+    from obs.core.registry import get_registry
+
+    registry = get_registry()
+    for row in rows:
+        conflict = find_alias_read_by_binding(registry, MQTT_ADAPTER_TYPE, row["direction"], row["config"], instance_config)
+        if conflict is not None:
+            return conflict
+    return None
+
+
 def find_alias_read_by_binding(registry: Any, adapter_type: str, direction: str, config: Any, instance_config: Any = None) -> AliasConflict | None:
     """The first DataPoint whose alias the MQTT binding *config* would read, if any.
 

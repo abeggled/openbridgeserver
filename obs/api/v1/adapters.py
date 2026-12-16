@@ -708,6 +708,15 @@ async def update_instance(
                 await _validate_message_config_preserves_binding_targets(str(instance_id), config_new, db)
             config_raw = json.dumps(config_new)
 
+        if row["adapter_type"] == "MQTT" and (body.config is not None or body.enabled):
+            # A broker change can make an existing reading binding read a
+            # DataPoint's MQTT alias on the broker OBS publishes to (#1556).
+            from obs.api.v1.mqtt_alias import conflict_error, find_alias_read_by_instance
+
+            conflict = await find_alias_read_by_instance(db, str(instance_id), json.loads(config_raw or "{}"))
+            if conflict is not None:
+                raise conflict_error(conflict)
+
         now = datetime.now(UTC).isoformat()
         await db.execute_and_commit(
             """UPDATE adapter_instances

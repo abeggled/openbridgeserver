@@ -344,6 +344,36 @@ def test_exceeds_nesting_reports_a_cycle():
     assert exceeds_nesting(cyclic) is True
 
 
+def test_exceeds_nesting_accepts_a_container_referenced_twice():
+    """Review on PR #1558: a shared, acyclic container is no cycle."""
+    item = {"label": "online"}
+    shared = _nested(10)
+
+    assert exceeds_nesting([item, item]) is False
+    assert exceeds_nesting({"a": shared, "b": [shared, (shared,)]}) is False
+
+
+def test_exceeds_nesting_walks_a_widely_shared_container_once():
+    value: object = 0
+    for _ in range(MAX_SERIALIZED_NESTING - 1):
+        value = [value, value]  # 2**199 paths, but 199 distinct containers
+
+    assert exceeds_nesting(value) is False
+    assert exceeds_nesting([[value]]) is True
+
+
+def test_exceeds_nesting_rechecks_a_shared_container_reached_deeper():
+    shared = _nested(100)
+    deep: object = shared
+    for _ in range(MAX_SERIALIZED_NESTING - 100):
+        deep = [deep]
+    shallow_first = [shared, deep]
+
+    assert exceeds_nesting(shallow_first) is True
+    assert exceeds_nesting([deep, shared]) is True
+    assert exceeds_nesting([shared, deep[0]]) is False
+
+
 def _out(value):
     return DataPointOut(
         id=uuid.uuid4(),
