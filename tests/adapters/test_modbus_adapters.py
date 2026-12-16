@@ -400,6 +400,7 @@ class TestReadRegisterTcp:
         adapter._client = client
         bc = MagicMock(spec=ModbusBindingConfig)
         bc.data_format = "uint16"
+        bc.count = 1
         bc.register_type = "unknown_type"
         bc.address = 0
         bc.unit_id = 1
@@ -764,6 +765,7 @@ class TestReadRegisterRtu:
         adapter._client = client
         bc = MagicMock(spec=ModbusBindingConfig)
         bc.data_format = "uint16"
+        bc.count = 1
         bc.register_type = "unknown_type"
         bc.address = 0
         bc.unit_id = 1

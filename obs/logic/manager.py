@@ -3125,7 +3125,7 @@ class LogicManager:
                 if entry and entry[1]:  # still exists and enabled
                     g_name, _, flow = entry
                     await self._execute_graph(graph_id, g_name, flow, _cron_fire_overrides([node_id]))
-                    logger.info(
+                    logger.debug(
                         "Cron graph %s (%s) fired at %s",
                         graph_id[:8],
                         g_name,
@@ -4816,7 +4816,7 @@ class LogicManager:
                             hyst_node["fetched_url"] = url
                             hyst_node["last_fetch_ts"] = execute_now.timestamp()
                             refreshed_ical_nodes.add(node.id)
-                        logger.info("Graph %s: iCal fetched from %s (%d bytes)", graph_id[:8], current_url, len(_resp_bytes))
+                        logger.debug("Graph %s: iCal fetched from %s (%d bytes)", graph_id[:8], current_url, len(_resp_bytes))
                         break
                 except Exception:
                     attempt_completed = True
@@ -6425,7 +6425,7 @@ class LogicManager:
                 outputs[node.id]["latency_ms"] = latency_ms
                 target_set.add(node.id)
                 executed_host_check_nodes.add(node.id)
-                logger.info(
+                logger.debug(
                     "Graph %s: host_check%s %s → reachable=%s latency=%s ms",
                     graph_id[:8],
                     log_suffix,
@@ -7046,7 +7046,7 @@ class LogicManager:
                 if resp is None:
                     raise last_transport_error
                 outputs[node.id].update(_api_client_response_output(resp, resp_body, resp_type))
-                logger.info(
+                logger.debug(
                     "Graph %s: API %s %s → %d",
                     graph_id[:8],
                     method,
@@ -7537,7 +7537,7 @@ class LogicManager:
                     if resp is None:
                         raise last_transport_error
                     outputs[node.id].update(_api_client_response_output(resp, resp_body, resp_type))
-                    logger.info(
+                    logger.debug(
                         "Graph %s: API %s %s → %d",
                         graph_id[:8],
                         method,
@@ -7846,7 +7846,7 @@ class LogicManager:
                 await get_message_archive_service().record(archive_id, **record_kwargs)
                 outputs[node.id]["stored"] = True
                 target_set.add(node.id)
-                logger.info("Graph %s: message archived in %s (msg=%r)", graph_id[:8], archive_id, msg[:40])
+                logger.debug("Graph %s: message archived in %s (msg=%r)", graph_id[:8], archive_id, msg[:40])
                 return True
             except Exception:
                 logger.exception("Graph %s: message archive write failed (node=%s)", graph_id[:8], node.id[:8])

@@ -1782,7 +1782,7 @@ class RingBuffer:
         after_value: Any,
     ) -> None:
         total = await self._count_entries()
-        logger.info(
+        logger.debug(
             "RingBuffer trim reason=%s removed=%d total=%d before=%s after=%s",
             reason,
             removed,
