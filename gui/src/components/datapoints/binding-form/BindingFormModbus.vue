@@ -103,6 +103,9 @@ const props = defineProps({
   dpDataType: { type: String, default: 'UNKNOWN' },
   // False when the binding cannot read (a system DataPoint only feeds DEST bindings).
   readAllowed: { type: Boolean, default: true },
+  // Owned by the parent form so the register type a text replaced outlives this
+  // form when the user switches to another adapter and back (#1548).
+  textMemo: { type: Object, default: () => ({ registerTypeBefore: null }) },
 })
 
 const isString = computed(() => isModbusStringFormat(props.cfg))
@@ -111,19 +114,19 @@ const offerString = computed(() => (props.dpDataType === 'STRING' && props.readA
 
 // A text is read from holding or input registers only. Leaving the text format
 // again restores the register type it replaced, unless the user chose another one.
-let registerTypeBeforeText = null
+const memo = props.textMemo
 watch(isString, string => {
   if (string) {
-    registerTypeBeforeText = ['holding', 'input'].includes(props.cfg.register_type) ? null : props.cfg.register_type
-    if (registerTypeBeforeText) props.cfg.register_type = 'holding'
-  } else if (registerTypeBeforeText && props.cfg.register_type === 'holding') {
-    props.cfg.register_type = registerTypeBeforeText
+    memo.registerTypeBefore = ['holding', 'input'].includes(props.cfg.register_type) ? null : props.cfg.register_type
+    if (memo.registerTypeBefore) props.cfg.register_type = 'holding'
+  } else if (memo.registerTypeBefore && props.cfg.register_type === 'holding') {
+    props.cfg.register_type = memo.registerTypeBefore
   }
 })
 // Any register type chosen in text mode other than the automatic switch above is
 // the user's own choice, even if it ends on holding again: nothing to restore then.
 watch(() => props.cfg.register_type, (type, previous) => {
-  const automatic = previous === registerTypeBeforeText && type === 'holding'
-  if (isString.value && !automatic) registerTypeBeforeText = null
+  const automatic = previous === memo.registerTypeBefore && type === 'holding'
+  if (isString.value && !automatic) memo.registerTypeBefore = null
 })
 </script>

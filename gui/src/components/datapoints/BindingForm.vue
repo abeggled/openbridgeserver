@@ -73,6 +73,7 @@
           :cfg="cfg"
           :dp-data-type="props.dpDataType"
           :read-allowed="!props.dpSystem"
+          :text-memo="modbusTextMemo"
         />
 
       <!-- MQTT -->
@@ -1108,6 +1109,9 @@ watch(() => cfg.source_data_type, sdt => {
 // A Modbus text register (#1548) is only read: the server rejects DEST and BOTH.
 const modbusReadOnly = computed(() =>
   (selectedAdapterType.value === 'MODBUS_TCP' || selectedAdapterType.value === 'MODBUS_RTU') && isModbusStringFormat(cfg))
+// The register type a Modbus text replaced; kept here because the Modbus form is
+// unmounted while another adapter is selected.
+const modbusTextMemo = reactive({ registerTypeBefore: null })
 // Leaving the text format again restores the direction the read-only mode replaced.
 let directionBeforeModbusText = form.direction
 watch(modbusReadOnly, readOnly => {

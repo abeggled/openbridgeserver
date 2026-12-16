@@ -675,11 +675,11 @@ async def update_datapoint(
     # Without this, each side's check could observe the other's
     # not-yet-committed state and both changes could land together
     # (Codex review).
-    # A type change takes the lock too: creating or editing a binding checks the
-    # object's type under it, so neither can slip in between the binding check
-    # below and the persist (#1548).
-    changing_type = body.data_type is not None and body.data_type != current_dp.data_type
-    async with _maybe_lock(reg.external_write_lock, enabling_external_write or changing_type):
+    # A request carrying a type takes the lock too: creating or editing a binding
+    # checks the object's type under it, so neither can slip in between the binding
+    # check below and the persist. Whether the type changes is decided under the
+    # lock, against the type stored then (#1548).
+    async with _maybe_lock(reg.external_write_lock, enabling_external_write or body.data_type is not None):
         if enabling_external_write and await _has_write_semantic_binding(db, dp_id):
             # A DataPoint with any enabled, non-MESSAGE adapter binding already
             # has an authoritative external source/sink — a SOURCE-only binding
@@ -702,7 +702,7 @@ async def update_datapoint(
                     status.HTTP_422_UNPROCESSABLE_CONTENT,
                     f"Unknown data_type '{body.data_type}'",
                 )
-            if changing_type:
+            if body.data_type != (reg.get(dp_id) or current_dp).data_type:
                 await _reject_incompatible_binding(db, dp_id, body.data_type)
 
         coerced: Any = None

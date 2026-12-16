@@ -461,16 +461,12 @@ def _validate_binding_data_type(adapter_type: str, config: dict[str, Any], dp_id
         ) from exc
 
 
-async def find_binding_rejecting_data_type(
-    db: Database, dp_id: uuid.UUID, data_type: str, replaced_configs: dict[str, Any] | None = None
-) -> str | None:
+async def find_binding_rejecting_data_type(db: Database, dp_id: uuid.UUID, data_type: str) -> str | None:
     """Name the first binding of *dp_id* that cannot feed an object of *data_type* (#1548).
 
     The same ``validate_binding_data_type`` hook decides that guards creating and
     editing a binding, e.g. a Modbus text register needs a STRING object. Disabled
     bindings count too: enabling them again takes no config check.
-    *replaced_configs* maps binding ids to the config an import is about to store
-    for them, so the check sees the bindings as they are after the import.
     Returns the message for the caller to report, or ``None``.
     """
     from obs.adapters.registry import get_class
@@ -484,9 +480,8 @@ async def find_binding_rejecting_data_type(
         check = getattr(adapter_class, "validate_binding_data_type", None)
         if check is None:
             continue
-        stored = (replaced_configs or {}).get(row["id"], row["config"])
         try:
-            binding_config = adapter_class.binding_config_schema(**_json_config(stored))
+            binding_config = adapter_class.binding_config_schema(**_json_config(row["config"]))
         except (TypeError, ValueError):
             # A config outside the schema fails on its own binding route already;
             # it does not decide over the object's type.
@@ -742,6 +737,31 @@ async def update_binding(
     _user: Principal | str = Depends(get_current_principal),
     db: Database = Depends(lambda: get_db()),
 ) -> BindingOut:
+    # The row is read and validated before the lock is taken. When another request
+    # changed it meanwhile, the update starts over on the fresh row instead of
+    # writing back the fields it read before (#1548).
+    for _attempt in range(_STALE_BINDING_ATTEMPTS):
+        try:
+            return await _update_binding_once(dp_id, binding_id, body, _user, db)
+        except _StaleBindingRow:
+            continue
+    raise HTTPException(status.HTTP_409_CONFLICT, "Binding wird gerade von einer anderen Anfrage geändert, bitte erneut versuchen")
+
+
+class _StaleBindingRow(Exception):
+    """The binding row changed between reading it and taking the lock."""
+
+
+_STALE_BINDING_ATTEMPTS = 3
+
+
+async def _update_binding_once(
+    dp_id: uuid.UUID,
+    binding_id: uuid.UUID,
+    body: AdapterBindingUpdate,
+    _user: Principal | str,
+    db: Database,
+) -> BindingOut:
     principal = _principal_from_dependency(_user)
     await _ensure_binding_mutation_scope(db, principal, dp_id)
     row = await db.fetchone(
@@ -816,6 +836,9 @@ async def update_binding(
     # above and datapoints.py's update_datapoint() for why (Codex review).
     reg = get_registry()
     async with reg.external_write_lock:
+        current = await db.fetchone("SELECT * FROM adapter_bindings WHERE id=? AND datapoint_id=?", (str(binding_id), str(dp_id)))
+        if current is None or dict(current) != dict(row):
+            raise _StaleBindingRow
         # See create_binding(): the type check belongs inside the lock.
         if "config" in updates:
             _validate_binding_data_type(row["adapter_type"], config, dp_id)

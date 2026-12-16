@@ -1095,4 +1095,22 @@ describe('BindingForm — MODBUS_TCP text register', () => {
     expect(directions(w)).toEqual(['SOURCE', 'DEST', 'BOTH'])
     w.unmount()
   })
+
+  it('restores a coil after temporarily leaving the Modbus form', async () => {
+    const w = await mountForm({ dpDataType: 'STRING' })
+    await selectInstance(w, 'modbus-1')
+    await w.get('[data-testid="select-direction"]').setValue('BOTH')
+    await w.get('[data-testid="modbus-register-type"]').setValue('coil')
+    await w.get('[data-testid="modbus-data-format"]').setValue('string')
+
+    await selectInstance(w, 'mqtt-1')
+    await selectInstance(w, 'modbus-1')
+    await w.get('[data-testid="modbus-data-format"]').setValue('uint16')
+    await submit(w)
+
+    expect(createBinding.mock.calls[0][1]).toMatchObject({
+      direction: 'BOTH', config: { data_format: 'uint16', register_type: 'coil' },
+    })
+    w.unmount()
+  })
 })
