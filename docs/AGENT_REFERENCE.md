@@ -548,6 +548,7 @@ RCs never receive the `latest` tag.
   - `openbridgeserver-app-bundle_<version>.tar.gz` — arch-agnostic app archive (`obs/`, `gui_dist/`, `frontend_dist/`, `help_dist/`, `requirements.txt`, `obs-update`) used for in-place updates; built once from the amd64 job
 - App installs to `/opt/obs/`, Python venv at `/opt/obs/venv/`, data volume at `/data/`
 - Installed version tracked in `/opt/obs/version` (written by `obs-update` after each install)
+- `/opt/obs/install-kind` holds `lxc` (the Docker image sets `OBS_INSTALL_KIND=docker` instead); `obs/core/platform_info.py` reads it. The template build writes it, the app bundle must not contain it, so `obs-update` never touches it
 - `obs-update` script at `/usr/local/bin/obs-update` presents an interactive version picker (all RCs + up to two stable releases, sorted semantically). It self-updates on every install by copying the `obs-update` from the extracted bundle.
 
 #### Mosquitto in the LXC template
