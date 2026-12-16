@@ -22,7 +22,7 @@ from typing import Any
 
 from fastapi import HTTPException, status
 
-from obs.core.mqtt_client import is_system_broker
+from obs.core.mqtt_client import broker_key, is_system_broker
 
 MQTT_ADAPTER_TYPE = "MQTT"
 _READING_DIRECTIONS = ("SOURCE", "BOTH")
@@ -116,6 +116,18 @@ async def find_binding_reading_alias(db: Any, registry: Any, alias: str) -> Alia
         dp = registry.get(dp_id)
         return AliasConflict(alias=alias, topic=topic, datapoint_id=dp_id, datapoint_name=dp.name if dp else str(dp_id))
     return None
+
+
+def instance_change_needs_alias_check(old_config: Any, new_config: Any, was_enabled: bool, enabling: bool) -> bool:
+    """Whether a change of an MQTT instance can make its bindings read an alias (#1556).
+
+    Only a move to another broker or switching the instance on can; saving the
+    form with the same broker, e.g. to switch a conflicting instance off, cannot.
+    """
+    if enabling and not was_enabled:
+        return True
+    old, new = _json_object(old_config) or {}, _json_object(new_config) or {}
+    return broker_key(old.get("host"), old.get("port")) != broker_key(new.get("host"), new.get("port"))
 
 
 async def find_alias_read_by_instance(db: Any, instance_id: str, instance_config: Any) -> AliasConflict | None:

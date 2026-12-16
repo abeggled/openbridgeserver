@@ -1032,3 +1032,91 @@ async def test_api_keeps_an_acyclic_value_with_a_reused_container(client, auth_h
 
     assert response.status_code == 200, response.text
     assert response.json()["value"] == [item, item]
+
+
+async def _create_alias_and_reader(client, auth_headers):
+    topic = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+    source = await _create_typed_dp(client, auth_headers, "STRING")
+    owner = await _create_typed_dp(client, auth_headers, "STRING")
+    alias = await client.patch(f"/api/v1/datapoints/{owner['id']}", json={"mqtt_alias": topic}, headers=auth_headers)
+    assert alias.status_code == 200, alias.text
+    return topic, source, owner
+
+
+async def test_gui_can_disable_a_conflicting_mqtt_instance(client, auth_headers, mosquitto_port):
+    """Review on PR #1558: the form sends the unchanged broker config along with enabled=false."""
+    topic, source, owner = await _create_alias_and_reader(client, auth_headers)
+    instance = await _create_mqtt_instance(client, auth_headers, mosquitto_port, enabled=True)
+    imported = await client.post(
+        "/api/v1/config/import",
+        json={
+            "obs_version": "5",
+            "exported_at": "2026-01-01T00:00:00",
+            "datapoints": [],
+            "bindings": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "datapoint_id": source["id"],
+                    "adapter_type": "MQTT",
+                    "adapter_instance_id": instance["id"],
+                    "direction": "SOURCE",
+                    "config": {"topic": topic},
+                    "enabled": True,
+                }
+            ],
+        },
+        headers=auth_headers,
+    )
+    assert imported.status_code == 200 and imported.json()["bindings_created"] == 1, imported.text
+    url = f"/api/v1/adapters/instances/{instance['id']}"
+
+    stopped = await client.patch(url, json={"name": instance["name"], "config": instance["config"], "enabled": False}, headers=auth_headers)
+
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["enabled"] is False
+    # Switching it on again is checked.
+    started = await client.patch(url, json={"config": instance["config"], "enabled": True}, headers=auth_headers)
+    _assert_alias_conflict(started, topic, topic, owner)
+
+
+@pytest.mark.asyncio(loop_scope="session")  # the registry lock is bound to the app's loop
+async def test_broker_change_and_binding_create_are_serialized(client, auth_headers, mosquitto_port, monkeypatch):
+    """Review on PR #1558: a binding created during a broker move is checked against the new broker."""
+    import asyncio
+
+    from obs.api.v1 import mqtt_alias
+
+    topic, source, owner = await _create_alias_and_reader(client, auth_headers)
+    instance = await _create_mqtt_instance(client, auth_headers, mosquitto_port + 1)
+    checked = asyncio.Event()
+    resume = asyncio.Event()
+    original = mqtt_alias.find_alias_read_by_instance
+
+    async def pause_after_check(db, instance_id, config):
+        result = await original(db, instance_id, config)
+        checked.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(mqtt_alias, "find_alias_read_by_instance", pause_after_check)
+    move = asyncio.create_task(
+        client.patch(
+            f"/api/v1/adapters/instances/{instance['id']}",
+            json={"config": {"host": "127.0.0.1", "port": mosquitto_port}},
+            headers=auth_headers,
+        )
+    )
+    create = None
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=3)
+        create = asyncio.create_task(_mqtt_binding(client, auth_headers, source["id"], instance["id"], topic))
+        done, _ = await asyncio.wait({create}, timeout=0.5)
+        # The binding create waits for the lock the broker move holds.
+        assert not done
+    finally:
+        resume.set()
+        moved = await move
+
+    created = await create
+    assert moved.status_code == 200, moved.text
+    _assert_alias_conflict(created, topic, topic, owner)

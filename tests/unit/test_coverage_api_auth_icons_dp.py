@@ -1876,7 +1876,8 @@ class TestCreateBinding:
             created_at="2024-01-01T00:00:00",
             updated_at="2024-01-01T00:00:00",
         )
-        inst_name_row = _make_row(id=str(inst_id), name="Test MQTT")
+        # Also the instance row the alias check reads under the lock (#1556).
+        inst_name_row = _make_row(id=str(inst_id), name="Test MQTT", config="{}")
 
         db = _DbStub(rows=[inst_name_row])
         db._fetchone_side_effects = [instance_row, binding_row]

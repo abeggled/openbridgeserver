@@ -425,3 +425,21 @@ def test_data_type_accepts_what_the_write_router_propagates(data_type, value, ac
     from obs.models.types import DataTypeRegistry
 
     assert DataTypeRegistry.get(data_type).accepts(value) is accepted
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "was_enabled", "enabling", "expected"),
+    [
+        ({"host": "broker", "port": 1883}, {"host": "broker", "port": 1883}, True, False, False),
+        ({"host": "broker", "port": 1883}, {"host": "broker", "port": 1883}, True, True, False),
+        ({"host": "broker", "port": 1883}, {"host": "broker", "port": 1883}, False, True, True),
+        ({"host": "broker", "port": 1883}, {"host": "broker", "port": 1884}, False, False, True),
+        ({"host": "localhost", "port": 1883}, '{"host": "127.0.0.1", "port": 1883}', True, True, False),
+        ("not json", {"host": "broker", "port": 1883}, True, True, True),
+        ("not json", "not json", True, True, False),
+    ],
+)
+def test_instance_change_needs_alias_check(old, new, was_enabled, enabling, expected):
+    from obs.api.v1.mqtt_alias import instance_change_needs_alias_check
+
+    assert instance_change_needs_alias_check(old, new, was_enabled, enabling) is expected

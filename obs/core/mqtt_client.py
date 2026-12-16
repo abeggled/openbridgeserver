@@ -279,7 +279,7 @@ def reset_mqtt_client() -> None:
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
-def _broker_key(host: Any, port: Any) -> tuple[str, str]:
+def broker_key(host: Any, port: Any) -> tuple[str, str]:
     name = str(host or "").strip().lower().strip("[]")
     return ("localhost" if name in _LOOPBACK_HOSTS else name, str(port).strip())
 
@@ -293,7 +293,7 @@ def is_system_broker(host: Any, port: Any) -> bool | None:
     """
     if _mqtt is None:
         return None
-    return _broker_key(host, port) == _broker_key(_mqtt._host, _mqtt._port)
+    return broker_key(host, port) == broker_key(_mqtt._host, _mqtt._port)
 
 
 def init_mqtt_client(host: str, port: int, username: str | None, password: str | None) -> MqttClient:
