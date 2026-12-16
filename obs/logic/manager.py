@@ -44,7 +44,7 @@ from obs.core.url_values import encode_url_value
 from obs.logic import hems_surplus
 from obs.logic.executor import (
     GraphExecutor,
-    RoundedFractionFloat,
+    NotWholeFloat,
     _OpaqueRecoveredDict,
     _OpaqueRecoveredSet,
     _OpaqueRecoveredStr,
@@ -8934,15 +8934,16 @@ class LogicManager:
           ``9007199254740993`` arrives as ``9007199254740992.0``. Such a value
           is not converted either, so no other integer than the intended one
           reaches the bindings. Nor is a Festwert like ``1.00000000000000001``,
-          whose fraction only the float conversion dropped; it is written as a
-          plain float.
+          whose fraction only the float conversion dropped, nor the ``0.0`` an
+          unparsable Festwert such as ``42,7`` falls back to; both are written
+          as a plain float.
 
         A malformed id (persisted ``node.data`` is not schema-checked) is left to
         the per-write error handling, so later Write Objects still run.
         """
         if not isinstance(value, list | dict | float):
             return value
-        if isinstance(value, RoundedFractionFloat):
+        if isinstance(value, NotWholeFloat):
             return float(value)
         try:
             dp = self._registry.get(uuid.UUID(dp_id_str))

@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from obs.core.write_router import WriteRouter
-from obs.logic.executor import RoundedFractionFloat, _const_number
+from obs.logic.executor import NotWholeFloat, _const_number
 from obs.logic.manager import LogicManager
 from obs.logic.models import FlowData
 from obs.models.types import DataTypeRegistry
@@ -288,16 +288,19 @@ async def test_rounded_fraction_marker_does_not_leave_the_graph():
         ("42.0", 42.0, False),
         ("42.5", 42.5, False),
         (7, 7.0, False),
-        ("abc", 0.0, False),
-        ("sNaN", 0.0, False),
+        ("abc", 0.0, True),
+        ("", 0.0, True),
+        ("42,7", 0.0, True),
+        (None, 0.0, True),
+        ("sNaN", 0.0, True),
         ("inf", math.inf, False),
     ],
 )
-def test_const_number_marks_only_a_fraction_lost_to_rounding(raw, expected, marked):
+def test_const_number_marks_only_a_value_that_is_no_whole_number(raw, expected, marked):
     value = _const_number(raw)
 
     assert value == expected
-    assert isinstance(value, RoundedFractionFloat) is marked
+    assert isinstance(value, NotWholeFloat) is marked
 
 
 @pytest.mark.parametrize(
@@ -315,3 +318,62 @@ def test_const_number_marks_only_a_fraction_lost_to_rounding(raw, expected, mark
 )
 def test_data_type_accepts_what_the_write_router_propagates(data_type, value, accepted):
     assert DataTypeRegistry.get(data_type).accepts(value) is accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ["42,7", "", "abc"])
+async def test_unparsable_festwert_does_not_write_zero(literal):
+    """Review on PR #1553: the 0.0 fallback of an unparsable Festwert is no real 0."""
+    event = await _run_const("INTEGER", literal)
+
+    writer, router_registry = await _route(event, "INTEGER")
+    writer.assert_not_awaited()
+    router_registry.report_type_mismatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unparsable_festwert_still_writes_its_fallback_to_a_float_object():
+    event = await _run_const("FLOAT", "abc")
+
+    writer, _ = await _route(event, "FLOAT")
+    writer.assert_awaited_once()
+    assert writer.await_args.args[1] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_valid_zero_festwert_is_written_to_an_integer_object():
+    event = await _run_const("INTEGER", "0")
+
+    writer, _ = await _route(event, "INTEGER")
+    writer.assert_awaited_once()
+    assert writer.await_args.args[1] == 0
+    assert type(writer.await_args.args[1]) is int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ["1.00000000000000001", "9007199254740990.5", "abc"])
+async def test_identity_formula_keeps_the_not_whole_marker(literal):
+    """Review on PR #1553: value_formula "x" passes the marked Festwert through unchanged."""
+    event = await _run_const("INTEGER", literal, {"value_formula": "x"})
+
+    writer, router_registry = await _route(event, "INTEGER")
+    writer.assert_not_awaited()
+    router_registry.report_type_mismatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_explicit_round_formula_still_writes_a_marked_festwert():
+    event = await _run_const("INTEGER", "1.00000000000000001", {"value_formula": "round(x)"})
+
+    writer, _ = await _route(event, "INTEGER")
+    writer.assert_awaited_once()
+    assert writer.await_args.args[1] == 1
+
+
+@pytest.mark.asyncio
+async def test_formula_on_a_plain_value_still_converts_it_to_a_number():
+    event = await _run_const("INTEGER", "21", {"value_formula": "x * 2"})
+
+    writer, _ = await _route(event, "INTEGER")
+    writer.assert_awaited_once()
+    assert writer.await_args.args[1] == 42
