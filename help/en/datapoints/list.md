@@ -57,7 +57,9 @@ modes share the same fields; only the title differs.
   entered as free text via "Other".
 - **Tags** — optional, comma-separated; used for filtering and hierarchy views.
 - **MQTT alias** — an optional second MQTT topic the value is also published under, in
-  addition to the data point's own topic.
+  addition to the data point's own topic. The alias must not be a topic an enabled MQTT
+  binding reads on the broker OBS publishes to: OBS would read its own values back. Saving is then refused with a note naming the
+  binding concerned.
 - **Persist value** — keep the last value so it's immediately available again after a
   restart, instead of starting empty.
 - **Record history** — store value changes in the history database so they appear on the

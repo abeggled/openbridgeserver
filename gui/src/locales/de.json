@@ -159,7 +159,8 @@
         "time": "Zeit",
         "radiation": "Strahlung",
         "other": "Sonstiges"
-      }
+      },
+      "mqttAliasReadTopic": "Der MQTT-Alias „{alias}“ ist das Topic „{topic}“, das eine MQTT-Verknüpfung des Datenpunkts „{datapoint}“ liest. OBS würde seine eigenen Werte zurücklesen. Bitte einen anderen Alias wählen."
     },
     "delete": {
       "confirm": "Objekt wirklich löschen?",
@@ -430,7 +431,8 @@
         "knxGroupAddressMissing": "Bitte eine Gruppenadresse angeben, zum Beispiel {example}.",
         "knxGroupAddressInvalid": "„{value}“ ist keine gültige {field}. So sieht eine Adresse in diesem Projekt aus: {example}",
         "knxFieldGroupAddress": "Gruppenadresse",
-        "knxFieldStateGroupAddress": "Rückmelde-Gruppenadresse"
+        "knxFieldStateGroupAddress": "Rückmelde-Gruppenadresse",
+        "mqttAliasReadTopic": "Das Topic „{topic}“ liest den MQTT-Alias „{alias}“ des Datenpunkts „{datapoint}“. OBS würde seine eigenen Werte zurücklesen. Bitte ein anderes Topic wählen oder den Alias entfernen."
       },
       "knxSection": "KNX-Verknüpfung",
       "dptLabel": "DPT *",

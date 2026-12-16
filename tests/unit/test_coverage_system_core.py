@@ -827,7 +827,8 @@ class TestDataPointRegistryLoadFromDb:
         assert state.value == _dt.time(10, 30, 0)
 
     @pytest.mark.asyncio
-    async def test_load_from_db_time_invalid_string_leaves_as_string(self):
+    async def test_load_from_db_time_invalid_string_is_dropped(self):
+        """A string that is no time is not a value of a TIME object (#1556)."""
         from obs.core.registry import DataPointRegistry
 
         dp_id = uuid.uuid4()
@@ -870,7 +871,8 @@ class TestDataPointRegistryLoadFromDb:
         reg._values = {}
         await reg.load_from_db()
         state = reg._values[dp_id]
-        assert state.value == "not-a-time"
+        assert state.value is None
+        assert state.quality == "uncertain"
 
     @pytest.mark.asyncio
     async def test_load_from_db_persisted_value_malformed_json_kept_as_raw_string(self):
@@ -880,6 +882,7 @@ class TestDataPointRegistryLoadFromDb:
 
         dp_id = uuid.uuid4()
         dp_rows = _make_db_rows_for_registry(dp_id)
+        dp_rows[0]["data_type"] = "STRING"
         last_val_rows = [
             _row(
                 datapoint_id=str(dp_id),

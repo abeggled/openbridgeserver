@@ -23,6 +23,7 @@ Typ-Routen (unverändert):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -708,13 +709,27 @@ async def update_instance(
                 await _validate_message_config_preserves_binding_targets(str(instance_id), config_new, db)
             config_raw = json.dumps(config_new)
 
+        from obs.api.v1.mqtt_alias import conflict_error, find_alias_read_by_instance, instance_change_needs_alias_check
+
         now = datetime.now(UTC).isoformat()
-        await db.execute_and_commit(
-            """UPDATE adapter_instances
-               SET name=?, config=?, enabled=?, updated_at=?
-               WHERE id=?""",
-            (name_new, config_raw, int(enabled_new), now, str(instance_id)),
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            if row["adapter_type"] == "MQTT" and instance_change_needs_alias_check(row["config"], config_raw, bool(row["enabled"]), enabled_new):
+                # A broker change can make an existing reading binding read a
+                # DataPoint's MQTT alias on the broker OBS publishes to (#1556).
+                # Checked and stored under the lock binding create/update check
+                # their alias under, so neither slips in between.
+                from obs.core.registry import get_registry
+
+                await stack.enter_async_context(get_registry().external_write_lock)
+                conflict = await find_alias_read_by_instance(db, str(instance_id), json.loads(config_raw or "{}"))
+                if conflict is not None:
+                    raise conflict_error(conflict)
+            await db.execute_and_commit(
+                """UPDATE adapter_instances
+                   SET name=?, config=?, enabled=?, updated_at=?
+                   WHERE id=?""",
+                (name_new, config_raw, int(enabled_new), now, str(instance_id)),
+            )
 
         # Hot-reload: Instanz neu starten
         from obs.core.event_bus import get_event_bus
