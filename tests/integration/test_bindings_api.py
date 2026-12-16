@@ -964,6 +964,119 @@ async def test_unchanged_type_in_a_patch_skips_the_binding_check(client, auth_he
     assert changed.status_code == 200, changed.text
 
 
+def _import_payload(dp: dict, data_type: str, bindings: list | None = None) -> dict:
+    return {
+        "obs_version": "5",
+        "exported_at": "2026-01-01T00:00:00",
+        "bindings": bindings or [],
+        "datapoints": [{"id": dp["id"], "name": dp["name"], "data_type": data_type, "unit": None, "tags": [], "mqtt_alias": None}],
+    }
+
+
+async def test_import_keeps_the_type_a_modbus_text_binding_needs(client, auth_headers):
+    """Review on PR #1554: the import changes the type through reg.update() directly."""
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    assert created.status_code == 201, created.text
+
+    result = await client.post("/api/v1/config/import", json=_import_payload(dp, "INTEGER"), headers=auth_headers)
+
+    assert result.status_code == 200, result.text
+    assert result.json()["datapoints_updated"] == 0
+    assert created.json()["id"] in str(result.json()["errors"])
+    assert "Typ STRING, nicht INTEGER" in str(result.json()["errors"])
+    current = await client.get(f"/api/v1/datapoints/{dp['id']}", headers=auth_headers)
+    assert current.json()["data_type"] == "STRING"
+
+
+async def test_import_changes_the_type_when_it_also_replaces_the_text_binding(client, auth_headers):
+    """The check sees the bindings as the same document leaves them."""
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    numeric = {"register_type": "input", "address": 4989, "data_format": "uint16"}
+    binding = {
+        "id": created.json()["id"],
+        "datapoint_id": dp["id"],
+        "adapter_type": "MODBUS_TCP",
+        "adapter_instance_id": inst["id"],
+        "direction": "SOURCE",
+        "config": numeric,
+        "enabled": True,
+    }
+
+    result = await client.post("/api/v1/config/import", json=_import_payload(dp, "INTEGER", [binding]), headers=auth_headers)
+
+    assert result.status_code == 200, result.text
+    assert result.json()["datapoints_updated"] == 1, result.text
+    assert result.json()["errors"] == [], result.text
+    current = await client.get(f"/api/v1/datapoints/{dp['id']}", headers=auth_headers)
+    assert current.json()["data_type"] == "INTEGER"
+    stored = await client.get(f"/api/v1/datapoints/{dp['id']}/bindings", headers=auth_headers)
+    assert stored.json()[0]["config"]["data_format"] == "uint16"
+
+
+async def _race_type_change_against(client, auth_headers, monkeypatch, dp: dict, binding_request):
+    """Pause the type change right after its binding check and run *binding_request* meanwhile."""
+    import asyncio
+
+    from obs.api.v1 import datapoints
+
+    validated = asyncio.Event()
+    resume = asyncio.Event()
+    reject = datapoints._reject_incompatible_binding
+
+    async def pause_after_check(db, dp_id, data_type):
+        await reject(db, dp_id, data_type)
+        validated.set()
+        await resume.wait()
+
+    monkeypatch.setattr(datapoints, "_reject_incompatible_binding", pause_after_check)
+    change = asyncio.create_task(client.patch(f"/api/v1/datapoints/{dp['id']}", json={"data_type": "INTEGER"}, headers=auth_headers))
+    pending = None
+    try:
+        await asyncio.wait_for(validated.wait(), timeout=3)
+        pending = asyncio.create_task(binding_request())
+        done, _ = await asyncio.wait({pending}, timeout=0.5)
+        # The binding request waits for the lock the type change holds.
+        assert not done
+    finally:
+        resume.set()
+        changed = await change
+    return changed, await pending
+
+
+@pytest.mark.asyncio(loop_scope="session")  # the registry lock is bound to the app's loop
+async def test_type_change_and_text_binding_create_are_serialized(client, auth_headers, monkeypatch):
+    """Review on PR #1554: a text binding created during the type change must not survive it."""
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+
+    changed, created = await _race_type_change_against(
+        client, auth_headers, monkeypatch, dp, lambda: _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    )
+
+    assert changed.status_code == 200, changed.text
+    assert created.status_code == 422, created.text
+    assert "Typ STRING, nicht INTEGER" in created.json()["detail"]
+
+
+@pytest.mark.asyncio(loop_scope="session")  # the registry lock is bound to the app's loop
+async def test_type_change_and_text_binding_edit_are_serialized(client, auth_headers, monkeypatch):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    numeric = await _create_modbus_binding(client, auth_headers, dp, inst, {"register_type": "input", "address": 4989, "data_format": "uint16"})
+    url = f"/api/v1/datapoints/{dp['id']}/bindings/{numeric.json()['id']}"
+
+    changed, edited = await _race_type_change_against(
+        client, auth_headers, monkeypatch, dp, lambda: client.patch(url, json={"config": _MODBUS_STRING_CFG}, headers=auth_headers)
+    )
+
+    assert changed.status_code == 200, changed.text
+    assert edited.status_code == 422, edited.text
+
+
 async def test_create_modbus_numeric_binding_keeps_writing_on_any_object(client, auth_headers):
     """Regression: numeric formats are not affected by the text checks."""
     dp = await _create_typed_dp(client, auth_headers, "INTEGER")

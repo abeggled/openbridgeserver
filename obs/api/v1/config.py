@@ -39,6 +39,7 @@ from obs.api.v1.bindings import (
     _validate_adapter_binding,
     _validate_binding_data_type,
     _webhook_config_with_token,
+    find_binding_rejecting_data_type,
 )
 from obs.api.v1.knxproj import GroupAddressMergeConflict, _merge_conflicts, _save_group_address_style, _stored_group_address_style
 from obs.api.v1.services.hierarchy_lifecycle import collect_hierarchy_tree_node_ids, delete_hierarchy_grants
@@ -843,6 +844,9 @@ async def import_config(
     # enabling a requested opt-in is deferred to the post-bindings pass further
     # down, once the full, final topology is known.
     requested_external_write: dict[uuid.UUID, bool] = {}
+    # The configs this document stores for bindings, so a type change is checked
+    # against the bindings as they are after the import (#1548).
+    imported_binding_configs = {b.id: b.config for b in body.bindings}
     for dp_data in body.datapoints:
         try:
             dp_id = uuid.UUID(dp_data.id)
@@ -854,18 +858,25 @@ async def import_config(
             if existing:
                 from obs.models.datapoint import DataPointUpdate
 
-                await reg.update(
-                    dp_id,
-                    DataPointUpdate(
-                        name=dp_data.name,
-                        data_type=dp_data.data_type,
-                        unit=dp_data.unit,
-                        tags=dp_data.tags,
-                        mqtt_alias=dp_data.mqtt_alias,
-                        control_class=dp_data.control_class,
-                        external_write_enabled=False,
-                    ),
-                )
+                # Under the lock binding create/update check the type with, like
+                # the DataPoint PATCH; a binding that cannot follow keeps the object.
+                async with reg.external_write_lock:
+                    if dp_data.data_type != existing.data_type:
+                        message = await find_binding_rejecting_data_type(db, dp_id, dp_data.data_type, imported_binding_configs)
+                        if message is not None:
+                            raise ValueError(message)
+                    await reg.update(
+                        dp_id,
+                        DataPointUpdate(
+                            name=dp_data.name,
+                            data_type=dp_data.data_type,
+                            unit=dp_data.unit,
+                            tags=dp_data.tags,
+                            mqtt_alias=dp_data.mqtt_alias,
+                            control_class=dp_data.control_class,
+                            external_write_enabled=False,
+                        ),
+                    )
                 result.datapoints_updated += 1
             else:
                 dp = DataPoint(

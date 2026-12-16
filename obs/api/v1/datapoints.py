@@ -561,40 +561,17 @@ async def _has_write_semantic_binding(db: Database, dp_id: uuid.UUID) -> bool:
 
 
 async def _reject_incompatible_binding(db: Database, dp_id: uuid.UUID, data_type: str) -> None:
-    """Refuse a type change that an existing binding of the object cannot follow (#1548).
+    """422 for a type change that an existing binding of the object cannot follow (#1548).
 
-    The same ``validate_binding_data_type`` hook that guards creating and editing a
-    binding decides, e.g. a Modbus text register needs a STRING object. Without
-    this, the binding would survive the change and every later save of it from the
-    Admin GUI, as well as restoring a JSON export, would fail on the type check.
-    Disabled bindings count too: enabling them again takes no config check.
+    Without it the binding would survive the change, and every later save of it
+    from the Admin GUI, as well as restoring a JSON export, would fail on the
+    type check.
     """
-    import json
+    from obs.api.v1.bindings import find_binding_rejecting_data_type
 
-    from obs.adapters.registry import get_class
-
-    rows = await db.fetchall(
-        "SELECT id, adapter_type, config FROM adapter_bindings WHERE datapoint_id=? ORDER BY created_at, id",
-        (str(dp_id),),
-    )
-    for row in rows:
-        adapter_class = get_class(row["adapter_type"])
-        check = getattr(adapter_class, "validate_binding_data_type", None)
-        if check is None:
-            continue
-        try:
-            binding_config = adapter_class.binding_config_schema(**json.loads(row["config"] or "{}"))
-        except (TypeError, ValueError):
-            # A stored config that no longer fits the schema fails on its own
-            # binding route already; it does not decide over the object's type.
-            continue
-        try:
-            check(binding_config, data_type)
-        except ValueError as exc:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                f"Typwechsel auf {data_type} nicht möglich: Verknüpfung {row['id']} ({row['adapter_type']}) passt nicht dazu. {exc}",
-            ) from exc
+    message = await find_binding_rejecting_data_type(db, dp_id, data_type)
+    if message is not None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, message)
 
 
 @asynccontextmanager
@@ -698,7 +675,11 @@ async def update_datapoint(
     # Without this, each side's check could observe the other's
     # not-yet-committed state and both changes could land together
     # (Codex review).
-    async with _maybe_lock(reg.external_write_lock, enabling_external_write):
+    # A type change takes the lock too: creating or editing a binding checks the
+    # object's type under it, so neither can slip in between the binding check
+    # below and the persist (#1548).
+    changing_type = body.data_type is not None and body.data_type != current_dp.data_type
+    async with _maybe_lock(reg.external_write_lock, enabling_external_write or changing_type):
         if enabling_external_write and await _has_write_semantic_binding(db, dp_id):
             # A DataPoint with any enabled, non-MESSAGE adapter binding already
             # has an authoritative external source/sink — a SOURCE-only binding
@@ -721,7 +702,7 @@ async def update_datapoint(
                     status.HTTP_422_UNPROCESSABLE_CONTENT,
                     f"Unknown data_type '{body.data_type}'",
                 )
-            if body.data_type != current_dp.data_type:
+            if changing_type:
                 await _reject_incompatible_binding(db, dp_id, body.data_type)
 
         coerced: Any = None

@@ -461,6 +461,43 @@ def _validate_binding_data_type(adapter_type: str, config: dict[str, Any], dp_id
         ) from exc
 
 
+async def find_binding_rejecting_data_type(
+    db: Database, dp_id: uuid.UUID, data_type: str, replaced_configs: dict[str, Any] | None = None
+) -> str | None:
+    """Name the first binding of *dp_id* that cannot feed an object of *data_type* (#1548).
+
+    The same ``validate_binding_data_type`` hook decides that guards creating and
+    editing a binding, e.g. a Modbus text register needs a STRING object. Disabled
+    bindings count too: enabling them again takes no config check.
+    *replaced_configs* maps binding ids to the config an import is about to store
+    for them, so the check sees the bindings as they are after the import.
+    Returns the message for the caller to report, or ``None``.
+    """
+    from obs.adapters.registry import get_class
+
+    rows = await db.fetchall(
+        "SELECT id, adapter_type, config FROM adapter_bindings WHERE datapoint_id=? ORDER BY created_at, id",
+        (str(dp_id),),
+    )
+    for row in rows:
+        adapter_class = get_class(row["adapter_type"])
+        check = getattr(adapter_class, "validate_binding_data_type", None)
+        if check is None:
+            continue
+        stored = (replaced_configs or {}).get(row["id"], row["config"])
+        try:
+            binding_config = adapter_class.binding_config_schema(**_json_config(stored))
+        except (TypeError, ValueError):
+            # A config outside the schema fails on its own binding route already;
+            # it does not decide over the object's type.
+            continue
+        try:
+            check(binding_config, data_type)
+        except ValueError as exc:
+            return f"Typwechsel auf {data_type} nicht möglich: Verknüpfung {row['id']} ({row['adapter_type']}) passt nicht dazu. {exc}"
+    return None
+
+
 def _validate_timer_output_value(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
     """Reject a Zeitschaltuhr switching value that the target DataPoint type cannot hold.
 
@@ -627,7 +664,6 @@ async def create_binding(
     )
     _ensure_system_datapoint_binding_allowed(dp_id, adapter_type, body.direction)
     _validate_timer_output_value(adapter_type, config, dp_id)
-    _validate_binding_data_type(adapter_type, config, dp_id)
 
     effective_config = config
     if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -654,6 +690,9 @@ async def create_binding(
     # then observes correctly (Codex review, see datapoints.py).
     reg = get_registry()
     async with reg.external_write_lock:
+        # Inside the lock, which a DataPoint type change also takes, so the
+        # type cannot change between this check and the insert.
+        _validate_binding_data_type(adapter_type, config, dp_id)
         # Inside the lock, which every other binding create/update also takes,
         # so two concurrent creates cannot both pass the uniqueness check.
         if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -754,7 +793,6 @@ async def update_binding(
     _ensure_system_datapoint_binding_allowed(dp_id, row["adapter_type"], direction)
     if "config" in updates:
         _validate_timer_output_value(row["adapter_type"], config, dp_id)
-        _validate_binding_data_type(row["adapter_type"], config, dp_id)
     config_val = json.dumps(config)
 
     if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:
@@ -778,6 +816,9 @@ async def update_binding(
     # above and datapoints.py's update_datapoint() for why (Codex review).
     reg = get_registry()
     async with reg.external_write_lock:
+        # See create_binding(): the type check belongs inside the lock.
+        if "config" in updates:
+            _validate_binding_data_type(row["adapter_type"], config, dp_id)
         # See create_binding(): the uniqueness check belongs inside the lock.
         if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:
             await _ensure_webhook_slug_free(
