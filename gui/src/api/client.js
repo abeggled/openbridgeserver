@@ -256,7 +256,7 @@ export const updatesApi = {
 export const telemetryApi = {
   status:      ()                => api.get('/system/telemetry'),
   saveConsent: (basic, features) => api.put('/system/telemetry', { basic_consent: basic, features_consent: features }),
-  preview:     ()                => api.get('/system/telemetry/preview'),
+  preview:     (features)        => api.get('/system/telemetry/preview', { params: { features } }),
   resetId:     ()                => api.post('/system/telemetry/reset-id'),
   promptSeen:  ()                => api.post('/system/telemetry/prompt-seen'),
 }

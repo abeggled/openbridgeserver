@@ -42,7 +42,7 @@ die Frage nicht wieder, die Auswahl bleibt hier im Tab jederzeit änderbar.
 |---|---|---|
 | `adapters` | Typen der aktivierten Adapter, ohne Anzahl | `knx`, `mqtt` |
 | `datapoints_bucket` | Größenklasse der Datenpunkte | `<100`, `<1k`, `<10k`, `>=10k` |
-| `history_backend` | Art der Historie | `sqlite`, `influxdb`, `none` |
+| `history_backend` | Art der Historie | `sqlite`, `influxdb`, `timescaledb`, `none` |
 | `logic_graphs_bucket` | Größenklasse der Logikblätter | `0`, `<10`, `<50`, `>=50` |
 
 **Nie gesendet** werden Namen, Hostnamen, IP- oder MAC-Adressen, Benutzer, Datenpunkte,

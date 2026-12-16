@@ -92,6 +92,9 @@ async def test_consent_round_trip(client, auth_headers, telemetry):
     assert (on["basic_consent"], on["features_consent"]) == (True, False)
     preview = (await client.get(f"{BASE}/preview", headers=auth_headers)).json()
     assert preview["installation_id"] == on["installation_id"]
+    assert "features" not in preview
+    with_features = (await client.get(f"{BASE}/preview", params={"features": True}, headers=auth_headers)).json()
+    assert set(with_features["features"]) == {"adapters", "datapoints_bucket", "history_backend", "logic_graphs_bucket"}
 
     reset = (await client.post(f"{BASE}/reset-id", headers=auth_headers)).json()
     assert reset["installation_id"] not in (None, on["installation_id"])

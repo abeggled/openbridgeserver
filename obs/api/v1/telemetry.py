@@ -100,11 +100,16 @@ async def set_telemetry_consent(
 
 @router.get("/telemetry/preview")
 async def preview_telemetry(
+    features: bool | None = None,
     _admin: str = Depends(get_admin_user),
     service: TelemetryService = Depends(_service),
 ) -> dict[str, Any]:
-    """The payload of the next ping. Without consent there is no ID yet: ``installation_id`` is null."""
-    return await service.build_payload()
+    """The payload of the next ping. Without consent there is no ID yet: ``installation_id`` is null.
+
+    ``features`` shows the payload with or without feature usage before that is decided; the
+    default follows the stored consent. Nothing is sent or saved either way.
+    """
+    return await service.build_payload(features)
 
 
 @router.post("/telemetry/reset-id", response_model=TelemetryStatusOut)

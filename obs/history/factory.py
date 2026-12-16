@@ -50,6 +50,15 @@ def get_history_plugin() -> HistoryPlugin:
     return _plugin
 
 
+async def get_history_backend(db: Any) -> str:
+    """The configured backend's name; ``none`` while no plugin runs."""
+    if _plugin is None:
+        return "none"
+    plugin_type = (await _load_history_settings(db)).get("plugin")
+    # Same fallback as init_history_plugin.
+    return plugin_type if plugin_type in {"influxdb", "timescaledb"} else "sqlite"
+
+
 async def handle_value_event(event: Any) -> None:
     """EventBus handler — called for every DataValueEvent; writes to the active plugin."""
     if _plugin is None:

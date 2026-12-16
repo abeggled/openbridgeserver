@@ -39,9 +39,9 @@ afterEach(() => {
 
 const q = (id) => document.querySelector(`[data-testid="${id}"]`)
 
-async function render(name) {
+async function render(name, props = {}) {
   const { default: Component } = await import(`@/components/telemetry/${name}.vue`)
-  wrapper = mount(Component, { attachTo: document.body })
+  wrapper = mount(Component, { props, attachTo: document.body })
   await flushPromises()
 }
 
@@ -84,6 +84,15 @@ describe('TelemetryConsentForm', () => {
     expect(wrapper.emitted('done')).toHaveLength(1)
   })
 
+  it('previews the choice before it is saved', async () => {
+    await render('TelemetryConsentForm')
+    await click('telemetry-preview-toggle')
+    await click('telemetry-basic')
+    await click('telemetry-features')
+    expect(api.preview.mock.calls).toEqual([[false], [true]])
+    expect(api.saveConsent).not.toHaveBeenCalled()
+  })
+
   it('stays open when saving fails', async () => {
     api.saveConsent.mockRejectedValue(new Error('down'))
     await render('TelemetryConsentForm')
@@ -96,7 +105,7 @@ describe('TelemetryConsentForm', () => {
 
 describe('TelemetryPreview', () => {
   it('reads the payload only when opened', async () => {
-    await render('TelemetryPreview')
+    await render('TelemetryPreview', { features: false })
     expect(api.preview).not.toHaveBeenCalled()
     await click('telemetry-preview-toggle')
     expect(JSON.parse(q('telemetry-preview-json').textContent)).toEqual({ schema: 1, installation_id: null })
@@ -108,7 +117,7 @@ describe('TelemetryPreview', () => {
 
   it('shows a failure', async () => {
     api.preview.mockRejectedValue(new Error('down'))
-    await render('TelemetryPreview')
+    await render('TelemetryPreview', { features: false })
     await click('telemetry-preview-toggle')
     expect(q('telemetry-preview-error')).not.toBeNull()
   })
@@ -119,7 +128,7 @@ describe('TelemetryPreview', () => {
       settleFirst = () => (kind === 'answer' ? resolve({ data: { installation_id: 'old' } }) : reject(new Error('late')))
     }))
     api.preview.mockResolvedValueOnce({ data: { installation_id: 'new' } })
-    await render('TelemetryPreview')
+    await render('TelemetryPreview', { features: false })
     await click('telemetry-preview-toggle')
     expect(q('telemetry-preview-json')).toBeNull()
     await wrapper.setProps({ revision: 'changed' })

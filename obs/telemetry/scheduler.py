@@ -24,7 +24,7 @@ import httpx
 
 import obs
 from obs.telemetry.identity import is_installation_id, new_installation_id
-from obs.telemetry.payload import collect_basic_payload
+from obs.telemetry.payload import collect_basic_payload, collect_features_payload
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +177,8 @@ class TelemetryService:
             after = replace(
                 before,
                 basic_consent=basic,
-                features_consent=features,
+                # Feature usage builds on the basic consent and falls with it (#1240).
+                features_consent=basic and features,
                 consent_prompt_shown_at=before.consent_prompt_shown_at or self._clock(),
             )
             if not basic:
@@ -212,8 +213,14 @@ class TelemetryService:
     # Requests
     # ------------------------------------------------------------------
 
-    async def build_payload(self) -> dict[str, Any]:
-        return await asyncio.to_thread(collect_basic_payload, self._state.installation_id, self._version)
+    async def build_payload(self, features: bool | None = None) -> dict[str, Any]:
+        """The next ping. ``features`` previews a choice not saved yet; ``None`` is the stored one."""
+        if features is None:
+            features = self._state.basic_consent is True and self._state.features_consent is True
+        payload = await asyncio.to_thread(collect_basic_payload, self._state.installation_id, self._version)
+        if features:
+            payload["features"] = await collect_features_payload(self._db)
+        return payload
 
     def _interval_seconds(self) -> float:
         return PING_INTERVAL_SECONDS + self._rng.uniform(-PING_JITTER_SECONDS, PING_JITTER_SECONDS)
@@ -247,8 +254,11 @@ class TelemetryService:
         except Exception:
             logger.debug("Telemetry: could not build the payload", exc_info=True)
             return
-        # The consent may have been withdrawn while the payload was collected.
+        # A consent may have been withdrawn while the payload was collected. Every
+        # such change wakes the loop, which then starts over with the new state.
         if not self.active or payload["installation_id"] != self._state.installation_id:
+            return
+        if "features" in payload and not self._state.features_consent:
             return
         if not await self._request("POST", "/v1/ping", json=payload):
             return

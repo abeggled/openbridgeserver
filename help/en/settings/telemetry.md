@@ -41,7 +41,7 @@ choice can be changed here in the tab at any time.
 |---|---|---|
 | `adapters` | types of the enabled adapters, without a count | `knx`, `mqtt` |
 | `datapoints_bucket` | size class of the data points | `<100`, `<1k`, `<10k`, `>=10k` |
-| `history_backend` | kind of history backend | `sqlite`, `influxdb`, `none` |
+| `history_backend` | kind of history backend | `sqlite`, `influxdb`, `timescaledb`, `none` |
 | `logic_graphs_bucket` | size class of the logic sheets | `0`, `<10`, `<50`, `>=50` |
 
 **Never sent** are names, host names, IP or MAC addresses, users, data points, group addresses,

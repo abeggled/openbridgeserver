@@ -5,7 +5,7 @@
       <HelpButton help-id="settings-telemetry" />
     </div>
     <TelemetryToggles :basic="basic" :features="features" :disabled="saving" @change="onChange" />
-    <TelemetryPreview />
+    <TelemetryPreview :features="features" />
     <p class="text-xs text-slate-500">{{ $t('telemetry.consent.revocable') }}</p>
     <p v-if="error" class="text-xs text-red-500" data-testid="telemetry-consent-error">{{ $t('telemetry.saveError') }}</p>
     <!-- Both answers carry the same weight: a refusal must be as easy as consent. -->

@@ -16,6 +16,22 @@
     "platform": { "enum": ["docker", "lxc", "native", "unknown"] },
     "arch": { "type": "string", "pattern": "^[0-9A-Za-z._-]{1,32}$" },
     "os_id": { "type": "string", "pattern": "^[a-z0-9._-]{1,32}$" },
-    "python": { "type": "string", "pattern": "^[0-9]{1,2}\\.[0-9]{1,3}$" }
+    "python": { "type": "string", "pattern": "^[0-9]{1,2}\\.[0-9]{1,3}$" },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapters", "datapoints_bucket", "history_backend", "logic_graphs_bucket"],
+      "properties": {
+        "adapters": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" }
+        },
+        "datapoints_bucket": { "enum": ["<100", "<1k", "<10k", ">=10k"] },
+        "history_backend": { "enum": ["sqlite", "influxdb", "timescaledb", "none"] },
+        "logic_graphs_bucket": { "enum": ["0", "<10", "<50", ">=50"] }
+      }
+    }
   }
 }

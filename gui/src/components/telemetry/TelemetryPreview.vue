@@ -18,7 +18,9 @@ import { ref, watch } from 'vue'
 import { telemetryApi } from '@/api/client'
 
 const props = defineProps({
-  // Changes whenever the payload does, e.g. after an ID reset: reads it again.
+  // Show the payload with feature usage? The consent form previews a choice before it is saved.
+  features: { type: Boolean, required: true },
+  // Changes whenever the payload does, after an ID reset: reads it again.
   revision: { type: String, default: '' },
 })
 
@@ -27,11 +29,11 @@ const payload = ref(null)
 const error   = ref(false)
 let requests  = 0
 
-watch([open, () => props.revision], async () => {
+watch([open, () => props.features, () => props.revision], async () => {
   if (!open.value) return
   const request = ++requests
   try {
-    const { data } = await telemetryApi.preview()
+    const { data } = await telemetryApi.preview(props.features)
     if (request !== requests) return
     payload.value = data
     error.value = false

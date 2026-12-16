@@ -32,7 +32,7 @@
             <dd class="font-mono text-slate-700 dark:text-slate-200 break-all">{{ status.endpoint }}</dd>
           </dl>
           <p v-if="error" class="text-xs text-red-500" data-testid="telemetry-save-error">{{ $t('telemetry.saveError') }}</p>
-          <TelemetryPreview :revision="`${status.installation_id}/${status.features_consent}`" />
+          <TelemetryPreview :features="status.features_consent === true" :revision="status.installation_id ?? ''" />
         </template>
       </template>
     </div>

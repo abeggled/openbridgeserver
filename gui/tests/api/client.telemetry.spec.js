@@ -20,12 +20,12 @@ describe('telemetryApi', () => {
   it('maps every call to its endpoint', async () => {
     const { telemetryApi } = await import('@/api/client')
     await telemetryApi.status()
-    await telemetryApi.preview()
+    await telemetryApi.preview(true)
     await telemetryApi.saveConsent(true, false)
     await telemetryApi.resetId()
     await telemetryApi.promptSeen()
 
-    expect(api.get.mock.calls).toEqual([['/system/telemetry'], ['/system/telemetry/preview']])
+    expect(api.get.mock.calls).toEqual([['/system/telemetry'], ['/system/telemetry/preview', { params: { features: true } }]])
     expect(api.put).toHaveBeenCalledWith('/system/telemetry', { basic_consent: true, features_consent: false })
     expect(api.post.mock.calls).toEqual([['/system/telemetry/reset-id'], ['/system/telemetry/prompt-seen']])
   })

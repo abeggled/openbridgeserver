@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from obs.config import Settings, TelemetrySettings
 from obs.db.database import Database
+from obs.history import factory
 from obs.telemetry import payload, scheduler
 from obs.telemetry.identity import is_installation_id, new_installation_id
 from obs.telemetry.scheduler import PING_INTERVAL_SECONDS, PING_JITTER_SECONDS, TelemetryService
@@ -114,6 +115,52 @@ def test_payload_holds_the_allowed_keys_only(version, channel):
         "os_id": "debian",
         "python": "3.14",
     }
+
+
+@pytest.mark.parametrize(
+    ("datapoints", "bucket"),
+    [(0, "<100"), (99, "<100"), (100, "<1k"), (999, "<1k"), (1_000, "<10k"), (9_999, "<10k"), (10_000, ">=10k")],
+)
+def test_datapoint_buckets(datapoints, bucket):
+    result = payload.build_features_payload(adapter_types=[], datapoints=datapoints, history_backend="sqlite", logic_graphs=0)
+    assert result["datapoints_bucket"] == bucket
+
+
+@pytest.mark.parametrize(("graphs", "bucket"), [(0, "0"), (1, "<10"), (9, "<10"), (10, "<50"), (49, "<50"), (50, ">=50")])
+def test_logic_graph_buckets(graphs, bucket):
+    result = payload.build_features_payload(adapter_types=[], datapoints=0, history_backend="sqlite", logic_graphs=graphs)
+    assert result["logic_graphs_bucket"] == bucket
+
+
+def test_features_hold_the_allowed_keys_only():
+    result = payload.build_features_payload(adapter_types=["MQTT", "KNX", "KNX"], datapoints=1, history_backend="influxdb", logic_graphs=1)
+    assert set(result) == payload.ALLOWED_FEATURE_KEYS
+    assert result["adapters"] == ["knx", "mqtt"]
+    assert result["history_backend"] == "influxdb"
+
+
+async def test_features_are_collected_from_the_installation(db, monkeypatch):
+    monkeypatch.setattr("obs.adapters.registry.all_types", lambda: ["KNX", "MQTT", "SNMP"])
+    for number, (adapter_type, enabled) in enumerate([("MQTT", 1), ("MQTT", 1), ("KNX", 1), ("SNMP", 0), ("Müllers Keller", 1)]):
+        await db.execute_and_commit(
+            "INSERT INTO adapter_instances (id, adapter_type, name, config, enabled, created_at, updated_at) VALUES (?,?,'secret','{}',?,'','')",
+            (f"a{number}", adapter_type, enabled),
+        )
+    await db.execute_and_commit("INSERT INTO logic_graphs (id, name, created_at, updated_at) VALUES ('g','secret','','')")
+
+    result = await payload.collect_features_payload(db)
+    assert result == {"adapters": ["knx", "mqtt"], "datapoints_bucket": "<100", "history_backend": "none", "logic_graphs_bucket": "<10"}
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [(None, "sqlite"), ("sqlite", "sqlite"), ("influxdb", "influxdb"), ("timescaledb", "timescaledb"), ("typo", "sqlite")],
+)
+async def test_history_backend(db, monkeypatch, stored, expected):
+    monkeypatch.setattr(factory, "_plugin", object())
+    if stored is not None:
+        await db.execute_and_commit("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('history.plugin', ?)", (stored,))
+    assert await factory.get_history_backend(db) == expected
 
 
 def test_installation_id_is_a_random_uuid4():
@@ -300,6 +347,58 @@ async def test_last_ping_that_cannot_be_stored_is_logged(make, server, db, monke
     monkeypatch.setattr(service, "_save", AsyncMock(side_effect=RuntimeError("disk full")))
     await service._ping()
     assert "could not store the time of the last ping" in caplog.text
+
+
+# --- feature usage (#1240) ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("basic", "features", "pings", "with_features"),
+    [(False, False, 0, False), (False, True, 0, False), (True, False, 1, False), (True, True, 1, True)],
+)
+async def test_features_need_both_consents(make, server, basic, features, pings, with_features):
+    service = await make()
+    await service.set_consent(basic=basic, features=features)
+    assert service.state.features_consent is with_features
+    if pings:
+        await _until(lambda: service.state.last_sent_at)
+    await _settle()
+    assert len(server.requests) == pings
+    assert all(("features" in json.loads(r.content)) is with_features for r in server.requests)
+    assert ("features" in await service.build_payload()) is with_features
+
+
+async def test_withdrawing_features_updates_the_server_at_once(make, server):
+    service = await make()
+    await service.set_consent(basic=True, features=True)
+    await _until(lambda: len(server.requests) == 1)
+    await _settle()
+    await service.set_consent(basic=True, features=False)
+    await _until(lambda: len(server.requests) == 2)
+    assert "features" not in json.loads(server.requests[1].content)
+
+
+async def test_withdrawing_features_while_the_payload_is_collected(make, server, monkeypatch):
+    service = await make(start=False)
+    await service.set_consent(basic=True, features=True)
+    working = service.build_payload
+
+    async def withdrawn_meanwhile():
+        result = await working()
+        await service.set_consent(basic=True, features=False)
+        return result
+
+    monkeypatch.setattr(service, "build_payload", withdrawn_meanwhile)
+    await service._ping()
+    assert server.requests == []
+
+
+async def test_preview_of_a_choice_not_saved_yet(make, server):
+    service = await make()
+    assert "features" in await service.build_payload(True)
+    assert "features" not in await service.build_payload(False)
+    assert service.state.features_consent is None
+    assert server.requests == []
 
 
 # --- withdrawal and ID reset ------------------------------------------------
