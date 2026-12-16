@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -420,6 +421,27 @@ async def test_withdrawal_deletes_on_the_server_and_locally(make, server, db):
 
     await service.set_consent(basic=True, features=False)
     assert service.state.installation_id not in (None, old_id)
+
+
+@pytest.mark.parametrize("status", [204, 503])
+async def test_requests_and_ids_stay_out_of_the_log(make, server, caplog, status):
+    caplog.set_level("INFO")
+    caplog.set_level("DEBUG", logger="obs.telemetry.scheduler")
+    server.answer = lambda _request: httpx.Response(status)
+    service = await make()
+    await service.set_consent(basic=True, features=False)
+    await _until(lambda: len(server.requests) == 1)
+    old_id = service.state.installation_id
+    await service.set_consent(basic=False, features=False)
+    await _until(lambda: len(server.requests) == 2)
+    await _settle()
+    assert old_id not in caplog.text
+    assert not [r for r in caplog.records if r.name == "httpx"]
+    # Other requests keep their log line.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as other:
+        await other.get("https://api.github.com/")
+    logging.getLogger("httpx").info("without arguments")
+    assert len([r for r in caplog.records if r.name == "httpx"]) == 2
 
 
 async def test_withdrawal_during_a_ping_deletes_after_it(make, server):

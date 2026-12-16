@@ -143,9 +143,15 @@ class TelemetryService:
             logger.info("Telemetry: enabled → %s", self.endpoint)
         else:
             logger.info("Telemetry: disabled (opt-in)")
+        logging.getLogger("httpx").addFilter(self._keep_log_record)
         self._task = asyncio.create_task(self._run(), name="telemetry")
 
+    def _keep_log_record(self, record: logging.LogRecord) -> bool:
+        """Drop httpx's INFO line per request: it would log the heartbeat and, for a DELETE, the ID."""
+        return not any(str(arg).startswith(self.endpoint) for arg in record.args or ())
+
     async def stop(self) -> None:
+        logging.getLogger("httpx").removeFilter(self._keep_log_record)
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -278,7 +284,9 @@ class TelemetryService:
                 response = await client.request(method, f"{self.endpoint}{path}", json=json)
                 response.raise_for_status()
         except (httpx.HTTPError, OSError) as exc:
-            logger.debug("Telemetry: %s %s failed: %s", method, self.endpoint, exc)
+            # Not str(exc): it can contain the URL and with it the installation ID.
+            reason = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            logger.debug("Telemetry: %s %s failed: %s", method, self.endpoint, reason)
             return False
         return True
 
