@@ -101,6 +101,28 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
         return text[:_JSON_PREVIEW_MAX_CHARS] + "…", True
 
 
+class RoundedFractionFloat(float):
+    """A numeric Festwert whose decimal fraction the float conversion dropped (#1551).
+
+    ``"1.00000000000000001"`` evaluates to ``1.0``. The marker keeps that value
+    from being taken for a whole number when it is written to an INTEGER object.
+    """
+
+
+def _const_number(raw: Any) -> float:
+    """Evaluate a numeric Festwert, marking a fraction lost to float rounding."""
+    value = GraphExecutor._to_num(raw)
+    if not isinstance(raw, str) or not value.is_integer():
+        return value
+    try:
+        exact = Decimal(raw.strip())
+    except InvalidOperation:
+        return value
+    if exact.is_finite() and exact != exact.to_integral_value():
+        return RoundedFractionFloat(value)
+    return value
+
+
 class _OpaqueRecoveredStr(str):
     """String restored from an ``opaque_str`` persistence tag."""
 
@@ -1802,7 +1824,7 @@ class GraphExecutor:
                 if dtype == "bool":
                     val: Any = self._to_bool(raw)
                 elif dtype == "number":
-                    val = self._to_num(raw)
+                    val = _const_number(raw)
                 else:
                     val = str(raw)
                 return {"value": val}

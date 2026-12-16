@@ -44,6 +44,7 @@ from obs.core.url_values import encode_url_value
 from obs.logic import hems_surplus
 from obs.logic.executor import (
     GraphExecutor,
+    RoundedFractionFloat,
     _OpaqueRecoveredDict,
     _OpaqueRecoveredSet,
     _OpaqueRecoveredStr,
@@ -67,6 +68,7 @@ from obs.logic.variables import (
     value_to_string,
     variable_key,
 )
+from obs.models.types import DataTypeRegistry
 from obs.security.url_targets import resolve_url_target
 
 logger = logging.getLogger(__name__)
@@ -3760,6 +3762,10 @@ class LogicManager:
                     # Downstream reads see what the publish below writes: the value
                     # fitted to the target object's type (e.g. 42.0 → 42, #1551).
                     write_val = self._value_for_target(w_dp, write_val)
+                    # A value the WriteRouter refuses for the object's type never
+                    # reaches it either; the reads keep the object's current value.
+                    if not self._target_accepts(w_dp, write_val):
+                        continue
                     # A value the write-side filters would suppress is never
                     # actually written — it must not seed downstream reads.
                     if not self._write_filters_allow(wnode.data, graph_state.get(wnode.id, {}), write_val, now):
@@ -8927,13 +8933,17 @@ class LogicManager:
           Beyond ±(2**53 - 1) a float no longer holds every integer exactly:
           ``9007199254740993`` arrives as ``9007199254740992.0``. Such a value
           is not converted either, so no other integer than the intended one
-          reaches the bindings.
+          reaches the bindings. Nor is a Festwert like ``1.00000000000000001``,
+          whose fraction only the float conversion dropped; it is written as a
+          plain float.
 
         A malformed id (persisted ``node.data`` is not schema-checked) is left to
         the per-write error handling, so later Write Objects still run.
         """
         if not isinstance(value, list | dict | float):
             return value
+        if isinstance(value, RoundedFractionFloat):
+            return float(value)
         try:
             dp = self._registry.get(uuid.UUID(dp_id_str))
         except (AttributeError, TypeError, ValueError):
@@ -8944,6 +8954,16 @@ class LogicManager:
         if data_type == "INTEGER" and isinstance(value, float) and value.is_integer() and abs(value) <= _MAX_SAFE_FLOAT_INTEGER:
             return int(value)
         return value
+
+    def _target_accepts(self, dp_id_str: Any, value: Any) -> bool:
+        """Whether the WriteRouter propagates *value* to the object *dp_id_str*."""
+        try:
+            dp = self._registry.get(uuid.UUID(dp_id_str))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        if dp is None:
+            return False
+        return DataTypeRegistry.get(getattr(dp, "data_type", None)).accepts(value)
 
     @staticmethod
     def _write_filters_allow(d: dict[str, Any], ns: dict[str, Any], write_val: Any, write_now: datetime) -> bool:

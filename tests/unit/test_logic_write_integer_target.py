@@ -8,6 +8,7 @@ API; the transformation ``round(x)`` makes it an int explicitly.
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -16,8 +17,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from obs.core.write_router import WriteRouter
+from obs.logic.executor import RoundedFractionFloat, _const_number
 from obs.logic.manager import LogicManager
 from obs.logic.models import FlowData
+from obs.models.types import DataTypeRegistry
 
 _SEED_TS = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
@@ -222,3 +225,93 @@ async def test_largest_safe_integer_is_still_written_exactly(const, expected):
 
     assert type(event.value) is int
     assert event.value == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("src_type", "src_value", "mid_type", "mid_value", "expected"),
+    [
+        ("FLOAT", float(2**53), "INTEGER", 2**53, "9007199254740992"),
+        ("INTEGER", 1, "BOOLEAN", True, "True"),
+    ],
+    ids=["unsafe-float-to-integer", "int-to-boolean"],
+)
+async def test_rejected_value_does_not_override_valid_initial_seed(src_type, src_value, mid_type, mid_value, expected):
+    """Review on PR #1553: a write the WriteRouter refuses must not seed downstream reads."""
+    src, intermediate, dst = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    mgr = _manager({src: src_type, intermediate: mid_type, dst: "STRING"}, values={src: src_value, intermediate: mid_value})
+    mgr._graphs = {"g": ("init-chain", True, _init_chain_flow(src, intermediate, dst))}
+
+    await mgr.initialize_graph("g")
+
+    written = {call.args[0].datapoint_id: call.args[0] for call in mgr._event_bus.publish.await_args_list}
+    mid_writer, mid_registry = await _route(written[intermediate], mid_type)
+    mid_writer.assert_not_awaited()
+    mid_registry.report_type_mismatch.assert_awaited_once()
+    dst_writer, _ = await _route(written[dst], "STRING")
+    dst_writer.assert_awaited_once()
+    assert dst_writer.await_args.args[1] == expected
+
+
+@pytest.mark.parametrize("dp_id", ["not-a-uuid", None, str(uuid.uuid4())], ids=["malformed", "missing", "unknown"])
+def test_target_accepts_nothing_for_an_unresolvable_object(dp_id):
+    mgr = _manager({})
+
+    assert mgr._target_accepts(dp_id, 1) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ["9007199254740990.5", "1.00000000000000001", " -1.00000000000000001 "])
+async def test_fraction_lost_before_safe_integer_check_is_not_written(literal):
+    """Review on PR #1553: the Festwert's own fraction decides, not its float rounding."""
+    event = await _run_const("INTEGER", literal)
+
+    assert type(event.value) is float
+    writer, router_registry = await _route(event, "INTEGER")
+    writer.assert_not_awaited()
+    router_registry.report_type_mismatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rounded_fraction_marker_does_not_leave_the_graph():
+    event = await _run_const("FLOAT", "1.00000000000000001")
+
+    assert event.value == 1.0
+    assert type(event.value) is float
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "marked"),
+    [
+        ("1.00000000000000001", 1.0, True),
+        ("42", 42.0, False),
+        ("42.0", 42.0, False),
+        ("42.5", 42.5, False),
+        (7, 7.0, False),
+        ("abc", 0.0, False),
+        ("sNaN", 0.0, False),
+        ("inf", math.inf, False),
+    ],
+)
+def test_const_number_marks_only_a_fraction_lost_to_rounding(raw, expected, marked):
+    value = _const_number(raw)
+
+    assert value == expected
+    assert isinstance(value, RoundedFractionFloat) is marked
+
+
+@pytest.mark.parametrize(
+    ("data_type", "value", "accepted"),
+    [
+        ("UNKNOWN", object(), True),
+        ("INTEGER", 1, True),
+        ("INTEGER", 1.0, False),
+        ("FLOAT", 1, True),
+        ("FLOAT", True, False),
+        ("FLOAT", "1", False),
+        ("BOOLEAN", 1, False),
+        ("STRING", "x", True),
+    ],
+)
+def test_data_type_accepts_what_the_write_router_propagates(data_type, value, accepted):
+    assert DataTypeRegistry.get(data_type).accepts(value) is accepted
