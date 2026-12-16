@@ -1595,3 +1595,49 @@ async def test_broker_change_and_binding_create_are_serialized(client, auth_head
     created = await create
     assert moved.status_code == 200, moved.text
     _assert_alias_conflict(created, topic, topic, owner)
+
+
+@pytest.mark.asyncio(loop_scope="session")  # the registry lock is bound to the app's loop
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+async def test_alias_save_and_binding_create_are_serialized(client, auth_headers, mosquitto_port, monkeypatch, method):
+    """Review on PR #1558: a binding created while an alias is saved is checked against that alias."""
+    import asyncio
+
+    from obs.api.v1 import datapoints
+
+    topic = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+    source = await _create_typed_dp(client, auth_headers, "STRING")
+    instance = await _create_mqtt_instance(client, auth_headers, mosquitto_port, enabled=False)
+    if method == "POST":
+        alias_url = "/api/v1/datapoints/"
+        data = {"name": f"AliasLoop-{uuid.uuid4().hex[:6]}", "data_type": "STRING", "mqtt_alias": topic}
+    else:
+        owner = await _create_typed_dp(client, auth_headers, "STRING")
+        alias_url = f"/api/v1/datapoints/{owner['id']}"
+        data = {"mqtt_alias": topic}
+    checked = asyncio.Event()
+    resume = asyncio.Event()
+    original = datapoints._reject_alias_read_by_binding
+
+    async def pause_after_check(db, alias):
+        await original(db, alias)
+        if alias == topic:
+            checked.set()
+            await resume.wait()
+
+    monkeypatch.setattr(datapoints, "_reject_alias_read_by_binding", pause_after_check)
+    save = asyncio.create_task(client.request(method, alias_url, json=data, headers=auth_headers))
+    create = None
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=3)
+        create = asyncio.create_task(_mqtt_binding(client, auth_headers, source["id"], instance["id"], topic))
+        done, _ = await asyncio.wait({create}, timeout=0.5)
+        # The binding create waits for the lock the alias save holds.
+        assert not done
+    finally:
+        resume.set()
+        saved = await save
+    created = await create
+
+    assert saved.is_success, saved.text
+    _assert_alias_conflict(created, topic, topic, saved.json())

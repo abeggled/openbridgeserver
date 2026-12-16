@@ -401,9 +401,12 @@ async def create_datapoint(
             f"Unknown data_type '{body.data_type}'. Available: {DataTypeRegistry.names()}",
         )
     reg = get_registry()
-    if body.mqtt_alias:
-        await _reject_alias_read_by_binding(get_db(), body.mqtt_alias)
-    dp = await reg.create(body)
+    # Checked and stored under the lock binding create/update check their topic
+    # under, so neither slips in between (#1556).
+    async with _maybe_lock(reg.external_write_lock, bool(body.mqtt_alias)):
+        if body.mqtt_alias:
+            await _reject_alias_read_by_binding(get_db(), body.mqtt_alias)
+        dp = await reg.create(body)
     if request is not None:
         set_contract_audit_resource_id(request, dp.id)
     return _enrich(dp)
@@ -697,7 +700,9 @@ async def update_datapoint(
     # checks the object's type under it, so neither can slip in between the binding
     # check below and the persist. Whether the type changes is decided under the
     # lock, against the type stored then (#1548).
-    async with _maybe_lock(reg.external_write_lock, enabling_external_write or body.data_type is not None):
+    # A new alias takes the lock as well: binding create/update check their topic
+    # against the aliases under it (#1556).
+    async with _maybe_lock(reg.external_write_lock, enabling_external_write or body.data_type is not None or bool(body.mqtt_alias)):
         if enabling_external_write and await _has_write_semantic_binding(db, dp_id):
             # A DataPoint with any enabled, non-MESSAGE adapter binding already
             # has an authoritative external source/sink — a SOURCE-only binding
@@ -723,7 +728,7 @@ async def update_datapoint(
             if body.data_type != (reg.get(dp_id) or current_dp).data_type:
                 await _reject_incompatible_binding(db, dp_id, body.data_type)
 
-        if body.mqtt_alias and body.mqtt_alias != current_dp.mqtt_alias:
+        if body.mqtt_alias and body.mqtt_alias != (reg.get(dp_id) or current_dp).mqtt_alias:
             await _reject_alias_read_by_binding(db, body.mqtt_alias)
 
         coerced: Any = None
