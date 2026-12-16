@@ -29,6 +29,7 @@ from obs.api.authz_service import (
     load_role_grants,
     resolve_datapoint_targets,
 )
+from obs.api.v1.mqtt_alias import conflict_error, find_alias_read_by_binding
 from obs.api.v1.redaction import REDACTED
 from obs.core.registry import get_registry
 from obs.core.system_datapoints import is_system_datapoint
@@ -437,6 +438,23 @@ def _normalize_knx_group_addresses(adapter_type: str, config: dict[str, Any]) ->
     return normalized
 
 
+async def _reject_binding_reading_alias(db: Database, adapter_type: str, direction: str, config: Any, instance_id: str | None) -> None:
+    """422 when an enabled MQTT binding would read a DataPoint's MQTT alias (#1556).
+
+    Callers skip it for a disabled binding: switching a conflicting binding off
+    must stay possible, and switching it on again runs the check. They call it
+    under ``external_write_lock``, which a broker change of the instance holds
+    too, and it reads the instance's config there, so it sees the broker the
+    binding will really use.
+    """
+    if adapter_type != "MQTT":
+        return
+    rows = await db.fetchall("SELECT config FROM adapter_instances WHERE id=?", (instance_id,))
+    conflict = find_alias_read_by_binding(get_registry(), adapter_type, direction, config, next((r["config"] for r in rows), None))
+    if conflict is not None:
+        raise conflict_error(conflict)
+
+
 def _validate_binding_data_type(adapter_type: str, config: dict[str, Any], dp_id: uuid.UUID) -> None:
     """Reject a binding config the target DataPoint type cannot take (#1548).
 
@@ -688,6 +706,8 @@ async def create_binding(
         # Inside the lock, which a DataPoint type change also takes, so the
         # type cannot change between this check and the insert.
         _validate_binding_data_type(adapter_type, config, dp_id)
+        if body.enabled:
+            await _reject_binding_reading_alias(db, adapter_type, body.direction, config, str(body.adapter_instance_id))
         # Inside the lock, which every other binding create/update also takes,
         # so two concurrent creates cannot both pass the uniqueness check.
         if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -842,6 +862,8 @@ async def _update_binding_once(
         # See create_binding(): the type check belongs inside the lock.
         if "config" in updates:
             _validate_binding_data_type(row["adapter_type"], config, dp_id)
+        if enabled and updates.keys() & {"config", "direction", "enabled"}:
+            await _reject_binding_reading_alias(db, row["adapter_type"], direction, config, row["adapter_instance_id"])
         # See create_binding(): the uniqueness check belongs inside the lock.
         if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:
             await _ensure_webhook_slug_free(

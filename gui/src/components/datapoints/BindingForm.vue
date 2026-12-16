@@ -386,6 +386,9 @@ function saveErrorText(detail) {
     const example = formatGa('1/2/3', knxProject.groupAddressStyle)
     return t(`adapters.bindingForm.errors.${detail.code}`, { value: String(detail.value ?? ''), field, example })
   }
+  if (detail?.code === 'mqttAliasReadTopic') {
+    return t('adapters.bindingForm.errors.mqttAliasReadTopic', { alias: detail.alias, topic: detail.topic, datapoint: detail.datapoint_name })
+  }
   return typeof detail === 'string' && detail ? detail : t('common.saveError')
 }
 

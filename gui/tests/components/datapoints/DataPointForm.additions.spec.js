@@ -54,6 +54,20 @@ describe('DataPointForm — saveHandler error', () => {
     expect(w.text()).toContain('Name bereits vergeben')
   })
 
+  it('explains an MQTT alias that a binding reads (#1556)', async () => {
+    const saveHandler = vi.fn().mockRejectedValue({
+      response: { status: 422, data: { detail: {
+        code: 'mqttAliasReadTopic', alias: 'test/status', topic: 'test/status', datapoint_id: 'dp-1', datapoint_name: 'Test Status', message: 'x',
+      } } },
+    })
+    const w = mountForm(null, saveHandler)
+    await w.find('[data-testid="input-name"]').setValue('Test Status')
+    await w.find('form').trigger('submit')
+    await flushPromises()
+    expect(w.text()).toContain('Der MQTT-Alias „test/status“ ist das Topic „test/status“, das eine MQTT-Verknüpfung des Datenpunkts „Test Status“ liest.')
+    expect(w.text()).not.toContain('[object Object]')
+  })
+
   it('shows message error when response has no detail', async () => {
     const saveHandler = vi.fn().mockRejectedValue(new Error('network error'))
     const w = mountForm(null, saveHandler)

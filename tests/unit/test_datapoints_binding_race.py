@@ -43,6 +43,9 @@ class _RegistryStub:
     def get(self, dp_id):
         return self._dp if dp_id == self._dp.id else None
 
+    def all(self):
+        return [self._dp]
+
     def get_value(self, dp_id):
         return None
 
