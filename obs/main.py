@@ -64,6 +64,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     install_webhook_access_log_filter()
     logger.info(f"open bridge server v{__version__} starting …")
 
+    # Before the database: on a full disk its first checkpoint fails with nothing
+    # but "disk I/O error"; this names the cause first (#1555).
+    from obs.db.disk_space import DiskSpaceGuard
+
+    disk_guard = DiskSpaceGuard(settings.database.path)
+    disk_guard.check()
+
     # 1. Database
     db = await init_db(settings.database.path)
     from obs.message_archive import init_message_archive_store
@@ -149,6 +156,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     # 8. Adapters — import triggers @register, then start_all loads DB configs + bindings
     import obs.adapters.anwesenheit.adapter
+    import obs.adapters.go2rtc.adapter
     import obs.adapters.homeassistant.adapter
     import obs.adapters.iobroker.adapter
     import obs.adapters.knx.adapter
@@ -177,7 +185,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # 11. DB-Wartung — periodischer WAL-TRUNCATE-Checkpoint (siehe issue #908)
     from obs.db.maintenance import init_db_maintenance_scheduler
 
-    db_maintenance_scheduler = init_db_maintenance_scheduler(db=db)
+    db_maintenance_scheduler = init_db_maintenance_scheduler(db=db, disk_guard=disk_guard)
 
     # 12. Update-Prüfung (#1370) — publiziert Kanal + installierte Version sofort,
     #     die erste Online-Prüfung folgt mit zufälligem Versatz.
@@ -224,6 +232,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 async def _init_persisted_ringbuffer(db, bus, database_path: str, data_value_event_type) -> None:
     from obs.ringbuffer.persisted_config import (
+        DEFAULT_BATCH_MAX_EVENTS,
+        DEFAULT_BATCH_WINDOW_SECONDS,
         LEGACY_DECISION_PENDING,
         LEGACY_DECISIONS_PROTECTED,
         ensure_legacy_migration_decision,
@@ -284,6 +294,8 @@ async def _init_persisted_ringbuffer(db, bus, database_path: str, data_value_eve
         segment_max_rows=rb_cfg.get("segment_max_rows"),
         segment_max_age=rb_cfg.get("segment_max_age"),
         legacy_retention_protected=decision in LEGACY_DECISIONS_PROTECTED,
+        batch_window_seconds=rb_cfg.get("batch_window_seconds", DEFAULT_BATCH_WINDOW_SECONDS),
+        batch_max_events=rb_cfg.get("batch_max_events", DEFAULT_BATCH_MAX_EVENTS),
     )
     # Ist ein Offline-Migrations-Commit durch (Kopien promotet, Legacy detached), aber die
     # ``migrated``-Entscheidung wurde nie terminal persistiert (im Commit-Fenster unterbrochen

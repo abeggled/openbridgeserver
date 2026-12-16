@@ -44,6 +44,7 @@ from obs.core.url_values import encode_url_value
 from obs.logic import hems_surplus
 from obs.logic.executor import (
     GraphExecutor,
+    NotWholeFloat,
     _OpaqueRecoveredDict,
     _OpaqueRecoveredSet,
     _OpaqueRecoveredStr,
@@ -67,12 +68,16 @@ from obs.logic.variables import (
     value_to_string,
     variable_key,
 )
+from obs.models.types import DataTypeRegistry
 from obs.security.url_targets import resolve_url_target
 
 logger = logging.getLogger(__name__)
 _run_graph_executor_in_worker = asyncio.to_thread
 _run_graph_state_copy_in_worker = asyncio.to_thread
 _run_logic_debug_serialization_in_worker = asyncio.to_thread
+# DNS-Auflösung der API-Client-Ziele (#529); eigener Alias wie oben, damit Tests,
+# die asyncio.to_thread für das WoL-Paket ersetzen, sie nicht mit abfangen.
+_resolve_api_client_targets_in_worker = asyncio.to_thread
 _MISSING_STATE = object()
 
 
@@ -213,6 +218,10 @@ def _copy_graph_worker_state(state: dict[str, Any]) -> tuple[dict[str, Any], dic
     """Create the worker baseline and mutable state away from the event loop."""
     base = _safe_deepcopy_state(state)
     return base, _safe_deepcopy_state(base)
+
+
+# The largest magnitude up to which a float represents every integer exactly (#1551).
+_MAX_SAFE_FLOAT_INTEGER = 2**53 - 1
 
 
 def _same_value(a: Any, b: Any) -> bool:
@@ -427,6 +436,10 @@ _PERSIST_ISOFORMAT_TYPES: dict[str, Callable[[str], Any]] = {
 # _decode_persisted_value can always tell a generated type tag apart from
 # arbitrary application data, however deeply nested.
 _PERSIST_ESCAPED_TAG = "escaped"
+# A NotWholeFloat (#1551) a stateful node holds, e.g. a Memory storing an
+# unparsable Festwert's 0.0. Restored as a plain float, it would be written to an
+# INTEGER object as a whole number after a restart.
+_NOT_WHOLE_FLOAT_TAG = "not_whole_float"
 
 # Bumped whenever the node_state envelope/tagging format changes. Only a
 # row saved *under* this exact version is guaranteed to have every
@@ -533,6 +546,11 @@ def _escape_persist_collision(v: Any) -> Any:
     while work:
         operation, current = work.pop()
         if operation == "visit":
+            if isinstance(current, NotWholeFloat):
+                # json.dumps writes a float subclass as a plain number without
+                # calling default=, so the marker is tagged here (#1551).
+                results.append({_PERSIST_TYPE_TAG: _NOT_WHOLE_FLOAT_TAG, "value": float(current)})
+                continue
             if isinstance(current, _OpaqueRecoveredStr):
                 tag = {_PERSIST_TYPE_TAG: "opaque_str", "value": str(current)}
                 if current.type_name:
@@ -633,6 +651,9 @@ def _decode_persisted_value_recursive(v: Any) -> Any:
                 return Decimal(v.get("value", ""))
             except (InvalidOperation, TypeError):
                 return v
+        if tag == _NOT_WHOLE_FLOAT_TAG:
+            value = v.get("value")
+            return NotWholeFloat(value) if isinstance(value, int | float) and not isinstance(value, bool) else v
         if tag == "opaque_str":
             # _persist_default's catch-all for a type it doesn't otherwise
             # recognize — the original type can't be reconstructed, only its
@@ -714,7 +735,7 @@ def _decode_persisted_value(v: Any) -> Any:
                 continue
 
             tag = current.get(_PERSIST_TYPE_TAG)
-            if tag in {"bytes", "decimal", "opaque_str", *tuple(_PERSIST_ISOFORMAT_TYPES)}:
+            if tag in {"bytes", "decimal", "opaque_str", _NOT_WHOLE_FLOAT_TAG, *tuple(_PERSIST_ISOFORMAT_TYPES)}:
                 results.append(_decode_persisted_value_recursive(current))
                 continue
             if tag == _PERSIST_ESCAPED_TAG:
@@ -1924,6 +1945,10 @@ class LogicManager:
         # recorded its trigger level: an older run finishing later does not
         # overwrite it (runs overlap while one waits on an action).
         self._timer_run_seqs = itertools.count(1)
+        # Run sequence of the latest run that committed each Memory node, per
+        # graph.  Memory commits after a run's async actions, so an older run
+        # resuming late must not overwrite a value a newer run already stored.
+        self._memory_commit_seqs: dict[str, dict[str, int]] = {}
         self._timer_level_seqs: dict[str, dict[str, int]] = {}
         # Replaced when a sheet's timers are forgotten (reset) and dropped when
         # the sheet is deleted, so a run still in flight does not bring them back.
@@ -2031,6 +2056,8 @@ class LogicManager:
             self._prune_graph_executor_lock(graph_id)
         for graph_id in set(self._hysteresis) - live_graph_ids:
             self._hysteresis.pop(graph_id, None)
+        for graph_id in set(self._memory_commit_seqs) - live_graph_ids:
+            self._memory_commit_seqs.pop(graph_id, None)
         for graph_id in (
             set(self._timers) | set(self._timer_epochs) | set(self._timer_level_seqs) | self._timers_adopted | self._timer_dirty
         ) - live_graph_ids:
@@ -3080,7 +3107,12 @@ class LogicManager:
                 now = datetime.now(self._cron_timezone())
                 it = croniter(cron_expr, now)
                 next_dt = it.get_next(datetime)
-                wait_s = max(0.0, (next_dt - now).total_seconds())
+                # Measure the wait in absolute time (#1393). Both values share one
+                # ZoneInfo, and Python subtracts such datetimes as wall clock times,
+                # ignoring the UTC offset: in the repeated hour after the change to
+                # winter time, 02:00 (second pass) minus 02:00:01 (first pass) is -1 s
+                # instead of 3599 s, and the graph fired again and again for an hour.
+                wait_s = max(0.0, next_dt.timestamp() - now.timestamp())
                 logger.debug(
                     "Cron graph %s: sleeping %.0fs until %s",
                     graph_id[:8],
@@ -3093,7 +3125,7 @@ class LogicManager:
                 if entry and entry[1]:  # still exists and enabled
                     g_name, _, flow = entry
                     await self._execute_graph(graph_id, g_name, flow, _cron_fire_overrides([node_id]))
-                    logger.info(
+                    logger.debug(
                         "Cron graph %s (%s) fired at %s",
                         graph_id[:8],
                         g_name,
@@ -3739,6 +3771,13 @@ class LogicManager:
                     write_val = node_out.get("_write_value")
                     if not w_dp or write_val is None:
                         continue
+                    # Downstream reads see what the publish below writes: the value
+                    # fitted to the target object's type (e.g. 42.0 → 42, #1551).
+                    write_val = self._value_for_target(w_dp, write_val)
+                    # A value the WriteRouter refuses for the object's type never
+                    # reaches it either; the reads keep the object's current value.
+                    if not self._target_accepts(w_dp, write_val):
+                        continue
                     # A value the write-side filters would suppress is never
                     # actually written — it must not seed downstream reads.
                     if not self._write_filters_allow(wnode.data, graph_state.get(wnode.id, {}), write_val, now):
@@ -3746,7 +3785,8 @@ class LogicManager:
                     for rnode in flow.nodes:
                         if rnode.type != "datapoint_read" or rnode.data.get("datapoint_id") != w_dp:
                             continue
-                        if seeds.get(rnode.id, {}).get("value") != write_val:
+                        # By type as well: a stale float seed 42.0 equals the written int 42.
+                        if not _same_value(seeds.get(rnode.id, {}).get("value"), write_val):
                             seeds[rnode.id] = {"value": write_val, "changed": False}
                             unseeded.discard(rnode.id)
                             settled = False
@@ -4776,7 +4816,7 @@ class LogicManager:
                             hyst_node["fetched_url"] = url
                             hyst_node["last_fetch_ts"] = execute_now.timestamp()
                             refreshed_ical_nodes.add(node.id)
-                        logger.info("Graph %s: iCal fetched from %s (%d bytes)", graph_id[:8], current_url, len(_resp_bytes))
+                        logger.debug("Graph %s: iCal fetched from %s (%d bytes)", graph_id[:8], current_url, len(_resp_bytes))
                         break
                 except Exception:
                     attempt_completed = True
@@ -4972,6 +5012,10 @@ class LogicManager:
                         pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
                         outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
                         _merge_worker_state(base_hyst, execution_hyst, hyst)
+                        # The worker snapshot is discarded from here on. Point the
+                        # executor at the live state, or the deferred Memory commit
+                        # below would land in that snapshot and be lost (#1263).
+                        executor.hysteresis_state = hyst
                 finally:
                     self._prune_graph_executor_lock(graph_id)
             else:
@@ -6381,7 +6425,7 @@ class LogicManager:
                 outputs[node.id]["latency_ms"] = latency_ms
                 target_set.add(node.id)
                 executed_host_check_nodes.add(node.id)
-                logger.info(
+                logger.debug(
                     "Graph %s: host_check%s %s → reachable=%s latency=%s ms",
                     graph_id[:8],
                     log_suffix,
@@ -6883,12 +6927,18 @@ class LogicManager:
                 target_set.add(node.id)
                 return True
             try:
-                request_urls, pinned_headers, request_extensions = _build_api_client_fetch_targets(url)
+                # DNS-Auflösung im Worker-Thread: ein langsamer Resolver darf den
+                # Event-Loop (Adapter, WebSocket, API) nicht anhalten (#529).
+                request_urls, pinned_headers, request_extensions = await _resolve_api_client_targets_in_worker(_build_api_client_fetch_targets, url)
             except ValueError as exc:
                 logger.warning("Graph %s: blocked api_client target %s: %s", graph_id[:8], url, exc)
                 outputs[node.id].update({"response": str(exc), "status": None, "success": False})
                 target_set.add(node.id)
                 return True
+            # Während der Auflösung kann das Blatt gespeichert oder deaktiviert
+            # worden sein: dieser Lauf startet dann keine Anfrage mehr (#529).
+            if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                raise _ObsoleteGraphExecution
             method = (node.data.get("method", "GET") or "GET").upper()
             content_type = node.data.get("content_type", "application/json")
             resp_type = node.data.get("response_type", "application/json")
@@ -6996,7 +7046,7 @@ class LogicManager:
                 if resp is None:
                     raise last_transport_error
                 outputs[node.id].update(_api_client_response_output(resp, resp_body, resp_type))
-                logger.info(
+                logger.debug(
                     "Graph %s: API %s %s → %d",
                     graph_id[:8],
                     method,
@@ -7367,13 +7417,18 @@ class LogicManager:
                     triggered_api_clients.add(node.id)
                     continue
                 try:
-                    request_urls, pinned_headers, request_extensions = _build_api_client_fetch_targets(url)
+                    request_urls, pinned_headers, request_extensions = await _resolve_api_client_targets_in_worker(
+                        _build_api_client_fetch_targets, url
+                    )
                 except ValueError as exc:
                     logger.warning("Graph %s: blocked api_client target %s: %s", graph_id[:8], url, exc)
                     outputs[node.id].update({"response": str(exc), "status": None, "success": False})
                     post_api_hc_api_clients.add(node.id)
                     triggered_api_clients.add(node.id)
                     continue
+                # Wie in _run_api_client_node: kein Request eines veralteten Laufs (#529).
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
                 method = (node.data.get("method", "GET") or "GET").upper()
                 content_type = node.data.get("content_type", "application/json")
                 resp_type = node.data.get("response_type", "application/json")
@@ -7482,7 +7537,7 @@ class LogicManager:
                     if resp is None:
                         raise last_transport_error
                     outputs[node.id].update(_api_client_response_output(resp, resp_body, resp_type))
-                    logger.info(
+                    logger.debug(
                         "Graph %s: API %s %s → %d",
                         graph_id[:8],
                         method,
@@ -7791,7 +7846,7 @@ class LogicManager:
                 await get_message_archive_service().record(archive_id, **record_kwargs)
                 outputs[node.id]["stored"] = True
                 target_set.add(node.id)
-                logger.info("Graph %s: message archived in %s (msg=%r)", graph_id[:8], archive_id, msg[:40])
+                logger.debug("Graph %s: message archived in %s (msg=%r)", graph_id[:8], archive_id, msg[:40])
                 return True
             except Exception:
                 logger.exception("Graph %s: message archive write failed (node=%s)", graph_id[:8], node.id[:8])
@@ -7965,20 +8020,20 @@ class LogicManager:
                 # targets only; the other providers still deliver.
                 option_errors: list[str] = []
                 if pushover_refs:
-                    pushover_options = {field: node.data.get(field) for field in ("sound", "format", "ttl", "timestamp", "retry", "expire")}
-                    for field in ("url", "url_title", "image_url"):
-                        connected_value = out.get(f"_{field}")
+                    pushover_options = {option: node.data.get(option) for option in ("sound", "format", "ttl", "timestamp", "retry", "expire")}
+                    for option in ("url", "url_title", "image_url"):
+                        connected_value = out.get(f"_{option}")
                         if connected_value is not None:
-                            pushover_options[field] = _msg_to_str(connected_value)
+                            pushover_options[option] = _msg_to_str(connected_value)
                             continue
                         resolved_option = _resolve_node_text(
                             node,
-                            str(node.data.get(field) or ""),
-                            None if field == "url_title" else encode_url_value,
+                            str(node.data.get(option) or ""),
+                            None if option == "url_title" else encode_url_value,
                         )
                         option_errors.extend(resolved_option.errors)
-                        pushover_options[field] = resolved_option.text
-                    pushover_options = {field: value for field, value in pushover_options.items() if value not in (None, "")}
+                        pushover_options[option] = resolved_option.text
+                    pushover_options = {option: value for option, value in pushover_options.items() if value not in (None, "")}
                 if variable_errors:
                     outputs[node.id]["__error__"] = "; ".join(variable_errors)
                     logger.warning("Graph %s: notification variable error: %s", graph_id[:8], outputs[node.id]["__error__"])
@@ -8408,6 +8463,7 @@ class LogicManager:
         # the final graph outputs, not executor placeholders from an earlier pass.
         memory_commit_overrides = _debug_run_overrides(aug_overrides)
         blocked_memory_inputs: set[tuple[str, str]] = set()
+        memory_commit_seqs = self._memory_commit_seqs.setdefault(graph_id, {})
         for memory_node in flow.nodes:
             if memory_node.type != "memory":
                 continue
@@ -8417,7 +8473,13 @@ class LogicManager:
             data_origins = _cf_changed_stateful_relay_origins.get(memory_node.id, {}).get("in", set())
             if data_origins and not any(_origin_pulsed(origin) for origin in data_origins):
                 blocked_memory_inputs.add((memory_node.id, "in"))
-        executor.commit_memory_inputs(outputs, memory_commit_overrides, blocked_memory_inputs)
+            # Runs of a sheet interleave across the awaits above, also across a
+            # save/reload that keeps the state: a newer run that already stored
+            # this Memory value wins over this one (#1263).
+            if memory_commit_seqs.get(memory_node.id, 0) > timer_run_seq:
+                blocked_memory_inputs.update({(memory_node.id, "in"), (memory_node.id, "reset")})
+        for committed_memory_id in executor.commit_memory_inputs(outputs, memory_commit_overrides, blocked_memory_inputs):
+            memory_commit_seqs[committed_memory_id] = timer_run_seq
 
         timer_ids = {node.id for node in flow.nodes if node.type in TIMER_NODE_TYPES}
         pulse_ids = {node_id for node_id in timer_ids if _node_type_by_id.get(node_id) == "timer_pulse"}
@@ -8829,7 +8891,7 @@ class LogicManager:
             dp_id_str = node.data.get("datapoint_id")
             if not dp_id_str:
                 continue
-            write_val = self._serialize_structured_for_target(dp_id_str, write_val)
+            write_val = self._value_for_target(dp_id_str, write_val)
 
             ns = graph_state.setdefault(node.id, {})
             if node_out.get("_skip_unchanged") and "last_write_val" in ns and _same_value(ns["last_write_val"], write_val):
@@ -8868,24 +8930,53 @@ class LogicManager:
                             ns[key] = value
         return published
 
-    def _serialize_structured_for_target(self, dp_id_str: Any, value: Any) -> Any:
-        """Return a list/dict written to a STRING object as JSON text (#999).
+    def _value_for_target(self, dp_id_str: Any, value: Any) -> Any:
+        """Fit a Logic value to the type of the object it is written to.
 
-        Blocks such as the iCalendar filter output a Python list. The WriteRouter
-        only propagates values matching the object's type, so a raw list on a
-        STRING object would be refused as a type mismatch on every refresh.
+        The WriteRouter only propagates values matching the object's type, so a
+        mismatching value would be refused instead of reaching the bindings:
+
+        - A list/dict written to a STRING object becomes JSON text (#999).
+          Blocks such as the iCalendar filter output a Python list.
+        - A whole-number float written to an INTEGER object becomes an int
+          (#1551). Arithmetic and constants deliver ``42`` as ``42.0``. A
+          fractional value stays as it is and is refused like in the REST API;
+          a transformation such as ``round(x)`` makes it an int explicitly.
+          Beyond ±(2**53 - 1) a float no longer holds every integer exactly:
+          ``9007199254740993`` arrives as ``9007199254740992.0``. Such a value
+          is not converted either, so no other integer than the intended one
+          reaches the bindings. Nor is a Festwert like ``1.00000000000000001``,
+          whose fraction only the float conversion dropped, nor the ``0.0`` an
+          unparsable Festwert such as ``42,7`` falls back to; both are written
+          as a plain float.
+
         A malformed id (persisted ``node.data`` is not schema-checked) is left to
         the per-write error handling, so later Write Objects still run.
         """
-        if not isinstance(value, list | dict):
+        if not isinstance(value, list | dict | float):
             return value
+        if isinstance(value, NotWholeFloat):
+            return float(value)
         try:
             dp = self._registry.get(uuid.UUID(dp_id_str))
         except (AttributeError, TypeError, ValueError):
             return value
-        if dp is None or getattr(dp, "data_type", None) != "STRING":
-            return value
-        return json.dumps(value, ensure_ascii=False, default=str)
+        data_type = getattr(dp, "data_type", None)
+        if data_type == "STRING" and isinstance(value, list | dict):
+            return json.dumps(value, ensure_ascii=False, default=str)
+        if data_type == "INTEGER" and isinstance(value, float) and value.is_integer() and abs(value) <= _MAX_SAFE_FLOAT_INTEGER:
+            return int(value)
+        return value
+
+    def _target_accepts(self, dp_id_str: Any, value: Any) -> bool:
+        """Whether the WriteRouter propagates *value* to the object *dp_id_str*."""
+        try:
+            dp = self._registry.get(uuid.UUID(dp_id_str))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        if dp is None:
+            return False
+        return DataTypeRegistry.get(getattr(dp, "data_type", None)).accepts(value)
 
     @staticmethod
     def _write_filters_allow(d: dict[str, Any], ns: dict[str, Any], write_val: Any, write_now: datetime) -> bool:

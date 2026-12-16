@@ -16,9 +16,44 @@ const MiniTarget = defineComponent({
     pageId: { type: String, default: null },
     sessionToken: { type: String, default: null },
     writeContext: { type: Object, default: null },
+    widgetPath: { type: Array, default: null },
   },
-  template: '<div data-testid="mini-target" :data-page-id="pageId" :data-session-token="sessionToken" :data-write-page-id="writeContext && writeContext.pageId"></div>',
+  template: '<div data-testid="mini-target" :data-page-id="pageId" :data-session-token="sessionToken" :data-write-page-id="writeContext && writeContext.pageId" :data-widget-path="widgetPath && widgetPath.join(\'/\')"></div>',
 })
+
+function mountPlan(widgetType: string, widgetPath?: string[]) {
+  return mount(GrundrissWidget, {
+    props: {
+      config: {
+        image: 'data:image/png;base64,AA==',
+        imageNaturalW: 100,
+        imageNaturalH: 100,
+        miniWidgets: [
+          {
+            id: 'mini-1',
+            label: 'Mini',
+            widgetType,
+            config: {},
+            datapointId: null,
+            statusDatapointId: null,
+            x: 50,
+            y: 50,
+            wPx: 40,
+            hPx: 40,
+            visible: true,
+          },
+        ],
+      },
+      datapointId: null,
+      value: null,
+      statusValue: null,
+      editorMode: false,
+      pageId: 'source-page',
+      widgetPath,
+    },
+    global: { mocks: { $t: (key: string) => key } },
+  })
+}
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -28,6 +63,19 @@ beforeEach(() => {
       disconnect() {}
     },
   )
+  WidgetRegistry.register({
+    type: 'Kamera',
+    label: 'Kamera',
+    icon: '',
+    minW: 1,
+    minH: 1,
+    defaultW: 1,
+    defaultH: 1,
+    component: MiniTarget,
+    configComponent: MiniTarget,
+    defaultConfig: {},
+    compatibleTypes: ['*'],
+  })
   WidgetRegistry.register({
     type: 'MiniTarget',
     label: 'MiniTarget',
@@ -86,5 +134,15 @@ describe('Grundriss mini widget context', () => {
     expect(mini.attributes('data-page-id')).toBe('source-page')
     expect(mini.attributes('data-session-token')).toBe('session-1')
     expect(mini.attributes('data-write-page-id')).toBe('source-page')
+  })
+
+  it('gives camera mini widgets the plan widget path for the camera proxy', () => {
+    const mini = mountPlan('Kamera', ['plan']).get('[data-testid="mini-target"]')
+    expect(mini.attributes('data-widget-path')).toBe('plan/mini-1')
+  })
+
+  it('gives other mini widgets and plans without a path no widget path', () => {
+    expect(mountPlan('MiniTarget', ['plan']).get('[data-testid="mini-target"]').attributes('data-widget-path')).toBeUndefined()
+    expect(mountPlan('Kamera').get('[data-testid="mini-target"]').attributes('data-widget-path')).toBeUndefined()
   })
 })

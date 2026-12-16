@@ -23,6 +23,7 @@ Typ-Routen (unverändert):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -60,7 +61,7 @@ from obs.api.v1.bindings import (
     _validate_adapter_binding,
     system_datapoint_bindable,
 )
-from obs.api.v1.redaction import REDACTED, redact_sensitive_fields
+from obs.api.v1.redaction import REDACTED, redact_sensitive_fields, restore_redacted_fields, secret_field_names
 from obs.db.database import Database, get_db
 
 logger = logging.getLogger(__name__)
@@ -410,29 +411,25 @@ def _preserve_redacted_message_config_secrets(stored_config: dict[str, Any], inc
     return merged
 
 
-# Secrets only admins configure: a delegated reader never sees them (#1392, #1448).
-_ADMIN_ONLY_SECRET_FIELDS: dict[str, tuple[str, ...]] = {
-    "HOME_ASSISTANT": ("token",),
-    "MODBUS_TCP": ("tls_client_key_password",),
-}
+def _secret_config_fields(adapter_type: str) -> tuple[str, ...]:
+    """Secret config fields of an adapter type, as its ``config_schema`` marks them (#1400)."""
+    cls = adapter_registry.get_class(adapter_type)
+    return secret_field_names(getattr(cls, "config_schema", None))
 
 
 def _redact_instance_config(adapter_type: str, config: dict[str, Any], *, privileged: bool = False) -> dict[str, Any]:
     if adapter_type == "MESSAGE":
         return _redact_message_config(config)
-    secret_fields = _ADMIN_ONLY_SECRET_FIELDS.get(adapter_type)
-    if secret_fields and not privileged:
-        return redact_sensitive_fields(config, secret_fields)
-    return config
+    if privileged:
+        # Admins configure instances in the Admin GUI and keep seeing the real values.
+        return config
+    # Delegated readers never see a secret the schema marks with `format: password` (#1392, #1400).
+    return redact_sensitive_fields(config, _secret_config_fields(adapter_type))
 
 
-def _restore_redacted_token(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Keep a stored admin-only secret when a client sends the redacted placeholder back."""
-    restored = incoming
-    for field in _ADMIN_ONLY_SECRET_FIELDS.get(adapter_type, ()):
-        if incoming.get(field) == REDACTED:
-            restored = {**restored, field: stored.get(field, "")}
-    return restored
+def _restore_redacted_secrets(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Keep the stored secrets wherever a client sends the redacted placeholder back."""
+    return restore_redacted_fields(stored, incoming, _secret_config_fields(adapter_type))
 
 
 def _instance_out(row: Any, instance: Any | None, *, privileged: bool) -> AdapterInstanceOut:
@@ -696,7 +693,7 @@ async def update_instance(
         enabled_new = body.enabled if body.enabled is not None else bool(row["enabled"])
         config_raw = row["config"]
         if body.config is not None:
-            config_new = _restore_redacted_token(row["adapter_type"], json.loads(config_raw) if config_raw else {}, body.config)
+            config_new = _restore_redacted_secrets(row["adapter_type"], json.loads(config_raw) if config_raw else {}, body.config)
             if row["adapter_type"] == "MESSAGE":
                 stored_config = json.loads(config_raw) if config_raw else {}
                 try:
@@ -729,13 +726,27 @@ async def update_instance(
                 await _validate_message_config_preserves_binding_targets(str(instance_id), config_new, db)
             config_raw = json.dumps(config_new)
 
+        from obs.api.v1.mqtt_alias import conflict_error, find_alias_read_by_instance, instance_change_needs_alias_check
+
         now = datetime.now(UTC).isoformat()
-        await db.execute_and_commit(
-            """UPDATE adapter_instances
-               SET name=?, config=?, enabled=?, updated_at=?
-               WHERE id=?""",
-            (name_new, config_raw, int(enabled_new), now, str(instance_id)),
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            if row["adapter_type"] == "MQTT" and instance_change_needs_alias_check(row["config"], config_raw, bool(row["enabled"]), enabled_new):
+                # A broker change can make an existing reading binding read a
+                # DataPoint's MQTT alias on the broker OBS publishes to (#1556).
+                # Checked and stored under the lock binding create/update check
+                # their alias under, so neither slips in between.
+                from obs.core.registry import get_registry
+
+                await stack.enter_async_context(get_registry().external_write_lock)
+                conflict = await find_alias_read_by_instance(db, str(instance_id), json.loads(config_raw or "{}"))
+                if conflict is not None:
+                    raise conflict_error(conflict)
+            await db.execute_and_commit(
+                """UPDATE adapter_instances
+                   SET name=?, config=?, enabled=?, updated_at=?
+                   WHERE id=?""",
+                (name_new, config_raw, int(enabled_new), now, str(instance_id)),
+            )
 
         # Hot-reload: Instanz neu starten
         from obs.core.event_bus import get_event_bus
@@ -823,7 +834,7 @@ async def test_instance(
 
     if body and body.config:
         stored = json.loads(row["config"]) if row["config"] else {}
-        config_dict = _restore_redacted_token(row["adapter_type"], stored, body.config)  # bereits dict durch Pydantic
+        config_dict = _restore_redacted_secrets(row["adapter_type"], stored, body.config)  # bereits dict durch Pydantic
     else:
         raw = row["config"] or "{}"
         config_dict = json.loads(raw) if isinstance(raw, str) else raw
@@ -2565,13 +2576,10 @@ async def update_adapter_config(
     cls = adapter_registry.get_class(adapter_type)
     if cls is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Adapter '{adapter_type}' nicht registriert")
-    config_new = body.config
-    if adapter_type in _ADMIN_ONLY_SECRET_FIELDS:
-        row = await db.fetchone("SELECT config FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
-        config_new = _restore_redacted_token(adapter_type, json.loads(row["config"]) if row is not None and row["config"] else {}, body.config)
+    row = await db.fetchone("SELECT config FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
+    stored_config = json.loads(row["config"]) if row is not None and row["config"] else {}
+    config_new = _restore_redacted_secrets(adapter_type, stored_config, body.config)
     if adapter_type == "MESSAGE":
-        row = await db.fetchone("SELECT * FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
-        stored_config = json.loads(row["config"]) if row is not None and row["config"] else {}
         try:
             config_new = _preserve_redacted_message_config_secrets(stored_config, body.config)
             _reject_unresolved_redacted_message_config(config_new)
@@ -2612,7 +2620,7 @@ async def get_adapter_config(
         return AdapterConfigOut(adapter_type=adapter_type, config={}, enabled=True, updated_at=None)
     return AdapterConfigOut(
         adapter_type=adapter_type,
-        # Readable by every authenticated user: never show the HA token here.
+        # Readable by every authenticated user: never show a schema-marked secret here.
         config=_redact_instance_config(adapter_type, json.loads(row["config"])),
         enabled=bool(row["enabled"]),
         updated_at=row["updated_at"],

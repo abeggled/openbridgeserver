@@ -166,7 +166,7 @@ class WriteRouter:
         """
         from obs.models.types import DataTypeRegistry
 
-        logger.info("WriteRouter.handle: dp_id=%s payload=%r", dp_id, raw_payload)
+        logger.debug("WriteRouter.handle: dp_id=%s payload=%r", dp_id, raw_payload)
         dp = self._registry.get(dp_id)
         if dp is None:
             logger.warning("Write request for unknown DataPoint %s — ignored", dp_id)
@@ -204,7 +204,7 @@ class WriteRouter:
                     raw_payload,
                 )
                 return
-        logger.info("WriteRouter: dp=%s value=%r (type=%s)", dp.name, value, dp.data_type)
+        logger.debug("WriteRouter: dp=%s value=%r (type=%s)", dp.name, value, dp.data_type)
 
         if has_writable_bindings:
             await self._write_to_dest_bindings(
@@ -233,7 +233,7 @@ class WriteRouter:
         Called by the EventBus whenever a SOURCE/BOTH binding delivers a new value.
         The originating binding (event.binding_id) is skipped to avoid loopback.
         """
-        logger.info(
+        logger.debug(
             "WriteRouter.handle_value_event: dp=%s value=%r source_binding=%s",
             event.datapoint_id,
             event.value,
@@ -260,17 +260,15 @@ class WriteRouter:
 
         dt = DataTypeRegistry.get(dp.data_type)
         value = event.value
-        if dt.name != "UNKNOWN" and not isinstance(value, dt.python_type):
-            allow_float_numeric = dt.name == "FLOAT" and isinstance(value, int | float) and not isinstance(value, bool)
-            if not allow_float_numeric:
-                logger.warning(
-                    "WriteRouter: skip DataValueEvent for dp=%s due to type mismatch (expected=%s got=%s)",
-                    event.datapoint_id,
-                    dt.python_type.__name__,
-                    type(value).__name__,
-                )
-                await self._report_type_mismatch(event, dt.python_type.__name__, type(value).__name__)
-                return
+        if not dt.accepts(value):
+            logger.warning(
+                "WriteRouter: skip DataValueEvent for dp=%s due to type mismatch (expected=%s got=%s)",
+                event.datapoint_id,
+                dt.python_type.__name__,
+                type(value).__name__,
+            )
+            await self._report_type_mismatch(event, dt.python_type.__name__, type(value).__name__)
+            return
 
         await self._clear_type_mismatch(event.datapoint_id)
         if getattr(event, "suppress_write_propagation", False):
@@ -432,7 +430,7 @@ class WriteRouter:
             logger.debug("No writable bindings for DataPoint %s", dp_id)
             return
 
-        logger.info("WriteRouter: %d writable binding(s) for dp %s", len(rows), dp_id)
+        logger.debug("WriteRouter: %d writable binding(s) for dp %s", len(rows), dp_id)
         confirmation_action_token = None if suppress_confirmation_actions else ConfirmationActionToken()
         confirmation_order_tracker = getattr(self, "_confirmation_order_tracker", None)
         if confirmation_order_tracker is None:
@@ -574,7 +572,7 @@ class WriteRouter:
                     self._last_value[binding.id] = cache_value  # Original für Delta/OnChange
                 else:
                     self._last_value.pop(binding.id, None)
-                logger.info(
+                logger.debug(
                     "WriteRouter: wrote to adapter=%s instance=%s binding=%s value=%r",
                     binding.adapter_type,
                     binding.adapter_instance_id,

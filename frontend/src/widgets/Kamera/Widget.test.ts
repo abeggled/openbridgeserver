@@ -6,6 +6,7 @@ import KameraWidget from './Widget.vue'
 import { AUTH_TOKEN_REFRESHED_EVENT, notifyAuthTokenRefreshed } from '@/utils/authEvents'
 
 const router = vi.hoisted(() => ({ push: vi.fn(), back: vi.fn() }))
+const storeState = vi.hoisted(() => ({ isAdmin: false }))
 const route = reactive({ params: { id: 'overview' }, fullPath: '/overview' })
 
 vi.mock('vue-router', () => ({
@@ -18,6 +19,7 @@ vi.mock('@/stores/visu', () => ({
     getChildren: () => [],
     hasSessionToken: () => false,
     isLoggedIn: false,
+    get isAdmin() { return storeState.isAdmin },
   }),
 }))
 
@@ -29,6 +31,7 @@ function mountWidget(
   editorMode = false,
   pageId?: string | null,
   sessionToken?: string | null,
+  widgetPath?: string[],
 ) {
   return mount(KameraWidget, {
     props: {
@@ -39,6 +42,7 @@ function mountWidget(
       editorMode,
       pageId,
       sessionToken,
+      widgetPath,
     },
     global: {
       mocks: { $t: (key: string) => key },
@@ -51,6 +55,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  storeState.isAdmin = false
   localStorage.clear()
   window.history.replaceState(null, '')
   router.push.mockReset()
@@ -111,67 +116,122 @@ describe('Kamera Widget.vue', () => {
     expect(wrapper.find('img').attributes('src')).not.toContain('_token=')
   })
 
-  it('embeds basic auth credentials in URL', () => {
+  // ── Zugangsdaten bleiben auf dem Server (#1504) ─────────────────────────────
+  function proxyParams(wrapper: ReturnType<typeof mountWidget>): URLSearchParams {
+    const src = wrapper.get('img').attributes('src') ?? ''
+    expect(src.startsWith('/api/v1/camera/proxy?')).toBe(true)
+    return new URLSearchParams(src.split('?')[1])
+  }
+
+  const CREDENTIAL_PARAMS = ['username', 'password', 'apikey_param', 'apikey_value']
+
+  it.each([
+    ['basic', { authType: 'basic', username: 'admin', password: '[redacted]' }],
+    ['legacy basic', { authType: 'Basic Auth (Benutzername / Passwort)', username: 'admin', password: '[redacted]' }],
+    ['api key', { authType: 'apikey', apiKeyParam: 'token', apiKeyValue: '[redacted]' }],
+    ['legacy api key', { authType: 'API-Key (Query-Parameter)', apiKeyParam: 'token', apiKeyValue: '[redacted]' }],
+  ])('forces the proxy for %s credentials and never sends them from the viewer', (_name, auth) => {
     const wrapper = mountWidget({
       url: 'http://camera.local/stream.mjpeg',
       streamType: 'mjpeg',
+      useProxy: false,
+      ...auth,
+    }, false, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.get('url')).toBe('http://camera.local/stream.mjpeg')
+    expect(params.get('page_id')).toBe('page-1')
+    for (const name of CREDENTIAL_PARAMS) expect(params.has(name)).toBe(false)
+    expect(wrapper.html()).not.toContain('redacted')
+  })
+
+  it('sends draft basic credentials only from the admin editor preview', () => {
+    storeState.isAdmin = true
+    const wrapper = mountWidget({
+      url: 'http://camera.local/stream.mjpeg',
       authType: 'basic',
       username: 'admin',
       password: 'secret',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://admin:secret@camera.local/stream.mjpeg')
+    }, true, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.get('editor_preview')).toBe('1')
+    expect(params.get('username')).toBe('admin')
+    expect(params.get('password')).toBe('secret')
   })
 
-  it('normalizes legacy full-text authType for Basic Auth', () => {
+  it('sends a draft API key only from the admin editor preview', () => {
+    storeState.isAdmin = true
     const wrapper = mountWidget({
       url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
-      authType: 'Basic Auth (Benutzername / Passwort)',
-      username: 'admin',
-      password: 'secret',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://admin:secret@camera.local/stream.mjpeg')
-  })
-
-  it('normalizes legacy full-text authType for API key', () => {
-    const wrapper = mountWidget({
-      url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
-      authType: 'API-Key (Query-Parameter)',
-      apiKeyParam: 'token',
-      apiKeyValue: 'abc123',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://camera.local/stream.mjpeg?token=abc123')
-  })
-
-  it('appends API key as query parameter', () => {
-    const wrapper = mountWidget({
-      url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
       authType: 'apikey',
       apiKeyParam: 'token',
       apiKeyValue: 'abc123',
-      useProxy: false,
-    })
-    expect(wrapper.find('img').attributes('src')).toBe('http://camera.local/stream.mjpeg?token=abc123')
+    }, true, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.get('apikey_param')).toBe('token')
+    expect(params.get('apikey_value')).toBe('abc123')
+    expect(params.has('username')).toBe(false)
   })
 
-  it('builds proxy URL for basic auth', () => {
+  it('sends no credentials from the editor preview when none are set', () => {
+    storeState.isAdmin = true
+    const wrapper = mountWidget({ url: 'http://camera.local/stream.mjpeg', authType: 'none', useProxy: true }, true)
+
+    const params = proxyParams(wrapper)
+    for (const name of CREDENTIAL_PARAMS) expect(params.has(name)).toBe(false)
+  })
+
+  // Delegierte Seiten-Bearbeiter sind keine Admins: die Entwurfs-Route gibt ihnen 403,
+  // also lädt ihr Editor die gespeicherte Kamera über die Seite (#1504, Review).
+  it('does not require admin draft mode for a stored redacted camera in the editor', () => {
+    const widget = mountWidget({
+      url: 'http://camera.local/snapshot.jpg',
+      streamType: 'snapshot',
+      useProxy: false,
+      authType: 'apikey',
+      apiKeyParam: 'token',
+      apiKeyValue: '[redacted]',
+    }, true, 'page-1')
+    try {
+      const params = proxyParams(widget)
+      expect(params.has('editor_preview')).toBe(false)
+      expect(params.get('page_id')).toBe('page-1')
+      for (const name of CREDENTIAL_PARAMS) expect(params.has(name)).toBe(false)
+    } finally {
+      widget.unmount()
+    }
+  })
+
+  it('loads a proxied camera without credentials through the page in a delegated editor', () => {
+    const wrapper = mountWidget(undefined, true, 'page-1')
+
+    const params = proxyParams(wrapper)
+    expect(params.has('editor_preview')).toBe(false)
+    expect(params.get('page_id')).toBe('page-1')
+  })
+
+  it.each([
+    ['basic without user name', { authType: 'basic', username: '', password: 'secret' }],
+    ['api key without value', { authType: 'apikey', apiKeyParam: 'token', apiKeyValue: '' }],
+    ['api key without parameter', { authType: 'apikey', apiKeyParam: '', apiKeyValue: 'abc' }],
+  ])('loads the camera directly for %s', (_name, auth) => {
+    const wrapper = mountWidget({ url: 'http://camera.local/stream.mjpeg', useProxy: false, ...auth })
+    expect(wrapper.get('img').attributes('src')).toBe('http://camera.local/stream.mjpeg')
+  })
+
+  it('refuses HLS with credentials instead of playing it through the proxy', () => {
     const wrapper = mountWidget({
-      url: 'http://camera.local/stream.mjpeg',
-      streamType: 'mjpeg',
+      url: 'http://camera.local/live.m3u8',
+      streamType: 'hls',
       authType: 'basic',
       username: 'admin',
-      password: 'secret',
-      useProxy: true,
-    })
-    const src = wrapper.find('img').attributes('src') ?? ''
-    expect(src).toContain('/api/v1/camera/proxy')
-    expect(src).toContain('username=admin')
-    expect(src).toContain('password=secret')
+      password: '[redacted]',
+    }, false, 'page-1')
+
+    expect(wrapper.find('[data-testid="kamera-hls-credentials"]').text()).toBe('widgets.kamera.hlsCredentialsUnsupported')
+    expect(wrapper.find('video').exists()).toBe(false)
   })
 
   it('adds the viewer page id to proxied camera URLs', () => {
@@ -188,6 +248,14 @@ describe('Kamera Widget.vue', () => {
     expect(params.get('page_id')).toBe('page-1')
   })
 
+  it('names the requesting widget so the proxy picks its own configuration', () => {
+    const wrapper = mountWidget(undefined, false, 'page-1', null, ['plan', 'mini-1'])
+
+    const src = wrapper.get('img').attributes('src') ?? ''
+    const params = new URLSearchParams(src.split('?')[1])
+    expect(params.getAll('widget_id')).toEqual(['plan', 'mini-1'])
+  })
+
   it('adds the protected page session token to proxied camera URLs', () => {
     const wrapper = mountWidget(undefined, false, 'page-1', 'session-1')
 
@@ -200,6 +268,7 @@ describe('Kamera Widget.vue', () => {
   })
 
   it('marks proxied editor previews so draft camera URLs are not page-config scoped', () => {
+    storeState.isAdmin = true
     const wrapper = mountWidget(undefined, true, 'page-1', 'session-1')
 
     const src = wrapper.get('img').attributes('src')

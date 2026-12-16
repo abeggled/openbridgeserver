@@ -159,7 +159,8 @@
         "time": "Time",
         "radiation": "Radiation",
         "other": "Other"
-      }
+      },
+      "mqttAliasReadTopic": "The MQTT alias “{alias}” is read by an MQTT binding of data point “{datapoint}” with topic “{topic}”. OBS would read its own values back. Please choose another alias."
     },
     "delete": {
       "confirm": "Really delete data point?",
@@ -430,7 +431,8 @@
         "knxGroupAddressMissing": "Please enter a group address, for example {example}.",
         "knxGroupAddressInvalid": "“{value}” is not a valid {field}. An address in this project looks like this: {example}",
         "knxFieldGroupAddress": "group address",
-        "knxFieldStateGroupAddress": "feedback group address"
+        "knxFieldStateGroupAddress": "feedback group address",
+        "mqttAliasReadTopic": "The topic “{topic}” reads the MQTT alias “{alias}” of data point “{datapoint}”. OBS would read its own values back. Please choose another topic or remove the alias."
       },
       "knxSection": "KNX binding",
       "dptLabel": "DPT *",
@@ -474,6 +476,15 @@
       "modbusHoldingRegister": "Holding register",
       "modbusInputRegister": "Input register",
       "modbusDiscreteInput": "Discrete input",
+      "modbusTextGroup": "Text",
+      "modbusFormatString": "Text (ASCII)",
+      "modbusStringCountHint": "Number of registers in the text block, 1 to {n}. Each register holds 2 characters.",
+      "modbusStringHint": "The text is read in one request from the start address. It ends at the first NUL byte; spaces are kept. Characters outside printable ASCII cause a read error.",
+      "modbusStringByteOrderHint": "Big endian: the high byte of a register is the first character.",
+      "modbusStringAscending": "Ascending addresses",
+      "modbusStringDescending": "Descending addresses",
+      "modbusStringWordOrderHint": "Order in which the registers are joined into the text.",
+      "modbusStringReadOnlyHint": "Text registers are read only.",
       "bigEndian": "Big endian",
       "littleEndian": "Little endian",
       "samplePayloadLabel": "Sample payload",
@@ -1317,6 +1328,40 @@
         "autoreset_delay_ms": {
           "title": "Reset delay (ms)"
         }
+      },
+      "GO2RTC": {
+        "server_type": {
+          "title": "Server type",
+          "description": "go2rtc: standalone go2rtc instance, every stream is its own choice. frigate: Frigate NVR, the widget offers its cameras with main and sub stream."
+        },
+        "host": {
+          "title": "Host",
+          "description": "Hostname or IP address of the go2rtc or Frigate server"
+        },
+        "port": {
+          "title": "Port",
+          "description": "Empty = default of the server type: go2rtc 1984, Frigate 5000 (internal API without login). Frigate with login: 8971, usually with SSL/TLS."
+        },
+        "ssl": {
+          "title": "Use SSL/TLS",
+          "description": "Connect via HTTPS/WSS instead of HTTP/WS"
+        },
+        "verify_tls": {
+          "title": "Verify certificate",
+          "description": "Turn off for self-signed certificates"
+        },
+        "username": {
+          "title": "Username",
+          "description": "Optional. go2rtc: api.username from the go2rtc configuration. Frigate: user for the login on port 8971."
+        },
+        "password": {
+          "title": "Password",
+          "description": "Password for the username"
+        },
+        "mse_mode": {
+          "title": "MSE transport",
+          "description": "direct: the browser fetches the MSE stream itself (no load on OBS; only without login and without an HTTPS Visu). proxy: OBS relays the stream (remote access, HTTPS Visu or login). WebRTC media always flow directly."
+        }
       }
     },
     "statusDetail": {
@@ -1363,7 +1408,11 @@
       "haActionFailed": "Home Assistant rejected {action}",
       "modbusTlsConfigError": "Invalid TLS configuration: {error}",
       "modbusTlsCertificateRejected": "TLS certificate of {host}:{port} rejected: {reason}",
-      "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}"
+      "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}",
+      "streamSourceNoHost": "No host configured",
+      "streamSourceConnected": "Connected",
+      "streamSourceDisconnected": "Disconnected",
+      "streamSourceUnreachable": "Unreachable: {error}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter type '{type}' not registered",
@@ -1852,6 +1901,12 @@
     "segmentRatioHint": "For segment-granular retention to work, each retention limit that is set (size, rows, age) must be at least three times the corresponding segment threshold.",
     "segmentRatioError": "The segmentation is too coarse for the chosen retention: each retention limit that is set (size, rows, age) must be at least three times the corresponding segment threshold.",
     "validationSegmentMaxAge": "The segment age must be at least 5 minutes.",
+    "batchWindow": "Write batch window (seconds)",
+    "batchWindowHint": "The monitor collects events and writes them as one block: after this time or as soon as the block size is reached. This reduces wear on the storage device. After a crash or power loss, at most the collected events are lost. 0 writes each event immediately.",
+    "validationBatchWindow": "The batch window must be between 0 and 60 seconds.",
+    "batchMaxEvents": "Write block size (events)",
+    "batchMaxEventsHint": "When this many events are collected, the monitor writes at once, even before the batch window ends.",
+    "validationBatchMaxEvents": "The block size must be between 1 and 1000 events.",
     "validationSegmentMaxBytes": "The segment size must be greater than 0.",
     "validationSegmentMaxRows": "The segment row count must be greater than 0.",
     "segmentsButton": "Segments",

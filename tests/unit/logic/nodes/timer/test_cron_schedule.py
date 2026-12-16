@@ -8,7 +8,7 @@ instead of logging a traceback every minute from the cron loop.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -215,3 +215,90 @@ async def test_cron_loop_error_names_node_and_expression(caplog):
     message = caplog.records[0].getMessage()
     assert "node=cron-nod" in message
     assert "'not-a-valid-cron-expression'" in message
+
+
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+def _utc(iso):
+    return datetime.fromisoformat(iso).replace(tzinfo=UTC)
+
+
+class _Clock:
+    """Fake wall clock for ``_cron_loop``: ``sleep`` advances it instead of waiting."""
+
+    def __init__(self, start_utc, stop_utc=None):
+        self.now_utc = start_utc
+        self.stop_utc = stop_utc
+        self.sleeps = []
+
+    def datetime_class(self):
+        clock = self
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.now_utc.astimezone(tz)
+
+        return _FakeDatetime
+
+    async def sleep(self, seconds):
+        import asyncio
+
+        self.sleeps.append(seconds)
+        if self.stop_utc is None:
+            raise asyncio.CancelledError()
+        self.now_utc += timedelta(seconds=seconds)
+        if self.now_utc > self.stop_utc or len(self.sleeps) > 50:
+            raise asyncio.CancelledError()
+
+
+async def _run_cron_loop(mgr, clock, expr):
+    import asyncio
+
+    with (
+        patch("obs.logic.manager.datetime", clock.datetime_class()),
+        patch("obs.logic.manager.asyncio.sleep", clock.sleep),
+    ):
+        task = asyncio.create_task(mgr._cron_loop("graph-0001", "cron-node-1", expr))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+class TestCronLoopAcrossDst:
+    """The wait until the next slot is measured in absolute time (#1393)."""
+
+    @pytest.mark.parametrize(
+        ("now_utc", "expected_wait"),
+        [
+            # 25.10.2026, Europe/Berlin: 03:00 CEST becomes 02:00 CET, 02:00-03:00 occurs twice.
+            ("2026-10-25T00:00:01", 3599.0),  # 02:00:01 CEST -> 02:00 CET
+            ("2026-10-25T00:30:00", 1800.0),  # 02:30 CEST    -> 02:00 CET
+            ("2026-10-25T01:30:00", 1800.0),  # 02:30 CET     -> 03:00 CET
+            # 28.03.2027: 02:00 CET becomes 03:00 CEST, 02:00-03:00 does not exist.
+            ("2027-03-28T00:30:00", 1800.0),  # 01:30 CET     -> 03:00 CEST
+            ("2026-11-15T11:03:00", 3420.0),  # ordinary hour: 12:03 CET -> 13:00 CET
+        ],
+    )
+    async def test_waits_the_real_time_until_the_next_slot(self, now_utc, expected_wait):
+        mgr = _manager("0 * * * *")
+        mgr._app_config["timezone"] = "Europe/Berlin"
+        clock = _Clock(_utc(now_utc))
+        await _run_cron_loop(mgr, clock, "0 * * * *")
+        assert clock.sleeps == [expected_wait]
+
+    async def test_hourly_trigger_fires_once_per_hour_through_the_repeated_hour(self):
+        mgr = _manager("0 * * * *")
+        mgr._app_config["timezone"] = "Europe/Berlin"
+        fired_at = []
+        clock = _Clock(_utc("2026-10-24T23:30:00"), stop_utc=_utc("2026-10-25T02:30:00"))  # 01:30 CEST .. 03:30 CET
+
+        async def _execute(*_args, **_kwargs):
+            fired_at.append(clock.now_utc)
+
+        mgr._execute_graph = _execute
+        await _run_cron_loop(mgr, clock, "0 * * * *")
+
+        # 02:00 CEST, 02:00 CET, 03:00 CET: one hour apart each, no burst in between.
+        assert fired_at == [_utc("2026-10-25T00:00:00"), _utc("2026-10-25T01:00:00"), _utc("2026-10-25T02:00:00")]
+        assert [dt.astimezone(BERLIN).strftime("%H:%M%z") for dt in fired_at] == ["02:00+0200", "02:00+0100", "03:00+0100"]

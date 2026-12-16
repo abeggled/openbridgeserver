@@ -37,7 +37,9 @@ from obs.api.v1.bindings import (
     _json_config,
     _normalize_knx_group_addresses,
     _validate_adapter_binding,
+    _validate_binding_data_type,
     _webhook_config_with_token,
+    find_binding_rejecting_data_type,
 )
 from obs.api.v1.knxproj import GroupAddressMergeConflict, _merge_conflicts, _save_group_address_style, _stored_group_address_style
 from obs.api.v1.services.hierarchy_lifecycle import collect_hierarchy_tree_node_ids, delete_hierarchy_grants
@@ -842,6 +844,10 @@ async def import_config(
     # enabling a requested opt-in is deferred to the post-bindings pass further
     # down, once the full, final topology is known.
     requested_external_write: dict[uuid.UUID, bool] = {}
+    # A type change an existing binding cannot follow waits for the bindings below:
+    # the document may replace that binding. It is applied afterwards only if the
+    # bindings then stored allow it (#1548).
+    deferred_type_changes: dict[uuid.UUID, str] = {}
     for dp_data in body.datapoints:
         try:
             dp_id = uuid.UUID(dp_data.id)
@@ -853,18 +859,25 @@ async def import_config(
             if existing:
                 from obs.models.datapoint import DataPointUpdate
 
-                await reg.update(
-                    dp_id,
-                    DataPointUpdate(
-                        name=dp_data.name,
-                        data_type=dp_data.data_type,
-                        unit=dp_data.unit,
-                        tags=dp_data.tags,
-                        mqtt_alias=dp_data.mqtt_alias,
-                        control_class=dp_data.control_class,
-                        external_write_enabled=False,
-                    ),
-                )
+                # Under the lock binding create/update check the type with, like
+                # the DataPoint PATCH.
+                async with reg.external_write_lock:
+                    data_type = dp_data.data_type
+                    if data_type != existing.data_type and await find_binding_rejecting_data_type(db, dp_id, data_type) is not None:
+                        deferred_type_changes[dp_id] = data_type
+                        data_type = existing.data_type
+                    await reg.update(
+                        dp_id,
+                        DataPointUpdate(
+                            name=dp_data.name,
+                            data_type=data_type,
+                            unit=dp_data.unit,
+                            tags=dp_data.tags,
+                            mqtt_alias=dp_data.mqtt_alias,
+                            control_class=dp_data.control_class,
+                            external_write_enabled=False,
+                        ),
+                    )
                 result.datapoints_updated += 1
             else:
                 dp = DataPoint(
@@ -1007,58 +1020,76 @@ async def import_config(
                 # DataPoint; an import must not be a way around that.
                 if b_data.enabled:
                     _ensure_webhook_target_allowed(uuid.UUID(b_data.datapoint_id))
-            if existing_binding:
-                await db.execute_and_commit(
-                    """UPDATE adapter_bindings
-                       SET direction=?, config=?, enabled=?,
-                           value_formula=?, send_throttle_ms=?, send_on_change=?,
-                           send_min_delta=?, send_min_delta_pct=?,
-                           updated_at=?
-                       WHERE id=?""",
-                    (
-                        b_data.direction,
-                        json.dumps(stored_config),
-                        int(b_data.enabled),
-                        formula,
-                        b_data.send_throttle_ms,
-                        int(b_data.send_on_change),
-                        b_data.send_min_delta,
-                        b_data.send_min_delta_pct,
-                        now,
-                        b_id,
-                    ),
-                )
-                result.bindings_updated += 1
-            else:
-                await db.execute_and_commit(
-                    """INSERT INTO adapter_bindings
-                       (id, datapoint_id, adapter_type, adapter_instance_id,
-                        direction, config, enabled,
-                        value_formula, send_throttle_ms, send_on_change,
-                        send_min_delta, send_min_delta_pct,
-                        created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        b_id,
-                        b_data.datapoint_id,
-                        b_data.adapter_type,
-                        b_data.adapter_instance_id,
-                        b_data.direction,
-                        json.dumps(stored_config),
-                        int(b_data.enabled),
-                        formula,
-                        b_data.send_throttle_ms,
-                        int(b_data.send_on_change),
-                        b_data.send_min_delta,
-                        b_data.send_min_delta_pct,
-                        now,
-                        now,
-                    ),
-                )
-                result.bindings_created += 1
+            # Checked and written under the lock a DataPoint type change holds, so the
+            # type cannot change between this check and the write (#1548).
+            async with reg.external_write_lock:
+                _validate_binding_data_type(effective_adapter_type, config, uuid.UUID(str(effective_dp_id)))
+                if existing_binding:
+                    await db.execute_and_commit(
+                        """UPDATE adapter_bindings
+                           SET direction=?, config=?, enabled=?,
+                               value_formula=?, send_throttle_ms=?, send_on_change=?,
+                               send_min_delta=?, send_min_delta_pct=?,
+                               updated_at=?
+                           WHERE id=?""",
+                        (
+                            b_data.direction,
+                            json.dumps(stored_config),
+                            int(b_data.enabled),
+                            formula,
+                            b_data.send_throttle_ms,
+                            int(b_data.send_on_change),
+                            b_data.send_min_delta,
+                            b_data.send_min_delta_pct,
+                            now,
+                            b_id,
+                        ),
+                    )
+                    result.bindings_updated += 1
+                else:
+                    await db.execute_and_commit(
+                        """INSERT INTO adapter_bindings
+                           (id, datapoint_id, adapter_type, adapter_instance_id,
+                            direction, config, enabled,
+                            value_formula, send_throttle_ms, send_on_change,
+                            send_min_delta, send_min_delta_pct,
+                            created_at, updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            b_id,
+                            b_data.datapoint_id,
+                            b_data.adapter_type,
+                            b_data.adapter_instance_id,
+                            b_data.direction,
+                            json.dumps(stored_config),
+                            int(b_data.enabled),
+                            formula,
+                            b_data.send_throttle_ms,
+                            int(b_data.send_on_change),
+                            b_data.send_min_delta,
+                            b_data.send_min_delta_pct,
+                            now,
+                            now,
+                        ),
+                    )
+                    result.bindings_created += 1
         except Exception as exc:
             logger.exception(f"Binding {b_data.id} failed")
             result.errors.append(f"Binding {b_data.id}: {exc}")
+
+    # --- Deferred type changes (post-bindings) ---
+    from obs.models.datapoint import DataPointUpdate
+
+    for dp_id, data_type in deferred_type_changes.items():
+        try:
+            async with reg.external_write_lock:
+                message = await find_binding_rejecting_data_type(db, dp_id, data_type)
+                if message is not None:
+                    raise ValueError(message)
+                await reg.update(dp_id, DataPointUpdate(data_type=data_type))
+        except Exception as exc:
+            logger.exception(f"DataPoint {dp_id} type change failed")
+            result.errors.append(f"DataPoint {dp_id}: {exc}")
 
     # --- External write opt-in (post-bindings) ---
     # Deferred from the DataPoints pass above so the binding topology this

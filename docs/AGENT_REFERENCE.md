@@ -565,6 +565,18 @@ Mosquitto is installed as a systemd service alongside OBS. Key paths:
 
 OBS reloads Mosquitto after passwd file changes via `OBS_MOSQUITTO__RELOAD_COMMAND=systemctl reload mosquitto`.
 
+#### Logs in the LXC template — issue #1555
+
+The journal is the only log store: `/etc/systemd/journald.conf.d/obs.conf` caps it at
+`SystemMaxUse=200M` and sets `ForwardToSyslog=no`, and the install stage purges `rsyslog` if the
+base system contains it; it would otherwise copy every journal line into a
+`/var/log/syslog` that logrotate only rotates daily. Both the release workflow
+(`.github/workflows/lxc-template.yml`) and `tools/_lxc-inner.sh` carry this block, in their install
+stage rather than the cached base system so a cached build picks it up;
+`tests/unit/test_disk_space.py` checks both copies. In OBS itself, per-value messages (value
+events, telegrams, writes) belong on DEBUG, guarded by `tests/adapters/test_log_volume.py`, and
+`obs/db/disk_space.py` logs an error when less than 100 MiB are free next to the database.
+
 #### owserver (1-Wire) in the LXC template — issue #1040
 
 `owserver` (the OWFS 1-Wire bus server the `ONEWIRE` adapter talks to via `pyownet`, see #6) is
