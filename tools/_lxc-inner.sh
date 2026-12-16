@@ -297,6 +297,19 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 FIRSTBOOTSVC
 
+# Keep the logs from filling the rootfs (#1555): the journal is the only log
+# store and capped; rsyslog would write every journal line a second time to
+# /var/log/syslog, which logrotate only rotates daily, not by size.
+mkdir -p /etc/systemd/journald.conf.d
+cat > /etc/systemd/journald.conf.d/obs.conf << 'EOF'
+[Journal]
+SystemMaxUse=200M
+ForwardToSyslog=no
+EOF
+if dpkg-query -W -f='${Status}' rsyslog 2>/dev/null | grep -q "install ok installed"; then
+    apt-get purge -y rsyslog
+fi
+
 systemctl enable obs.service mosquitto.service obs-first-boot.service owserver.service
 
 apt-get clean
