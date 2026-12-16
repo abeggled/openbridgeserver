@@ -745,3 +745,49 @@ async def test_tls13_connection_test_checks_mutual_authentication(client, auth_h
     body = response.json()
     assert body["success"] is with_identity, response.text
     assert body["detail_code"] == ("connectOk" if with_identity else "modbusTlsNoResponse")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_tls_connection_test_asks_the_units_of_the_enabled_bindings(client, auth_headers, pki, enabled):  # noqa: F811
+    """A device on unit ID 7 that ignores every other unit passes, without naming the unit."""
+    from tests.adapters import test_modbus_tcp_tls as tls
+
+    instance = await _create_instance(client, auth_headers, adapter_type="MODBUS_TCP")
+    datapoint = await client.post("/api/v1/datapoints/", json={"name": f"Unit 7 {uuid.uuid4()}", "data_type": "INTEGER"}, headers=auth_headers)
+    assert datapoint.status_code == 201, datapoint.text
+    binding = await client.post(
+        f"/api/v1/datapoints/{datapoint.json()['id']}/bindings",
+        json={"adapter_instance_id": instance["id"], "direction": "SOURCE", "config": {"unit_id": 7, "address": 4}, "enabled": enabled},
+        headers=auth_headers,
+    )
+    assert binding.status_code == 201, binding.text
+
+    requests = []
+    async with tls._unit_server({7: tls._VALUE}, sslctx=tls._server_context(pki.server), requests=requests) as port:
+        config = {"host": "127.0.0.1", "port": port, "timeout": 0.3, "tls": True, "tls_ca_file": pki.ca}
+        response = await client.post(f"/api/v1/adapters/instances/{instance['id']}/test", json={"config": config}, headers=auth_headers)
+
+    body = response.json()
+    assert body["success"] is enabled, response.text
+    assert body["detail_code"] == ("connectOk" if enabled else "modbusUnitsSilent")
+    assert requests == [(7, 3, 4, 1) if enabled else (1, 3, 0, 1)]
+
+
+@pytest.mark.parametrize("stored_instance", [False, True])
+async def test_modbus_unit_id_and_scan_on_both_test_endpoints(client, auth_headers, stored_instance):
+    from tests.adapters import test_modbus_tcp_tls as tls
+
+    url = "/api/v1/adapters/MODBUS_TCP/test"
+    if stored_instance:
+        instance = await _create_instance(client, auth_headers, adapter_type="MODBUS_TCP")
+        url = f"/api/v1/adapters/instances/{instance['id']}/test"
+
+    async with tls._unit_server({7: tls._VALUE, 8: tls._TARGET_SILENT}) as port:
+        config = {"host": "127.0.0.1", "port": port, "timeout": 0.2}
+        single = await client.post(url, json={"config": config, "unit_id": 7}, headers=auth_headers)
+        scan = await client.post(url, json={"config": config, "unit_scan": {"first": 6, "last": 9}}, headers=auth_headers)
+        too_wide = await client.post(url, json={"config": config, "unit_scan": {"first": 1, "last": 247}}, headers=auth_headers)
+
+    assert single.json()["units"]["answered"] == [7]
+    assert scan.json()["units"] == {"answered": [7], "gateway": [8], "silent": [6, 9], "untested": []}
+    assert too_wide.status_code == 422

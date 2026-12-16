@@ -630,7 +630,7 @@ describe('AdaptersView — test connection', () => {
     await testBtn.trigger('click')
     await flushPromises()
 
-    expect(adapterApiMock.testInstance).toHaveBeenCalledWith(1, expect.any(Object))
+    expect(adapterApiMock.testInstance).toHaveBeenCalledWith(1, expect.any(Object), null)
     expect(wrapper.html()).toContain('bg-green-500/10')
   })
 
@@ -773,5 +773,68 @@ describe('AdaptersView — polling', () => {
     await flushPromises()
 
     expect(adapterApiMock.listInstances).toHaveBeenCalledTimes(1) // only on mount
+  })
+})
+
+// ─── Modbus unit IDs (#1448) ──────────────────────────────────────────────────
+
+describe('AdaptersView — Modbus unit IDs', () => {
+  const modbus = () => makeInstance({ adapter_type: 'MODBUS_TCP', name: 'PLC', config: { host: 'plc' } })
+  const testButton = (wrapper) => wrapper.findAll('button').find(b => b.text() === 'Verbindung testen')
+
+  async function openModbus(options = {}) {
+    const { wrapper } = await mountAdapters({ instances: [modbus()], ...options })
+    await wrapper.find('[data-testid="btn-expand-1"]').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+
+  it('sends the typed unit ID and lists the units by outcome', async () => {
+    adapterApiMock.testInstance.mockResolvedValue({
+      data: { success: true, detail: 'ok', units: { answered: [3, 4], gateway: [5], silent: [7], untested: [] } },
+    })
+    const wrapper = await openModbus()
+    await wrapper.find('[data-testid="modbus-unit-id"]').setValue('7')
+    await testButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(adapterApiMock.testInstance).toHaveBeenCalledWith(1, { host: 'plc' }, 7)
+    expect(wrapper.find('[data-testid="unit-result-answered"]').text()).toBe('Antwort von Unit-ID: 3, 4')
+    expect(wrapper.find('[data-testid="unit-result-gateway"]').text()).toContain('Zielgerät nicht erreichbar, Unit-ID: 5')
+    expect(wrapper.find('[data-testid="unit-result-silent"]').text()).toBe('Keine Antwort von Unit-ID: 7')
+    expect(wrapper.find('[data-testid="unit-result-untested"]').exists()).toBe(false)
+  })
+
+  it('blocks the connection test while a scan runs and shows why a scan failed', async () => {
+    let finish
+    adapterApiMock.scanModbusUnits = vi.fn(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await openModbus()
+    await wrapper.find('[data-testid="modbus-unit-scan"]').trigger('click')
+    expect(testButton(wrapper).attributes('disabled')).toBeDefined()
+
+    finish({ data: { success: false, detail: 'x', detail_code: 'modbusConnectionClosed', detail_params: { host: 'plc', port: 502, reason: 'eof' } } })
+    await flushPromises()
+    expect(testButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('plc:502 hat die Verbindung ohne Modbus-Antwort geschlossen: eof')
+  })
+
+  it.each([
+    [{ response: { data: { detail: 'Verboten' } } }, 'Verboten'],
+    [new Error('network'), 'Fehler'],
+  ])('shows a failed scan request', async (error, text) => {
+    adapterApiMock.scanModbusUnits = vi.fn().mockRejectedValue(error)
+    const wrapper = await openModbus()
+    await wrapper.find('[data-testid="modbus-unit-scan"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(text)
+  })
+
+  it('offers no unit check in demo mode or for other adapters', async () => {
+    const demo = await openModbus({ username: 'demo' })
+    expect(demo.find('[data-testid="modbus-unit-check"]').exists()).toBe(false)
+    const { wrapper: knx } = await mountAdapters({ instances: [makeInstance()] })
+    await knx.find('[data-testid="btn-expand-1"]').trigger('click')
+    await flushPromises()
+    expect(knx.find('[data-testid="modbus-unit-check"]').exists()).toBe(false)
   })
 })

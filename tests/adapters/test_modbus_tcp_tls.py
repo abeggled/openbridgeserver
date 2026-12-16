@@ -646,114 +646,235 @@ class TestConnectFailedResult:
         assert _connect_failed_result(instance).detail_code == "connectFailed"
 
 
+@contextlib.asynccontextmanager
+async def _unit_server(answers, *, sslctx=None, requests=None):
+    """Minimal MBAP server: ``answers[unit]`` is the reply PDU, "close", or missing = silent."""
+    writers = []
+
+    async def handler(reader, writer):
+        writers.append(writer)
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                request = await reader.readexactly(12)
+                unit = request[6]
+                if requests is not None:
+                    requests.append((unit, request[7], int.from_bytes(request[8:10]), int.from_bytes(request[10:12])))
+                answer = answers.get(unit)
+                if answer == "close":
+                    break
+                if answer is not None:
+                    writer.write(request[:4] + (len(answer) + 1).to_bytes(2) + bytes([unit]) + answer)
+                    await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handler, "127.0.0.1", 0, ssl=sslctx)
+    try:
+        yield server.sockets[0].getsockname()[1]
+    finally:
+        server.close()
+        for writer in writers:
+            writer.close()
+
+
+_VALUE = bytes.fromhex("030204d2")
+_ILLEGAL_ADDRESS = bytes.fromhex("8302")
+_PATH_UNAVAILABLE = bytes.fromhex("830a")
+_TARGET_SILENT = bytes.fromhex("830b")
+
+
+def _source(unit, **config):
+    return ("SOURCE", {"unit_id": unit, **config})
+
+
+class TestUnitProbes:
+    def test_units_are_deduplicated_and_prefer_a_reading_binding(self):
+        from obs.adapters.modbus_tcp.adapter import UnitProbe, unit_probes
+
+        probes = unit_probes(
+            [
+                ("DEST", {"unit_id": 7, "register_type": "coil", "address": 3}),
+                ("BOTH", {"unit_id": 7, "register_type": "input", "address": 40, "data_format": "float32"}),
+                ("SOURCE", {"unit_id": 7, "address": 99}),
+                ("DEST", {"unit_id": 7, "address": 5}),
+                ("DEST", {"unit_id": 2, "register_type": "coil", "address": 3}),
+                ("SOURCE", {"unit_id": "broken"}),
+            ]
+        )
+
+        assert probes == [UnitProbe(2), UnitProbe(7, "input", 40, 2)]
+
+
 class TestConnectionTestProbe:
-    """The connection test proves a TLS session with one read (review on #1477)."""
+    """The connection test proves a session with reads (reviews on #1477)."""
 
-    @staticmethod
-    def _tls13(monkeypatch):
-        original = _server_context
-
-        def tls13_context(*args, **kwargs):
-            context = original(*args, **kwargs)
-            context.minimum_version = ssl.TLSVersion.TLSv1_3
-            return context
-
-        monkeypatch.setattr(sys.modules[__name__], "_server_context", tls13_context)
-
-    async def test_tls13_server_rejecting_the_missing_client_certificate_fails_fast(self, pki, monkeypatch):
-        self._tls13(monkeypatch)
-        async with _tls_server(pki.server, client_ca=pki.ca) as (port, _):
+    async def test_tls13_server_rejecting_the_missing_client_certificate_fails_fast(self, pki):
+        sslctx = _server_context(pki.server, client_ca=pki.ca)
+        sslctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        async with _unit_server({7: _VALUE}, sslctx=sslctx) as port:
             adapter = await _connect(port, tls_ca_file=pki.ca)
             try:
                 assert adapter._client.connected  # the handshake alone looks fine
                 original = adapter._client.ctx.callback_disconnected
-                detail, code, params = await asyncio.wait_for(adapter.verify_test_connection(), timeout=1.5)
+                check = await asyncio.wait_for(adapter.verify_test_connection(bindings=[_source(7)]), timeout=1.5)
                 assert adapter._client.ctx.callback_disconnected == original
             finally:
                 await adapter.disconnect()
 
-        assert code == "modbusTlsNoResponse"
-        assert params == {"host": "127.0.0.1", "port": port, "reason": "server closed the connection"}
-        assert detail.endswith("no Modbus response: server closed the connection")
+        assert (check.success, check.code, check.units) == (False, "modbusTlsNoResponse", None)
+        assert check.params == {"host": "127.0.0.1", "port": port, "reason": "server closed the connection"}
 
-    async def test_tls13_server_accepting_the_client_certificate_passes(self, pki, monkeypatch):
-        self._tls13(monkeypatch)
-        async with _tls_server(pki.server, client_ca=pki.ca) as (port, _):
-            adapter = await _connect(port, tls_ca_file=pki.ca, tls_client_cert_file=pki.client_combined)
+    async def test_units_of_the_bindings_are_listed_by_outcome(self, pki):
+        requests = []
+        answers = {3: _VALUE, 4: _ILLEGAL_ADDRESS, 5: _PATH_UNAVAILABLE, 6: _TARGET_SILENT}
+        async with _unit_server(answers, sslctx=_server_context(pki.server), requests=requests) as port:
+            adapter = await _connect(port, tls_ca_file=pki.ca, timeout=0.3)
             try:
-                assert await adapter.verify_test_connection() is None
+                bindings = [_source(u) for u in (7, 6, 5, 4)] + [_source(3, register_type="input", address=40), _source(3)]
+                check = await adapter.verify_test_connection(bindings=bindings)
             finally:
                 await adapter.disconnect()
 
-    async def test_plain_modbus_tcp_is_not_probed(self, monkeypatch):
-        _, client = _fake_pymodbus(monkeypatch)
-        adapter = _adapter({"host": "plc"})
-        await adapter.connect()
+        assert (check.success, check.code, check.params) == (True, "connectOk", {"type": "MODBUS_TCP"})
+        assert check.units == {"answered": [3, 4], "gateway": [5, 6], "silent": [7], "untested": []}
+        assert requests == [(3, 4, 40, 1), (4, 3, 0, 1), (5, 3, 0, 1), (6, 3, 0, 1), (7, 3, 0, 1)]  # one read per unit, no retries
 
-        assert await adapter.verify_test_connection() is None
-        client.read_holding_registers.assert_not_called()
+    @pytest.mark.parametrize(("register_type", "function"), [("holding", 3), ("input", 4), ("coil", 1), ("discrete_input", 2)])
+    async def test_an_explicit_unit_borrows_the_register_of_its_binding(self, register_type, function):
+        requests = []
+        async with _unit_server({9: bytes([0x80 | function, 2])}, requests=requests) as port:
+            adapter = _adapter({"host": "127.0.0.1", "port": port, "timeout": 0.5})
+            await adapter.connect()
+            try:
+                bindings = [_source(1), _source(9, register_type=register_type, address=12)]
+                check = await adapter.verify_test_connection(bindings=bindings, unit_id=9)
+            finally:
+                await adapter.disconnect()
 
-    async def _fake_tls_adapter(self, monkeypatch):
-        _, client = _fake_pymodbus(monkeypatch)
-        monkeypatch.setattr("obs.adapters.modbus_tcp.adapter.build_tls_context", lambda cfg: MagicMock(spec=ssl.SSLContext))
-        adapter = _adapter({"host": "plc", "port": 802, "tls": True})
-        await adapter.connect()
-        return adapter, client
+        assert check.units["answered"] == [9]
+        assert requests == [(9, function, 12, 1)]
 
-    async def test_any_answer_counts_even_a_modbus_exception(self, monkeypatch):
-        adapter, client = await self._fake_tls_adapter(monkeypatch)
-        client.read_holding_registers = AsyncMock(return_value=MagicMock(isError=lambda: True))
+    async def test_plain_modbus_tcp_is_only_probed_on_request(self):
+        requests = []
+        async with _unit_server({}, requests=requests) as port:
+            adapter = _adapter({"host": "127.0.0.1", "port": port, "timeout": 0.2})
+            await adapter.connect()
+            try:
+                assert await adapter.verify_test_connection(bindings=[_source(7)]) is None
+                assert requests == []
+                check = await adapter.verify_test_connection(unit_id=7)
+            finally:
+                await adapter.disconnect()
 
-        assert await adapter.verify_test_connection() is None
-        client.read_holding_registers.assert_awaited_once()
+        assert (check.success, check.code, check.units["silent"]) == (False, "modbusUnitsSilent", [7])
 
-    async def test_a_session_already_gone_fails(self, monkeypatch):
-        adapter, client = await self._fake_tls_adapter(monkeypatch)
-        client.connected = False
+    async def test_without_bindings_tls_asks_unit_1_and_a_gateway_answer_confirms_only_the_gateway(self, pki):
+        async with _unit_server({1: _TARGET_SILENT}, sslctx=_server_context(pki.server)) as port:
+            adapter = await _connect(port, tls_ca_file=pki.ca)
+            try:
+                check = await adapter.verify_test_connection()
+            finally:
+                await adapter.disconnect()
 
-        problem = await adapter.verify_test_connection()
+        assert (check.success, check.code) == (True, "modbusGatewayOnly")
+        assert check.units == {"answered": [], "gateway": [1], "silent": [], "untested": []}
 
-        assert problem[1:] == ("modbusTlsNoResponse", {"host": "plc", "port": 802, "reason": "connection closed"})
+    async def test_scan_finds_units_with_short_timeouts_and_survives_many_silent_ones(self, monkeypatch):
+        monkeypatch.setattr("obs.adapters.modbus_tcp.adapter._SCAN_TIMEOUT_S", 0.05)
+        requests = []
+        async with _unit_server({14: _ILLEGAL_ADDRESS, 15: _TARGET_SILENT}, requests=requests) as port:
+            adapter = _adapter({"host": "127.0.0.1", "port": port, "timeout": 3.0})
+            await adapter.connect()
+            try:
+                check = await asyncio.wait_for(adapter.verify_test_connection(unit_scan=(1, 16)), timeout=2.5)
+            finally:
+                await adapter.disconnect()
 
-    @pytest.mark.parametrize(("error", "reason"), [(TimeoutError("no response"), "no response"), (TimeoutError(), "TimeoutError")])
-    async def test_a_request_error_fails_with_its_reason(self, monkeypatch, error, reason):
-        adapter, client = await self._fake_tls_adapter(monkeypatch)
-        client.read_holding_registers = AsyncMock(side_effect=error)
+        assert (check.success, check.code) == (True, "modbusUnitScanDone")
+        assert check.units == {"answered": [14], "gateway": [15], "silent": [*range(1, 14), 16], "untested": []}
+        assert [unit for unit, *_ in requests] == list(range(1, 17))
 
-        problem = await adapter.verify_test_connection()
+    async def test_a_session_closed_after_an_answer_leaves_the_rest_untested(self):
+        async with _unit_server({1: _VALUE, 2: "close"}) as port:
+            adapter = _adapter({"host": "127.0.0.1", "port": port, "timeout": 1.0})
+            await adapter.connect()
+            try:
+                check = await adapter.verify_test_connection(unit_scan=(1, 4))
+            finally:
+                await adapter.disconnect()
 
-        assert problem[2]["reason"] == reason
+        assert check.units == {"answered": [1], "gateway": [], "silent": [], "untested": [2, 3, 4]}
+
+    async def test_a_plain_session_that_is_gone_fails_without_the_tls_hint(self):
+        async with _unit_server({}) as port:
+            adapter = _adapter({"host": "127.0.0.1", "port": port})
+            await adapter.connect()
+            adapter._client.close()
+            try:
+                check = await adapter.verify_test_connection(unit_id=1)
+            finally:
+                await adapter.disconnect()
+
+        assert (check.success, check.code) == (False, "modbusConnectionClosed")
+        assert check.params["reason"] == "connection closed or shared bus blocked"
+
+    async def test_units_beyond_the_time_budget_are_untested(self, monkeypatch):
+        monkeypatch.setattr("obs.adapters.modbus_tcp.adapter._TEST_BUDGET_S", 0.0)
+        async with _unit_server({1: _VALUE}) as port:
+            adapter = _adapter({"host": "127.0.0.1", "port": port})
+            await adapter.connect()
+            try:
+                check = await adapter.verify_test_connection(unit_scan=(1, 2))
+            finally:
+                await adapter.disconnect()
+
+        assert check.units["untested"] == [1, 2]
 
 
-class TestTestConnectionFailure:
+class TestTestConnectionResult:
     async def test_not_connected_uses_the_connect_failure(self):
-        from obs.api.v1.adapters import _test_connection_failure
+        from obs.api.v1.adapters import _test_connection_result
 
         instance = types.SimpleNamespace(connected=False, last_detail="x", last_detail_code=None, last_detail_params={})
 
-        assert (await _test_connection_failure(instance)).detail_code == "connectFailed"
+        assert (await _test_connection_result(instance, "X")).detail_code == "connectFailed"
 
     async def test_adapters_without_a_verify_hook_trust_connected(self):
-        from obs.api.v1.adapters import _test_connection_failure
+        from obs.api.v1.adapters import _test_connection_result
 
-        assert await _test_connection_failure(types.SimpleNamespace(connected=True)) is None
+        result = await _test_connection_result(types.SimpleNamespace(connected=True), "X")
 
-    async def test_a_passing_verify_hook_succeeds(self):
-        from obs.api.v1.adapters import _test_connection_failure
+        assert (result.success, result.detail_code, result.detail_params, result.units) == (True, "connectOk", {"type": "X"}, None)
 
-        instance = types.SimpleNamespace(connected=True, verify_test_connection=AsyncMock(return_value=None))
+    async def test_the_verify_hook_gets_the_request_and_decides(self):
+        from obs.adapters.modbus_tcp.adapter import ConnectionCheck
+        from obs.api.v1.adapters import TestRequest, _test_connection_result
 
-        assert await _test_connection_failure(instance) is None
+        check = ConnectionCheck(False, "no answer", "modbusUnitsSilent", {"host": "plc", "port": 802}, {"silent": [5]})
+        verify = AsyncMock(return_value=check)
+        instance = types.SimpleNamespace(connected=True, verify_test_connection=verify)
+        body = TestRequest(config={}, unit_id=5, unit_scan={"first": 1, "last": 8})
 
-    async def test_a_failing_verify_hook_becomes_the_result(self):
-        from obs.api.v1.adapters import _test_connection_failure
+        result = await _test_connection_result(instance, "MODBUS_TCP", body, [_source(7)])
 
-        problem = ("no answer", "modbusTlsNoResponse", {"host": "plc", "port": 802, "reason": "eof"})
-        instance = types.SimpleNamespace(connected=True, verify_test_connection=AsyncMock(return_value=problem))
+        assert (result.success, result.detail, result.detail_code, result.detail_params, result.units) == tuple(check)
+        verify.assert_awaited_once_with(bindings=[_source(7)], unit_id=5, unit_scan=(1, 8))
 
-        result = await _test_connection_failure(instance)
+    async def test_a_verify_hook_without_objection_succeeds(self):
+        from obs.api.v1.adapters import _test_connection_result
 
-        assert (result.success, result.detail, result.detail_code, result.detail_params) == (False, *problem)
+        verify = AsyncMock(return_value=None)
+
+        assert (await _test_connection_result(types.SimpleNamespace(connected=True, verify_test_connection=verify), "X")).success
+        verify.assert_awaited_once_with(bindings=[], unit_id=None, unit_scan=None)
+
+    @pytest.mark.parametrize(("first", "last"), [(0, 5), (5, 4), (1, 17), (240, 248)])
+    def test_scan_ranges_are_bounded(self, first, last):
+        from pydantic import ValidationError
+
+        from obs.api.v1.adapters import UnitScanRange
+
+        with pytest.raises(ValidationError):
+            UnitScanRange(first=first, last=last)
 
 
 class TestKeyPasswordRedaction:

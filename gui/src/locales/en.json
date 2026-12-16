@@ -1423,7 +1423,11 @@
       "modbusTlsConfigError": "Invalid TLS configuration: {error}",
       "modbusTlsCertificateRejected": "TLS certificate of {host}:{port} rejected: {reason}",
       "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}",
-      "modbusTlsNoResponse": "TLS connection to {host}:{port} established, but no Modbus response: {reason}. If the server requires a client certificate, check the certificate, key and CA."
+      "modbusTlsNoResponse": "TLS connection to {host}:{port} established, but no Modbus response: {reason}. If the server requires a client certificate, check the certificate, key and CA.",
+      "modbusConnectionClosed": "{host}:{port} closed the connection without a Modbus response: {reason}",
+      "modbusGatewayOnly": "The gateway {host}:{port} answers but cannot reach the target device.",
+      "modbusUnitsSilent": "Connected to {host}:{port}, but none of the requested unit IDs answers. Check the unit ID or scan for it.",
+      "modbusUnitScanDone": "Unit ID scan at {host}:{port} finished."
     },
     "allowlist": {
       "bindingLabel": "Allowed networks (CIDR)",
@@ -1611,7 +1615,28 @@
       "nameHint": "The names of new objects can be changed here before the import."
     },
     "modbusTcp": {
-      "tlsVerifyDisabledHint": "The connection is encrypted, but the server's identity is not verified."
+      "tlsVerifyDisabledHint": "The connection is encrypted, but the server's identity is not verified.",
+      "unitIdLabel": "Unit ID for the test",
+      "unitIdHint": "Empty: the test asks the unit IDs of the enabled bindings. The scan reads unit IDs 1–247 one after another, writes nothing and takes up to about two minutes.",
+      "scanStart": "Scan for unit ID",
+      "scanCancel": "Cancel scan",
+      "scanFound": "Unit IDs found:",
+      "scanUse": "Use unit ID {unit} for the test",
+      "scanNothingFound": "No unit ID found.",
+      "scanGateway": "For {n} unit IDs the gateway reports that the target device is unreachable.",
+      "scanUntested": "{n} unit IDs were not checked.",
+      "scanState": {
+        "running": "Scanning: {scanned} of {total} unit IDs checked",
+        "done": "Scan finished: {scanned} unit IDs checked",
+        "cancelled": "Scan cancelled: {scanned} of {total} unit IDs checked",
+        "failed": "Scan failed: {scanned} of {total} unit IDs checked"
+      },
+      "units": {
+        "answered": "Answer from unit ID: {units}",
+        "gateway": "Gateway answers, target device unreachable, unit ID: {units}",
+        "silent": "No answer from unit ID: {units}",
+        "untested": "Not checked, unit ID: {units}"
+      }
     }
   },
   "history": {

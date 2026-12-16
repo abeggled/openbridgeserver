@@ -1423,7 +1423,11 @@
       "modbusTlsConfigError": "TLS-Konfiguration ungültig: {error}",
       "modbusTlsCertificateRejected": "TLS-Zertifikat von {host}:{port} abgelehnt: {reason}",
       "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}",
-      "modbusTlsNoResponse": "TLS-Verbindung zu {host}:{port} aufgebaut, aber keine Modbus-Antwort: {reason}. Verlangt der Server ein Clientzertifikat, Zertifikat, Schlüssel und CA prüfen."
+      "modbusTlsNoResponse": "TLS-Verbindung zu {host}:{port} aufgebaut, aber keine Modbus-Antwort: {reason}. Verlangt der Server ein Clientzertifikat, Zertifikat, Schlüssel und CA prüfen.",
+      "modbusConnectionClosed": "{host}:{port} hat die Verbindung ohne Modbus-Antwort geschlossen: {reason}",
+      "modbusGatewayOnly": "Das Gateway {host}:{port} antwortet, erreicht aber das Zielgerät nicht.",
+      "modbusUnitsSilent": "Verbindung zu {host}:{port} steht, aber keine abgefragte Unit-ID antwortet. Unit-ID prüfen oder suchen.",
+      "modbusUnitScanDone": "Suche nach Unit-IDs an {host}:{port} abgeschlossen."
     },
     "allowlist": {
       "bindingLabel": "Erlaubte Netze (CIDR)",
@@ -1611,7 +1615,28 @@
       "nameHint": "Namen neuer Objekte lassen sich hier vor dem Import ändern."
     },
     "modbusTcp": {
-      "tlsVerifyDisabledHint": "Die Verbindung ist verschlüsselt, die Identität des Servers wird jedoch nicht geprüft."
+      "tlsVerifyDisabledHint": "Die Verbindung ist verschlüsselt, die Identität des Servers wird jedoch nicht geprüft.",
+      "unitIdLabel": "Unit-ID für den Test",
+      "unitIdHint": "Leer: Der Test fragt die Unit-IDs der aktiven Verknüpfungen ab. Die Suche liest die Unit-IDs 1–247 nacheinander, schreibt nichts und dauert bis zu etwa zwei Minuten.",
+      "scanStart": "Unit-ID suchen",
+      "scanCancel": "Suche abbrechen",
+      "scanFound": "Gefundene Unit-IDs:",
+      "scanUse": "Unit-ID {unit} für den Test übernehmen",
+      "scanNothingFound": "Keine Unit-ID gefunden.",
+      "scanGateway": "Für {n} Unit-IDs meldet das Gateway, dass das Zielgerät nicht erreichbar ist.",
+      "scanUntested": "{n} Unit-IDs wurden nicht geprüft.",
+      "scanState": {
+        "running": "Suche läuft: {scanned} von {total} Unit-IDs geprüft",
+        "done": "Suche beendet: {scanned} Unit-IDs geprüft",
+        "cancelled": "Suche abgebrochen: {scanned} von {total} Unit-IDs geprüft",
+        "failed": "Suche fehlgeschlagen: {scanned} von {total} Unit-IDs geprüft"
+      },
+      "units": {
+        "answered": "Antwort von Unit-ID: {units}",
+        "gateway": "Gateway antwortet, Zielgerät nicht erreichbar, Unit-ID: {units}",
+        "silent": "Keine Antwort von Unit-ID: {units}",
+        "untested": "Nicht geprüft, Unit-ID: {units}"
+      }
     }
   },
   "history": {

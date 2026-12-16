@@ -540,10 +540,41 @@ Einschränkung bei mTLS: Lehnt ein Server mit TLS 1.3 das Clientzertifikat ab (f
 oder von einer unbekannten CA), erfährt OBS das erst nach dem Verbindungsaufbau und ohne Grund.
 Der Status wechselt dann zwischen *Verbunden* und einem allgemeinen Verbindungsfehler, die Werte
 haben Qualität *bad*. In diesem Fall Clientzertifikat, Schlüssel und die beim Server hinterlegte
-CA prüfen. Der Knopf **Verbindung testen** zeigt die übrigen TLS-Fehler mit Ursache an. Bei TLS
-meldet er Erfolg erst, wenn der Server auf eine Modbus-Leseanfrage geantwortet hat (Holding-Register
-0, Unit-ID 1; auch eine Modbus-Fehlerantwort zählt). Lehnt der Server das Clientzertifikat ab,
-meldet der Test *TLS-Verbindung aufgebaut, aber keine Modbus-Antwort*.
+CA prüfen. Der Knopf **Verbindung testen** zeigt die übrigen TLS-Fehler mit Ursache an. Lehnt der
+Server das Clientzertifikat ab, meldet der Test *TLS-Verbindung aufgebaut, aber keine
+Modbus-Antwort*.
+
+## Modbus TCP: Verbindungstest und Unit-ID-Suche {#adapters-modbus-unit-check}
+
+**Verbindung testen** prüft bei Modbus TCP mit reinen Leseanfragen, ob der Server wirklich auf
+Modbus antwortet. Welche Unit-ID gefragt wird:
+
+- **Unit-ID für den Test** ausgefüllt: nur diese Unit-ID.
+- Feld leer, mit TLS: alle Unit-IDs der aktiven Verknüpfungen dieser Instanz, je eine Anfrage. Der
+  Test liest das Register einer lesenden Verknüpfung, sonst Holding-Register 0. Ohne aktive
+  Verknüpfung fragt er Unit-ID 1.
+- Feld leer, ohne TLS: nur der Verbindungsaufbau wird geprüft.
+
+Das Ergebnis nennt die Unit-IDs getrennt:
+
+- **Antwort** — das Gerät hat geantwortet. Auch eine Modbus-Fehlerantwort zählt, etwa weil es das
+  Register nicht gibt.
+- **Gateway antwortet, Zielgerät nicht erreichbar** — das Gateway meldet, dass das Gerät hinter ihm
+  nicht antwortet (Modbus-Fehler 10 oder 11). Die Verbindung zum Gateway funktioniert; Unit-ID,
+  Verkabelung und Busparameter des Geräts prüfen.
+- **Keine Antwort** — innerhalb des eingestellten Timeouts kam nichts zurück.
+- **Nicht geprüft** — der Test endet nach rund 30 Sekunden oder wenn der Server die Verbindung
+  schliesst.
+
+Der Test gilt als erfolgreich, sobald das Gerät, eines von mehreren Geräten oder das Gateway
+antwortet.
+
+**Unit-ID suchen** fragt am eingetragenen Host und Port die Unit-IDs 1 bis 247 nacheinander ab:
+eine Leseanfrage pro Unit-ID, höchstens 0,5 Sekunden Wartezeit, keine Wiederholung. Das dauert bis
+zu etwa zwei Minuten und lässt sich jederzeit abbrechen. Ein Klick auf eine gefundene Unit-ID
+übernimmt sie für den Test. Langsame Geräte kann die Suche übersehen: dann die Unit-ID von Hand
+eintragen, der Test wartet den vollen Timeout ab. Die Suche belastet den Bus; laufende Abfragen
+anderer Verknüpfungen können sich solange verzögern.
 
 ## Modbus: Textregister {#adapters-modbus-string}
 

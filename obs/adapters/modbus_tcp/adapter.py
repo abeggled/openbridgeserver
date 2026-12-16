@@ -34,7 +34,8 @@ import random
 import socket
 import ssl
 import time
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -282,9 +283,51 @@ def _mbap_tls_client_class() -> Any:
 # Status codes precise enough to replace the generic result of a connection test.
 _TLS_FAILURE_CODES = frozenset({"modbusTlsConfigError", "modbusTlsCertificateRejected", "modbusTlsHandshakeFailed"})
 
-# Read-only request the connection test sends over TLS (see verify_test_connection).
-_PROBE_ADDRESS = 0
-_PROBE_UNIT_ID = 1
+# Connection test: time per unit of a unit-ID scan, and the total time one test may take.
+_SCAN_TIMEOUT_S = 0.5
+_TEST_BUDGET_S = 30.0
+# Modbus exceptions a gateway answers itself: path unavailable / target did not respond.
+_GATEWAY_EXCEPTION_CODES = (0x0A, 0x0B)
+
+
+class UnitProbe(NamedTuple):
+    """One read-only request that shows whether a unit ID answers."""
+
+    unit_id: int
+    register_type: str = "holding"
+    address: int = 0
+    count: int = 1
+
+
+class ConnectionCheck(NamedTuple):
+    """Result of ``verify_test_connection``; ``units`` lists the unit IDs by outcome."""
+
+    success: bool
+    detail: str
+    code: str
+    params: dict
+    units: dict[str, list[int]] | None = None
+
+
+def unit_probes(bindings: Iterable[tuple[str, dict]]) -> list[UnitProbe]:
+    """One probe per unit ID of the ``(direction, config)`` bindings, sorted by unit ID.
+
+    A reading binding lends its register, which the device is known to serve. A unit that
+    is only written gets the default register: the test never writes.
+    """
+    probes: dict[int, UnitProbe] = {}
+    borrowed: set[int] = set()
+    for direction, config in bindings:
+        try:
+            bc = ModbusBindingConfig(**config)
+        except ValidationError:
+            continue
+        if direction in ("SOURCE", "BOTH") and bc.unit_id not in borrowed:
+            borrowed.add(bc.unit_id)
+            probes[bc.unit_id] = UnitProbe(bc.unit_id, bc.register_type, bc.address, register_count(bc.data_format, bc.count))
+        else:
+            probes.setdefault(bc.unit_id, UnitProbe(bc.unit_id))
+    return [probes[unit] for unit in sorted(probes)]
 
 
 # ---------------------------------------------------------------------------
@@ -707,68 +750,107 @@ class ModbusTcpAdapter(AdapterBase):
         except Exception:
             logger.exception("Modbus TCP write failed for binding %s", binding.id)
 
-    async def verify_test_connection(self) -> tuple[str, str, dict] | None:
-        """Connection test only: confirm that a TLS server really answers Modbus.
+    async def verify_test_connection(
+        self,
+        *,
+        bindings: Iterable[tuple[str, dict]] = (),
+        unit_id: int | None = None,
+        unit_scan: tuple[int, int] | None = None,
+    ) -> ConnectionCheck | None:
+        """Connection test only: confirm with reads that the server really answers Modbus.
 
         With TLS 1.3 the client completes its handshake before the server checks the
         client certificate, so a missing or rejected certificate only shows as a
-        closed session afterwards — ``connected`` alone would report success. A read
-        of one holding register proves the session; any answer counts, a Modbus
-        exception response included. Returns ``(detail, code, params)`` on failure,
-        ``None`` on success. Plain Modbus TCP keeps the plain connect check.
+        closed session afterwards — ``connected`` alone would report success.
+
+        Asks the units of ``unit_scan`` (first, last), else ``unit_id``, else those of
+        ``bindings``, else unit 1. Any answer confirms the communication, a Modbus
+        exception included; a gateway reporting an unreachable device does not count as
+        that unit. Returns ``None`` when nothing needs checking: plain Modbus TCP keeps
+        the plain connect check unless a unit is asked for explicitly.
         """
-        if self._sslctx is None:
+        timeout = self._adp_cfg.timeout
+        known = unit_probes(bindings)
+        if unit_scan is not None:
+            probes = [UnitProbe(unit) for unit in range(unit_scan[0], unit_scan[1] + 1)]
+            timeout = min(timeout, _SCAN_TIMEOUT_S)
+        elif unit_id is not None:
+            probes = [probe for probe in known if probe.unit_id == unit_id] or [UnitProbe(unit_id)]
+        elif self._sslctx is None:
             return None
-        reason = None
-        try:
-            async with self._modbus_io_context() as client:
-                if client is None:
-                    reason = "connection closed"
-                else:
-                    await self._probe_request(client)
-        except Exception as exc:  # noqa: BLE001 -- any failure means the server did not answer; reported as the test result
-            reason = str(exc) or type(exc).__name__
-        if reason is None:
-            return None
+        else:
+            probes = known or [UnitProbe(1)]
+
         host, port = self._adp_cfg.host, self._adp_cfg.port
-        logger.warning("Modbus TCP: TLS session to %s:%s did not answer a Modbus request: %s", host, port, reason)
-        return (
-            f"TLS connection to {host}:{port} established, but no Modbus response: {reason}",
-            "modbusTlsNoResponse",
-            {"host": host, "port": port, "reason": reason},
-        )
+        units: dict[str, list[int]] = {"answered": [], "gateway": [], "silent": [], "untested": []}
+        deadline = time.monotonic() + _TEST_BUDGET_S
+        for index, probe in enumerate(probes):
+            if time.monotonic() >= deadline:
+                units["untested"] = [p.unit_id for p in probes[index:]]
+                break
+            try:
+                outcome = await self._probe_unit(probe, timeout)
+            except ConnectionError as exc:
+                if units["answered"] or units["gateway"]:
+                    units["untested"] = [p.unit_id for p in probes[index:]]
+                    break
+                logger.warning("Modbus TCP: %s:%s closed the connection during the connection test: %s", host, port, exc)
+                return ConnectionCheck(
+                    False,
+                    f"Connected to {host}:{port}, but no Modbus response: {exc}",
+                    "modbusConnectionClosed" if self._sslctx is None else "modbusTlsNoResponse",
+                    {"host": host, "port": port, "reason": str(exc)},
+                )
+            units[outcome].append(probe.unit_id)
 
-    async def _probe_request(self, client: Any) -> None:
-        """Send the probe read; fail as soon as the server closes the session.
+        params = {"host": host, "port": port}
+        if unit_scan is not None:
+            return ConnectionCheck(True, "Unit ID scan finished", "modbusUnitScanDone", params, units)
+        if units["answered"]:
+            return ConnectionCheck(True, f"{host}:{port} answers Modbus requests", "connectOk", {"type": self.adapter_type}, units)
+        if units["gateway"]:
+            return ConnectionCheck(True, f"Gateway {host}:{port} answers, but no device behind it", "modbusGatewayOnly", params, units)
+        return ConnectionCheck(False, f"Connected to {host}:{port}, but no unit ID answered", "modbusUnitsSilent", params, units)
 
-        pymodbus reconnects on its own and would retry the request until every
-        timeout ran out, although the server's EOF arrives at once.
+    async def _probe_unit(self, probe: UnitProbe, timeout: float) -> str:
+        """Send one read; "answered", "gateway" (device behind it unreachable) or "silent".
+
+        Raises ConnectionError as soon as the server closes the session: pymodbus
+        reconnects on its own and would retry until every timeout ran out. Waiting here
+        for ``timeout`` also ends the request before pymodbus repeats it.
         """
-        ctx = getattr(client, "ctx", None)
-        original = getattr(ctx, "callback_disconnected", None)
-        lost = asyncio.Event()
-        if original is not None:
+        async with self._modbus_io_context() as client:
+            if client is None:
+                raise ConnectionError("connection closed or shared bus blocked")
+            read = {
+                "holding": client.read_holding_registers,
+                "input": client.read_input_registers,
+                "coil": client.read_coils,
+                "discrete_input": client.read_discrete_inputs,
+            }[probe.register_type]
+            ctx = client.ctx
+            original = ctx.callback_disconnected
+            lost = asyncio.Event()
 
             def _disconnected(exc: Exception | None) -> None:
                 lost.set()
                 original(exc)
 
             ctx.callback_disconnected = _disconnected
-        request = asyncio.ensure_future(self._modbus_call(client.read_holding_registers, _PROBE_ADDRESS, 1, unit_id=_PROBE_UNIT_ID))
-        watcher = asyncio.ensure_future(lost.wait())
-        try:
-            await asyncio.wait({request, watcher}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            watcher.cancel()
-            if original is not None:
+            request = asyncio.ensure_future(self._modbus_call(read, probe.address, probe.count, unit_id=probe.unit_id))
+            watcher = asyncio.ensure_future(lost.wait())
+            try:
+                done, _ = await asyncio.wait({request, watcher}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
                 ctx.callback_disconnected = original
-        if request.done():
-            request.result()  # raises the request's own error
-            return
-        request.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await request
-        raise ConnectionError("server closed the connection")
+                request.cancel()
+                watcher.cancel()
+                response, _ = await asyncio.gather(request, watcher, return_exceptions=True)
+            if request in done and not isinstance(response, Exception):
+                return "gateway" if response.isError() and response.exception_code in _GATEWAY_EXCEPTION_CODES else "answered"
+            if lost.is_set():
+                raise ConnectionError("server closed the connection")
+            return "silent"
 
     # ------------------------------------------------------------------
     # Low-level Modbus operations

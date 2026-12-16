@@ -510,10 +510,38 @@ Limitation with mTLS: if a server using TLS 1.3 rejects the client certificate (
 or from an unknown CA), OBS only learns about it after the connection is set up, and without a
 reason. The status then alternates between *Connected* and a generic connection error, and the
 values have quality *bad*. In that case check the client certificate, the key and the CA
-configured on the server. **Test connection** shows the other TLS errors with their cause. With
-TLS it reports success only once the server has answered a Modbus read request (holding register
-0, unit ID 1; a Modbus exception response counts too). If the server rejects the client
-certificate, the test reports *TLS connection established, but no Modbus response*.
+configured on the server. **Test connection** shows the other TLS errors with their cause. If
+the server rejects the client certificate, the test reports *TLS connection established, but no
+Modbus response*.
+
+## Modbus TCP: connection test and unit ID scan {#adapters-modbus-unit-check}
+
+For Modbus TCP, **Test connection** uses read requests only to check that the server really
+answers Modbus. Which unit ID it asks:
+
+- **Unit ID for the test** filled in: only that unit ID.
+- Field empty, with TLS: every unit ID of this instance's enabled bindings, one request each. The
+  test reads the register of a reading binding, otherwise holding register 0. Without an enabled
+  binding it asks unit ID 1.
+- Field empty, without TLS: only the connection itself is checked.
+
+The result lists the unit IDs separately:
+
+- **Answer** — the device answered. A Modbus exception counts too, for example because the register
+  does not exist.
+- **Gateway answers, target device unreachable** — the gateway reports that the device behind it
+  does not answer (Modbus exception 10 or 11). The connection to the gateway works; check the
+  device's unit ID, wiring and bus parameters.
+- **No answer** — nothing came back within the configured timeout.
+- **Not checked** — the test ends after about 30 seconds or when the server closes the connection.
+
+The test succeeds as soon as the device, one of several devices or the gateway answers.
+
+**Scan for unit ID** asks unit IDs 1 to 247 one after another at the configured host and port: one
+read request per unit ID, at most 0.5 seconds of waiting, no retries. It takes up to about two
+minutes and can be cancelled at any time. Clicking a unit ID that was found uses it for the test.
+The scan can miss slow devices: enter the unit ID by hand then, the test waits for the full
+timeout. The scan puts load on the bus; running polls of other bindings may be delayed meanwhile.
 
 ## Modbus: text registers {#adapters-modbus-string}
 
