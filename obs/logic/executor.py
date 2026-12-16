@@ -101,6 +101,35 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
         return text[:_JSON_PREVIEW_MAX_CHARS] + "…", True
 
 
+class NotWholeFloat(float):
+    """A numeric Festwert that must not be written to an INTEGER object as an int (#1551).
+
+    Two cases look like a whole number after the float conversion, but are not:
+
+    - ``"1.00000000000000001"`` evaluates to ``1.0``; only the float rounding
+      dropped its fraction.
+    - ``"42,7"``, ``""`` or ``"abc"`` do not parse and fall back to ``0.0``.
+      Written to an INTEGER object, that fallback must not become a real ``0``.
+
+    The marker keeps such a value a plain float at the write, so the WriteRouter
+    refuses it for an INTEGER object like before.
+    """
+
+
+def _const_number(raw: Any) -> float:
+    """Evaluate a numeric Festwert, marking a value that is no whole number."""
+    if GraphExecutor._try_num(raw) is None:
+        return NotWholeFloat(GraphExecutor._to_num(raw))
+    value = GraphExecutor._to_num(raw)
+    if not isinstance(raw, str) or not value.is_integer():
+        return value
+    # float() parsed it above, and Decimal accepts every string float() accepts.
+    exact = Decimal(raw.strip())
+    if exact.is_finite() and exact != exact.to_integral_value():
+        return NotWholeFloat(value)
+    return value
+
+
 class _OpaqueRecoveredStr(str):
     """String restored from an ``opaque_str`` persistence tag."""
 
@@ -1658,7 +1687,8 @@ class GraphExecutor:
         if dtype == "bool":
             return self._to_bool(value)
         if dtype == "number":
-            return self._to_num(value)
+            # A NotWholeFloat already is a number; _to_num would drop its marker (#1551).
+            return value if isinstance(value, NotWholeFloat) else self._to_num(value)
         if dtype == "string":
             return "" if value is None else str(value)
         return value
@@ -1802,7 +1832,7 @@ class GraphExecutor:
                 if dtype == "bool":
                     val: Any = self._to_bool(raw)
                 elif dtype == "number":
-                    val = self._to_num(raw)
+                    val = _const_number(raw)
                 else:
                     val = str(raw)
                 return {"value": val}
@@ -2191,7 +2221,10 @@ class GraphExecutor:
                 formula = (d.get("value_formula") or "").strip()
                 if formula and write_val is not None:
                     try:
-                        write_val = self._safe_eval(formula, {"x": self._to_num(write_val)})
+                        # A marked Festwert keeps its marker as x, so the identity
+                        # formula "x" cannot turn it into a whole number (#1551).
+                        x = write_val if isinstance(write_val, NotWholeFloat) else self._to_num(write_val)
+                        write_val = self._safe_eval(formula, {"x": x})
                     except ExecutionError as exc:
                         logger.debug("datapoint_write formula error: %s", exc)
                 value_map = d.get("value_map")

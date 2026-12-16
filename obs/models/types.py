@@ -28,6 +28,15 @@ class DataTypeDefinition:
     mqtt_deserializer: Callable[[str], Any]  # JSON string → value
     description: str = ""
 
+    def accepts(self, value: Any) -> bool:
+        """Whether the WriteRouter propagates *value* for an object of this type.
+
+        UNKNOWN takes any value; a FLOAT object also takes an int, but no bool.
+        """
+        if self.name == "UNKNOWN" or isinstance(value, self.python_type):
+            return True
+        return self.name == "FLOAT" and isinstance(value, int) and not isinstance(value, bool)
+
 
 # ---------------------------------------------------------------------------
 # Registry
