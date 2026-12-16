@@ -888,6 +888,82 @@ async def test_create_modbus_string_binding_rejects_a_non_string_object(client, 
     assert "Typ STRING, nicht INTEGER" in resp.json()["detail"]
 
 
+async def test_type_change_is_refused_while_a_modbus_text_binding_exists(client, auth_headers):
+    """Review on PR #1554: the binding must not outlive a type it cannot feed."""
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    assert created.status_code == 201, created.text
+    binding_id = created.json()["id"]
+
+    changed = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"data_type": "INTEGER"}, headers=auth_headers)
+
+    assert changed.status_code == 422, changed.text
+    assert binding_id in changed.json()["detail"]
+    assert "Typ STRING, nicht INTEGER" in changed.json()["detail"]
+    current = await client.get(f"/api/v1/datapoints/{dp['id']}", headers=auth_headers)
+    assert current.json()["data_type"] == "STRING"
+
+
+async def test_type_change_is_refused_for_a_disabled_modbus_text_binding_too(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    binding_url = f"/api/v1/datapoints/{dp['id']}/bindings/{created.json()['id']}"
+    disabled = await client.patch(binding_url, json={"enabled": False}, headers=auth_headers)
+    assert disabled.status_code == 200, disabled.text
+
+    changed = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"data_type": "INTEGER"}, headers=auth_headers)
+
+    assert changed.status_code == 422, changed.text
+
+
+async def test_type_change_passes_with_bindings_that_take_any_type(client, auth_headers):
+    """A numeric Modbus binding and a binding without the hook do not block the change."""
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    numeric = await _create_modbus_binding(client, auth_headers, dp, inst, {"register_type": "holding", "address": 1, "data_format": "uint16"})
+    assert numeric.status_code == 201, numeric.text
+    zsu = await _create_zsu_instance(client, auth_headers)
+    other = await client.post(
+        f"/api/v1/datapoints/{dp['id']}/bindings",
+        json={"adapter_instance_id": zsu["id"], "direction": "SOURCE", "config": {}},
+        headers=auth_headers,
+    )
+    assert other.status_code == 201, other.text
+
+    changed = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"data_type": "INTEGER"}, headers=auth_headers)
+
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["data_type"] == "INTEGER"
+
+
+async def test_type_change_ignores_a_stored_binding_config_outside_the_schema(client, auth_headers):
+    from obs.db.database import get_db
+
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    created = await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+    await get_db().execute_and_commit(
+        "UPDATE adapter_bindings SET config=? WHERE id=?",
+        ('{"data_format": "string", "register_type": "nonsense"}', created.json()["id"]),
+    )
+
+    changed = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"data_type": "INTEGER"}, headers=auth_headers)
+
+    assert changed.status_code == 200, changed.text
+
+
+async def test_unchanged_type_in_a_patch_skips_the_binding_check(client, auth_headers):
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    inst = await _create_modbus_instance(client, auth_headers)
+    await _create_modbus_binding(client, auth_headers, dp, inst, _MODBUS_STRING_CFG)
+
+    changed = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"data_type": "STRING", "unit": "x"}, headers=auth_headers)
+
+    assert changed.status_code == 200, changed.text
+
+
 async def test_create_modbus_numeric_binding_keeps_writing_on_any_object(client, auth_headers):
     """Regression: numeric formats are not affected by the text checks."""
     dp = await _create_typed_dp(client, auth_headers, "INTEGER")

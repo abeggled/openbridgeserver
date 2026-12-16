@@ -1011,6 +1011,44 @@ describe('BindingForm — MODBUS_TCP text register', () => {
     w.unmount()
   })
 
+  it('keeps a register type chosen in text mode, even if it is holding again', async () => {
+    const w = await mountForm({
+      dpDataType: 'STRING',
+      initial: { id: 'modbus-binding', adapter_instance_id: 'modbus-1', direction: 'BOTH',
+        enabled: true, config: { register_type: 'coil', address: 20, data_format: 'uint16' } },
+    })
+    await flushPromises()
+    await chooseText(w)
+    const register = w.get('[data-testid="modbus-register-type"]')
+    await register.setValue('input')
+    await register.setValue('holding')
+    await w.find('[data-testid="modbus-data-format"]').setValue('uint16')
+    await flushPromises()
+
+    await submit(w)
+    expect(updateBinding.mock.calls[0][2]).toMatchObject({
+      config: { data_format: 'uint16', register_type: 'holding', address: 20 },
+    })
+    w.unmount()
+  })
+
+  it('keeps a register type chosen in text mode for a binding that needed no switch', async () => {
+    const w = await mountForm({
+      dpDataType: 'STRING',
+      initial: { id: 'modbus-binding', adapter_instance_id: 'modbus-1', direction: 'BOTH',
+        enabled: true, config: { register_type: 'holding', address: 20, data_format: 'uint16' } },
+    })
+    await flushPromises()
+    await chooseText(w)
+    await w.get('[data-testid="modbus-register-type"]').setValue('input')
+    await w.find('[data-testid="modbus-data-format"]').setValue('uint16')
+    await flushPromises()
+
+    await submit(w)
+    expect(updateBinding.mock.calls[0][2].config.register_type).toBe('input')
+    w.unmount()
+  })
+
   it('keeps a stored text binding read only when switched to a number', async () => {
     const w = await mountForm({
       dpDataType: 'STRING',

@@ -120,4 +120,10 @@ watch(isString, string => {
     props.cfg.register_type = registerTypeBeforeText
   }
 })
+// Any register type chosen in text mode other than the automatic switch above is
+// the user's own choice, even if it ends on holding again: nothing to restore then.
+watch(() => props.cfg.register_type, (type, previous) => {
+  const automatic = previous === registerTypeBeforeText && type === 'holding'
+  if (isString.value && !automatic) registerTypeBeforeText = null
+})
 </script>

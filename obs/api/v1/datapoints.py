@@ -560,6 +560,43 @@ async def _has_write_semantic_binding(db: Database, dp_id: uuid.UUID) -> bool:
     return row is not None
 
 
+async def _reject_incompatible_binding(db: Database, dp_id: uuid.UUID, data_type: str) -> None:
+    """Refuse a type change that an existing binding of the object cannot follow (#1548).
+
+    The same ``validate_binding_data_type`` hook that guards creating and editing a
+    binding decides, e.g. a Modbus text register needs a STRING object. Without
+    this, the binding would survive the change and every later save of it from the
+    Admin GUI, as well as restoring a JSON export, would fail on the type check.
+    Disabled bindings count too: enabling them again takes no config check.
+    """
+    import json
+
+    from obs.adapters.registry import get_class
+
+    rows = await db.fetchall(
+        "SELECT id, adapter_type, config FROM adapter_bindings WHERE datapoint_id=? ORDER BY created_at, id",
+        (str(dp_id),),
+    )
+    for row in rows:
+        adapter_class = get_class(row["adapter_type"])
+        check = getattr(adapter_class, "validate_binding_data_type", None)
+        if check is None:
+            continue
+        try:
+            binding_config = adapter_class.binding_config_schema(**json.loads(row["config"] or "{}"))
+        except (TypeError, ValueError):
+            # A stored config that no longer fits the schema fails on its own
+            # binding route already; it does not decide over the object's type.
+            continue
+        try:
+            check(binding_config, data_type)
+        except ValueError as exc:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"Typwechsel auf {data_type} nicht möglich: Verknüpfung {row['id']} ({row['adapter_type']}) passt nicht dazu. {exc}",
+            ) from exc
+
+
 @asynccontextmanager
 async def _maybe_lock(lock: asyncio.Lock, condition: bool):
     """Only serializes via `lock` when `condition` is true — an enable-PATCH
@@ -684,6 +721,8 @@ async def update_datapoint(
                     status.HTTP_422_UNPROCESSABLE_CONTENT,
                     f"Unknown data_type '{body.data_type}'",
                 )
+            if body.data_type != current_dp.data_type:
+                await _reject_incompatible_binding(db, dp_id, body.data_type)
 
         coerced: Any = None
         quality: str | None = None
