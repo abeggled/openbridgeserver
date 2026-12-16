@@ -438,9 +438,13 @@ def _normalize_knx_group_addresses(adapter_type: str, config: dict[str, Any]) ->
     return normalized
 
 
-def _reject_binding_reading_alias(adapter_type: str, direction: str, config: Any) -> None:
-    """422 when an MQTT binding would read a DataPoint's MQTT alias (#1556)."""
-    conflict = find_alias_read_by_binding(get_registry(), adapter_type, direction, config)
+def _reject_binding_reading_alias(adapter_type: str, direction: str, config: Any, instance_config: Any) -> None:
+    """422 when an enabled MQTT binding would read a DataPoint's MQTT alias (#1556).
+
+    Callers skip it for a disabled binding: switching a conflicting binding off
+    must stay possible, and switching it on again runs the check.
+    """
+    conflict = find_alias_read_by_binding(get_registry(), adapter_type, direction, config, instance_config)
     if conflict is not None:
         raise conflict_error(conflict)
 
@@ -611,7 +615,8 @@ async def create_binding(
     )
     _ensure_system_datapoint_binding_allowed(dp_id, adapter_type, body.direction)
     _validate_timer_output_value(adapter_type, config, dp_id)
-    _reject_binding_reading_alias(adapter_type, body.direction, config)
+    if body.enabled:
+        _reject_binding_reading_alias(adapter_type, body.direction, config, instance_row["config"])
 
     effective_config = config
     if adapter_type == WEBHOOK_ADAPTER_TYPE:
@@ -738,8 +743,9 @@ async def update_binding(
     _ensure_system_datapoint_binding_allowed(dp_id, row["adapter_type"], direction)
     if "config" in updates:
         _validate_timer_output_value(row["adapter_type"], config, dp_id)
-    if "config" in updates or "direction" in updates:
-        _reject_binding_reading_alias(row["adapter_type"], direction, config)
+    if enabled and row["adapter_type"] == "MQTT" and updates.keys() & {"config", "direction", "enabled"}:
+        instance_rows = await db.fetchall("SELECT config FROM adapter_instances WHERE id=?", (row["adapter_instance_id"],))
+        _reject_binding_reading_alias(row["adapter_type"], direction, config, next((r["config"] for r in instance_rows), None))
     config_val = json.dumps(config)
 
     if row["adapter_type"] == WEBHOOK_ADAPTER_TYPE:

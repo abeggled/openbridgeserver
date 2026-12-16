@@ -1858,7 +1858,7 @@ class TestCreateBinding:
 
         inst_id = uuid.uuid4()
         binding_id = str(uuid.uuid4())
-        instance_row = _make_row(id=str(inst_id), adapter_type="MQTT", name="Test MQTT")
+        instance_row = _make_row(id=str(inst_id), adapter_type="MQTT", name="Test MQTT", config="{}")
         binding_row = _make_row(
             id=binding_id,
             datapoint_id=str(dp.id),

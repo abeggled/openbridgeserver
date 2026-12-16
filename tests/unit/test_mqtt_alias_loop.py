@@ -24,8 +24,10 @@ from obs.api.v1.mqtt_alias import (
     conflict_error,
     find_alias_read_by_binding,
     find_binding_reading_alias,
+    instance_on_system_broker,
     topic_filter_matches,
 )
+from obs.core import mqtt_client
 from obs.core.event_bus import DataValueEvent
 from obs.core.json import MAX_SERIALIZED_NESTING, exceeds_nesting
 from obs.core.registry import DataPointRegistry
@@ -96,8 +98,8 @@ async def test_alias_read_by_a_binding_is_found_with_its_datapoint():
     reader = _dp("Vaillant Status")
     db = _Db(
         [
-            {"datapoint_id": str(uuid.uuid4()), "config": json.dumps({"topic": "other/topic"})},
-            {"datapoint_id": str(reader.id), "config": json.dumps({"topic": "vaillant/+"})},
+            {"datapoint_id": str(uuid.uuid4()), "config": json.dumps({"topic": "other/topic"}), "instance_config": None},
+            {"datapoint_id": str(reader.id), "config": json.dumps({"topic": "vaillant/+"}), "instance_config": None},
         ]
     )
 
@@ -105,12 +107,13 @@ async def test_alias_read_by_a_binding_is_found_with_its_datapoint():
 
     assert conflict == AliasConflict(alias="vaillant/status", topic="vaillant/+", datapoint_id=reader.id, datapoint_name="Vaillant Status")
     assert db.query[1] == ("MQTT", "SOURCE", "BOTH")
+    assert "b.enabled=1" in db.query[0]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config", ["not json", json.dumps(["topic"]), json.dumps({"topic": ""}), json.dumps({"topic": 5}), None])
 async def test_bindings_without_a_usable_topic_are_no_conflict(config):
-    db = _Db([{"datapoint_id": str(uuid.uuid4()), "config": config}])
+    db = _Db([{"datapoint_id": str(uuid.uuid4()), "config": config, "instance_config": None}])
 
     assert await find_binding_reading_alias(db, _registry(), "vaillant/status") is None
 
@@ -118,7 +121,7 @@ async def test_bindings_without_a_usable_topic_are_no_conflict(config):
 @pytest.mark.asyncio
 async def test_conflict_of_a_vanished_datapoint_names_its_id():
     dp_id = uuid.uuid4()
-    db = _Db([{"datapoint_id": str(dp_id), "config": {"topic": "vaillant/status"}}])
+    db = _Db([{"datapoint_id": str(dp_id), "config": {"topic": "vaillant/status"}, "instance_config": None}])
 
     conflict = await find_binding_reading_alias(db, _registry(), "vaillant/status")
 
@@ -151,6 +154,77 @@ def test_bindings_not_reading_an_alias_are_no_conflict(adapter_type, direction, 
     registry = _registry(_dp(alias="vaillant/status"))
 
     assert find_alias_read_by_binding(registry, adapter_type, direction, config) is None
+
+
+# ---------------------------------------------------------------------------
+# Only the broker OBS publishes aliases to (review on PR #1558)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def system_broker(monkeypatch):
+    monkeypatch.setattr(mqtt_client, "_mqtt", mqtt_client.MqttClient("localhost", 1883))
+
+
+@pytest.fixture
+def no_system_broker(monkeypatch):
+    monkeypatch.setattr(mqtt_client, "_mqtt", None)
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "expected"),
+    [
+        ("localhost", 1883, True),
+        ("127.0.0.1", "1883", True),
+        (" LOCALHOST ", 1883, True),
+        ("[::1]", 1883, True),
+        ("localhost", 1884, False),
+        ("broker-b", 1883, False),
+        (None, 1883, False),
+    ],
+)
+def test_is_system_broker_compares_host_and_port(system_broker, host, port, expected):
+    assert mqtt_client.is_system_broker(host, port) is expected
+
+
+def test_is_system_broker_is_unknown_without_mqtt_client(no_system_broker):
+    assert mqtt_client.is_system_broker("localhost", 1883) is None
+
+
+@pytest.mark.parametrize(
+    ("instance_config", "expected"),
+    [
+        (json.dumps({"host": "localhost", "port": 1883}), True),
+        ({"host": "127.0.0.1"}, True),
+        ({}, True),
+        ({"host": "broker-b", "port": 1883}, False),
+        (json.dumps({"host": "localhost", "port": 1884}), False),
+        (None, True),
+        ("not json", True),
+    ],
+    ids=["same-json", "loopback-default-port", "defaults", "other-host", "other-port", "missing", "unreadable"],
+)
+def test_instance_on_system_broker(system_broker, instance_config, expected):
+    assert instance_on_system_broker(instance_config) is expected
+
+
+def test_instance_counts_as_system_broker_without_mqtt_client(no_system_broker):
+    assert instance_on_system_broker({"host": "broker-b"}) is True
+
+
+@pytest.mark.asyncio
+async def test_binding_on_an_independent_broker_is_no_alias_conflict(system_broker):
+    reader = _dp("Broker B")
+    db = _Db([{"datapoint_id": str(reader.id), "config": {"topic": "vaillant/status"}, "instance_config": {"host": "broker-b"}}])
+
+    assert await find_binding_reading_alias(db, _registry(reader), "vaillant/status") is None
+
+
+def test_binding_for_an_independent_broker_reads_no_alias(system_broker):
+    registry = _registry(_dp(alias="vaillant/status"))
+
+    assert find_alias_read_by_binding(registry, "MQTT", "SOURCE", {"topic": "vaillant/status"}, {"host": "broker-b"}) is None
+    assert find_alias_read_by_binding(registry, "MQTT", "SOURCE", {"topic": "vaillant/status"}, {"host": "localhost"}) is not None
 
 
 def test_conflict_error_is_a_structured_422():

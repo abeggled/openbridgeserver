@@ -934,17 +934,48 @@ class TestOnMessageOwnAlias:
         points = {binding.datapoint_id: SimpleNamespace(mqtt_alias=alias)}
         return SimpleNamespace(get=points.get)
 
+    @pytest.fixture
+    def on_system_broker(self, adapter):
+        """The adapter connects to the broker OBS publishes its aliases to."""
+        adapter._cfg = MqttAdapterConfig(host="localhost", port=1883)
+        with mock.patch("obs.adapters.mqtt.adapter.is_system_broker", return_value=True) as check:
+            yield check
+
     @pytest.mark.asyncio
-    async def test_message_on_own_alias_is_skipped(self, adapter, mock_bus):
+    async def test_message_on_own_alias_is_skipped(self, adapter, mock_bus, on_system_broker):
         binding = _add_binding(adapter, "test/status")
         with mock.patch("obs.core.registry.get_registry", return_value=self._registry(binding, "test/status")):
             await adapter._on_message("test/status", b'{"v": "online", "q": "good"}')
 
         mock_bus.publish.assert_not_called()
+        on_system_broker.assert_called_once_with("localhost", 1883)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("system_broker", [False, None], ids=["other-broker", "no-system-client"])
+    async def test_alias_topic_of_an_independent_broker_is_delivered(self, adapter, mock_bus, system_broker):
+        """Review on PR #1558: the same topic on another broker never carries OBS's publications."""
+        binding = _add_binding(adapter, "test/status")
+        adapter._cfg = MqttAdapterConfig(host="broker-b", port=1883)
+        with (
+            mock.patch("obs.adapters.mqtt.adapter.is_system_broker", return_value=system_broker),
+            mock.patch("obs.core.registry.get_registry", return_value=self._registry(binding, "test/status")),
+        ):
+            await adapter._on_message("test/status", b"online")
+
+        assert mock_bus.publish.call_args[0][0].value == "online"
+
+    @pytest.mark.asyncio
+    async def test_unconnected_adapter_does_not_check_the_alias(self, adapter, mock_bus):
+        binding = _add_binding(adapter, "test/status")
+        with mock.patch("obs.core.registry.get_registry", return_value=self._registry(binding, "test/status")) as registry:
+            await adapter._on_message("test/status", b"online")
+
+        registry.assert_not_called()
+        mock_bus.publish.assert_called_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("alias", ["test/other", None])
-    async def test_message_on_another_topic_than_the_alias_is_delivered(self, adapter, mock_bus, alias):
+    async def test_message_on_another_topic_than_the_alias_is_delivered(self, adapter, mock_bus, on_system_broker, alias):
         binding = _add_binding(adapter, "test/status")
         with mock.patch("obs.core.registry.get_registry", return_value=self._registry(binding, alias)):
             await adapter._on_message("test/status", b"online")
@@ -952,7 +983,7 @@ class TestOnMessageOwnAlias:
         assert mock_bus.publish.call_args[0][0].value == "online"
 
     @pytest.mark.asyncio
-    async def test_binding_of_an_unknown_datapoint_is_delivered(self, adapter, mock_bus):
+    async def test_binding_of_an_unknown_datapoint_is_delivered(self, adapter, mock_bus, on_system_broker):
         from types import SimpleNamespace
 
         _add_binding(adapter, "test/status")
@@ -962,7 +993,7 @@ class TestOnMessageOwnAlias:
         mock_bus.publish.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_without_registry_the_message_is_delivered(self, adapter, mock_bus):
+    async def test_without_registry_the_message_is_delivered(self, adapter, mock_bus, on_system_broker):
         _add_binding(adapter, "test/status")
         with mock.patch("obs.core.registry.get_registry", side_effect=RuntimeError("not initialized")):
             await adapter._on_message("test/status", b"online")

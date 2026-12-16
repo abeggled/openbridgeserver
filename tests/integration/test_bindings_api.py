@@ -821,14 +821,15 @@ async def test_non_timer_binding_value_is_not_validated(client, auth_headers):
 # ---------------------------------------------------------------------------
 
 
-async def _create_mqtt_instance(client, auth_headers) -> dict:
+async def _create_mqtt_instance(client, auth_headers, port: int, enabled: bool = False) -> dict:
+    """An MQTT adapter instance; on the system broker OBS publishes aliases to with its port."""
     resp = await client.post(
         "/api/v1/adapters/instances",
         json={
             "adapter_type": "MQTT",
             "name": f"AliasLoop-{uuid.uuid4().hex[:6]}",
-            "config": {"host": "localhost", "port": 1883},
-            "enabled": False,
+            "config": {"host": "127.0.0.1", "port": port},
+            "enabled": enabled,
         },
         headers=auth_headers,
     )
@@ -851,10 +852,10 @@ def _assert_alias_conflict(resp, alias: str, topic: str, dp: dict) -> None:
     assert (detail["alias"], detail["topic"], detail["datapoint_id"]) == (alias, topic, dp["id"])
 
 
-async def test_alias_read_by_an_mqtt_binding_is_rejected(client, auth_headers):
+async def test_alias_read_by_an_mqtt_binding_is_rejected(client, auth_headers, mosquitto_port):
     topic = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
     reader = await _create_typed_dp(client, auth_headers, "STRING")
-    inst = await _create_mqtt_instance(client, auth_headers)
+    inst = await _create_mqtt_instance(client, auth_headers, mosquitto_port)
     assert (await _mqtt_binding(client, auth_headers, reader["id"], inst["id"], topic)).status_code == 201
 
     # Own alias = own read topic: the loop of the issue.
@@ -882,12 +883,12 @@ async def test_alias_on_a_free_topic_is_saved_and_kept(client, auth_headers):
     assert again.json()["mqtt_alias"] == alias
 
 
-async def test_mqtt_binding_reading_an_alias_is_rejected(client, auth_headers):
+async def test_mqtt_binding_reading_an_alias_is_rejected(client, auth_headers, mosquitto_port):
     base = f"alias-loop/{uuid.uuid4().hex[:8]}"
     alias = f"{base}/status"
     dp = await _create_typed_dp(client, auth_headers, "STRING")
     assert (await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias}, headers=auth_headers)).status_code == 200
-    inst = await _create_mqtt_instance(client, auth_headers)
+    inst = await _create_mqtt_instance(client, auth_headers, mosquitto_port)
 
     _assert_alias_conflict(await _mqtt_binding(client, auth_headers, dp["id"], inst["id"], f"{base}/#"), alias, f"{base}/#", dp)
 
@@ -903,3 +904,83 @@ async def test_mqtt_binding_reading_an_alias_is_rejected(client, auth_headers):
     _assert_alias_conflict(await client.patch(url, json={"config": {"topic": alias}}, headers=auth_headers), alias, alias, dp)
     unrelated = await client.patch(url, json={"enabled": False}, headers=auth_headers)
     assert unrelated.status_code == 200, unrelated.text
+
+
+async def test_conflicting_mqtt_binding_can_be_disabled_and_is_checked_when_enabled(client, auth_headers, mosquitto_port):
+    """Review on PR #1558: the GUI's disable PATCH carries direction and config unchanged."""
+    alias = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    assert (await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias}, headers=auth_headers)).status_code == 200
+    inst = await _create_mqtt_instance(client, auth_headers, mosquitto_port)
+    config = {"topic": alias}
+
+    # A disabled binding reads nothing, so it may be created; the alias is now free to change too.
+    created = await client.post(
+        f"/api/v1/datapoints/{dp['id']}/bindings",
+        json={"adapter_instance_id": inst["id"], "direction": "SOURCE", "config": config, "enabled": False},
+        headers=auth_headers,
+    )
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/datapoints/{dp['id']}/bindings/{created.json()['id']}"
+    other = f"{alias}/x"
+    assert (await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": other}, headers=auth_headers)).status_code == 200
+    assert (await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias}, headers=auth_headers)).status_code == 200
+
+    _assert_alias_conflict(await client.patch(url, json={"enabled": True}, headers=auth_headers), alias, alias, dp)
+    disabled = await client.patch(url, json={"direction": "SOURCE", "config": config, "enabled": False}, headers=auth_headers)
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["enabled"] is False
+    # A change of another field leaves the check out, as long as nothing reads the alias.
+    throttled = await client.patch(url, json={"send_throttle_ms": 100}, headers=auth_headers)
+    assert throttled.status_code == 200, throttled.text
+
+
+async def test_mqtt_binding_on_an_independent_broker_may_read_an_alias_topic(client, auth_headers, mosquitto_port):
+    alias = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+    dp = await _create_typed_dp(client, auth_headers, "STRING")
+    assert (await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": alias}, headers=auth_headers)).status_code == 200
+    inst = await _create_mqtt_instance(client, auth_headers, mosquitto_port + 1)
+
+    created = await _mqtt_binding(client, auth_headers, dp["id"], inst["id"], alias)
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/datapoints/{dp['id']}/bindings/{created.json()['id']}"
+    edited = await client.patch(url, json={"direction": "SOURCE", "config": {"topic": alias}}, headers=auth_headers)
+    assert edited.status_code == 200, edited.text
+    other = await client.post(
+        "/api/v1/datapoints/",
+        json={"name": f"AliasLoop-{uuid.uuid4().hex[:6]}", "data_type": "STRING", "mqtt_alias": alias},
+        headers=auth_headers,
+    )
+    assert other.status_code == 201, other.text
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_alias_topic_on_an_independent_broker_still_delivers_values(client, auth_headers, mosquitto_port):
+    """Review on PR #1558: a second Mosquitto carries a topic of the alias's name."""
+    import asyncio
+    from contextlib import contextmanager
+
+    import aiomqtt
+
+    from tests.integration.conftest import mosquitto_port as broker_fixture
+
+    with contextmanager(broker_fixture.__wrapped__)() as external_port:
+        assert external_port != mosquitto_port
+        topic = f"alias-loop/{uuid.uuid4().hex[:8]}/status"
+        dp = await _create_typed_dp(client, auth_headers, "STRING")
+        inst = await _create_mqtt_instance(client, auth_headers, external_port, enabled=True)
+        created = await _mqtt_binding(client, auth_headers, dp["id"], inst["id"], topic)
+        assert created.status_code == 201, created.text
+        alias = await client.patch(f"/api/v1/datapoints/{dp['id']}", json={"mqtt_alias": topic}, headers=auth_headers)
+        assert alias.status_code == 200, alias.text
+
+        async with aiomqtt.Client("127.0.0.1", port=external_port) as source:
+            await source.publish(topic, "online", retain=True)
+            for _ in range(50):
+                response = await client.get(f"/api/v1/datapoints/{dp['id']}", headers=auth_headers)
+                assert response.status_code == 200, response.text
+                if response.json()["value"] == "online":
+                    break
+                await asyncio.sleep(0.1)
+        assert response.json()["value"] == "online", response.text
+        await client.delete(f"/api/v1/adapters/instances/{inst['id']}", headers=auth_headers)

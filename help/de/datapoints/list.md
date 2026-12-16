@@ -59,7 +59,8 @@ unterscheidet sich.
 - **Tags** — optional, kommagetrennt; werden für Filter und Hierarchie-Ansichten genutzt.
 - **MQTT Alias** — ein optionales zweites MQTT-Topic, unter dem der Wert zusätzlich zum
   eigenen Topic des Objekts veröffentlicht wird. Der Alias darf kein Topic sein, das eine
-  MQTT-Verknüpfung liest: OBS würde seine eigenen Werte zurücklesen. Das Speichern wird dann
+  aktive MQTT-Verknüpfung auf demselben Broker liest, auf dem OBS veröffentlicht: OBS würde
+  seine eigenen Werte zurücklesen. Das Speichern wird dann
   mit einem Hinweis auf die betroffene Verknüpfung abgelehnt.
 - **Wert dauerhaft speichern** — behält den letzten Wert, sodass er nach einem Neustart
   sofort wieder verfügbar ist, statt leer zu starten.
