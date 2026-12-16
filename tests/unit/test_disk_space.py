@@ -144,3 +144,54 @@ def test_lxc_template_caps_the_journal_and_drops_rsyslog(build):
 
     assert _journald_dropin(script) == ["[Journal]", "SystemMaxUse=200M", "ForwardToSyslog=no"]
     assert "apt-get purge -y rsyslog" in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_style", ["plain_path", "sqlite_uri", "file_symlink"])
+async def test_guard_checks_the_filesystem_used_by_sqlite(tmp_path, monkeypatch, caplog, path_style):
+    """Review on PR #1560: a file: URI and a symlinked DB are checked where SQLite writes."""
+    from obs.db.database import Database
+
+    data_dir = (tmp_path / "mounted-data").resolve()
+    data_dir.mkdir()
+    target = data_dir / "obs.db"
+    target.touch()
+    monkeypatch.chdir(tmp_path)
+    if path_style == "plain_path":
+        configured = str(target)
+    elif path_style == "sqlite_uri":
+        configured = f"{target.as_uri()}?mode=rwc"
+    else:
+        link = tmp_path / "obs.db"
+        link.symlink_to(target)
+        configured = str(link)
+
+    database = Database(configured)
+    await database.connect()
+    try:
+        row = await database.fetchone("PRAGMA database_list")
+        assert Path(row["file"]).resolve() == target
+        checked = []
+
+        def disk_usage(directory):
+            directory = Path(directory).resolve()
+            checked.append(directory)
+            return _Usage(0, 0, 5 * 1024**2 if directory == data_dir else 500 * 1024**2)
+
+        monkeypatch.setattr(disk_space.shutil, "disk_usage", disk_usage)
+        with caplog.at_level(logging.ERROR):
+            DiskSpaceGuard(configured).check()
+
+        assert checked == [data_dir]
+        assert "only 5 MiB free" in _messages(caplog, logging.ERROR)[0]
+    finally:
+        await database.disconnect()
+
+
+def test_guard_falls_back_to_an_existing_parent_of_a_uri_before_the_first_start(tmp_path, monkeypatch):
+    checked = []
+    monkeypatch.setattr(disk_space.shutil, "disk_usage", lambda d: checked.append(Path(d)) or _Usage(0, 0, 500 * 1024**2))
+
+    DiskSpaceGuard(f"{(tmp_path / 'new' / 'obs.db').as_uri()}?mode=rwc").check()
+
+    assert checked == [tmp_path.resolve()]

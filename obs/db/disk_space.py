@@ -31,9 +31,13 @@ class DiskSpaceGuard:
     """Logs once when the free space drops below the minimum, and once when it recovers."""
 
     def __init__(self, db_path: str, minimum_bytes: int = LOW_DISK_SPACE_BYTES) -> None:
-        from obs.ringbuffer.ringbuffer import _is_sqlite_memory_path
+        from obs.ringbuffer.ringbuffer import _is_sqlite_memory_path, _sqlite_filesystem_path
 
-        self._directory = None if _is_sqlite_memory_path(db_path) else _existing_directory(Path(db_path).expanduser().absolute())
+        # The file SQLite really opens: a file: URI read like Database reads it, and a
+        # symlink followed to its target, which may lie on another volume.
+        self._directory = (
+            None if _is_sqlite_memory_path(db_path) else _existing_directory(Path(_sqlite_filesystem_path(db_path)).expanduser().resolve())
+        )
         self._minimum = minimum_bytes
         self._low = False
 
