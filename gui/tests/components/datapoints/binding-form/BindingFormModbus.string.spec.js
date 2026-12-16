@@ -108,6 +108,26 @@ describe('BindingFormModbus — switching to the text format', () => {
     await nextTick()
     expect(state.register_type).toBe('coil')
   })
+
+  it('restores the replaced register type when switching back to a number', async () => {
+    const { state } = mk({ register_type: 'coil' }, { dpDataType: 'STRING' })
+    state.data_format = 'string'
+    await nextTick()
+    state.data_format = 'uint16'
+    await nextTick()
+    expect(state.register_type).toBe('coil')
+  })
+
+  it('keeps a register type chosen while in the text format', async () => {
+    const { state } = mk({ register_type: 'discrete_input' }, { dpDataType: 'STRING' })
+    state.data_format = 'string'
+    await nextTick()
+    state.register_type = 'input'
+    await nextTick()
+    state.data_format = 'uint16'
+    await nextTick()
+    expect(state.register_type).toBe('input')
+  })
 })
 
 describe('isModbusStringFormat', () => {

@@ -993,6 +993,61 @@ describe('BindingForm — MODBUS_TCP text register', () => {
     w.unmount()
   })
 
+  it('restores direction and register type after briefly choosing text', async () => {
+    const w = await mountForm({
+      dpDataType: 'STRING',
+      initial: { id: 'modbus-binding', adapter_instance_id: 'modbus-1', direction: 'BOTH',
+        enabled: true, config: { register_type: 'coil', address: 20, data_format: 'uint16' } },
+    })
+    await flushPromises()
+    await chooseText(w)
+    await w.find('[data-testid="modbus-data-format"]').setValue('uint16')
+    await flushPromises()
+
+    await submit(w)
+    expect(updateBinding.mock.calls[0][2]).toMatchObject({
+      direction: 'BOTH', config: { data_format: 'uint16', register_type: 'coil', address: 20 },
+    })
+    w.unmount()
+  })
+
+  it('keeps a stored text binding read only when switched to a number', async () => {
+    const w = await mountForm({
+      dpDataType: 'STRING',
+      initial: { id: 'modbus-binding', adapter_instance_id: 'modbus-1', direction: 'SOURCE',
+        enabled: true, config: { register_type: 'input', address: 20, data_format: 'string', count: 4 } },
+    })
+    await flushPromises()
+    await w.find('[data-testid="modbus-data-format"]').setValue('uint16')
+    await flushPromises()
+
+    expect(w.find('[data-testid="select-direction"]').element.value).toBe('SOURCE')
+    w.unmount()
+  })
+
+  it('does not send the hidden scale of a text binding', async () => {
+    const w = await mountForm({ dpDataType: 'STRING' })
+    await selectInstance(w, 'modbus-1')
+    await w.get('[data-testid="modbus-scale"] input').setValue('')
+    await chooseText(w)
+    await w.find('[data-testid="modbus-string-count"]').setValue(4)
+
+    await submit(w)
+    expect(createBinding.mock.calls[0][1].config.data_format).toBe('string')
+    expect(createBinding.mock.calls[0][1].config).not.toHaveProperty('scale_factor')
+    w.unmount()
+  })
+
+  it('keeps sending the scale of a numeric binding', async () => {
+    const w = await mountForm({ dpDataType: 'STRING' })
+    await selectInstance(w, 'modbus-1')
+    await w.get('[data-testid="modbus-scale"] input').setValue(0.1)
+
+    await submit(w)
+    expect(createBinding.mock.calls[0][1].config.scale_factor).toBe(0.1)
+    w.unmount()
+  })
+
   it('keeps a text binding to read only on another adapter type', async () => {
     const w = await mountForm({ dpDataType: 'STRING' })
     await selectInstance(w, 'modbus-1')

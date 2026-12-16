@@ -109,8 +109,15 @@ const isString = computed(() => isModbusStringFormat(props.cfg))
 // A stored text binding keeps its option even if the object type has changed since.
 const offerString = computed(() => (props.dpDataType === 'STRING' && props.readAllowed) || isString.value)
 
-// A text is read from holding or input registers only.
+// A text is read from holding or input registers only. Leaving the text format
+// again restores the register type it replaced, unless the user chose another one.
+let registerTypeBeforeText = null
 watch(isString, string => {
-  if (string && !['holding', 'input'].includes(props.cfg.register_type)) props.cfg.register_type = 'holding'
+  if (string) {
+    registerTypeBeforeText = ['holding', 'input'].includes(props.cfg.register_type) ? null : props.cfg.register_type
+    if (registerTypeBeforeText) props.cfg.register_type = 'holding'
+  } else if (registerTypeBeforeText && props.cfg.register_type === 'holding') {
+    props.cfg.register_type = registerTypeBeforeText
+  }
 })
 </script>

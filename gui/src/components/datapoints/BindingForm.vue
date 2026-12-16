@@ -1108,7 +1108,16 @@ watch(() => cfg.source_data_type, sdt => {
 // A Modbus text register (#1548) is only read: the server rejects DEST and BOTH.
 const modbusReadOnly = computed(() =>
   (selectedAdapterType.value === 'MODBUS_TCP' || selectedAdapterType.value === 'MODBUS_RTU') && isModbusStringFormat(cfg))
-watch(modbusReadOnly, readOnly => { if (readOnly) form.direction = 'SOURCE' })
+// Leaving the text format again restores the direction the read-only mode replaced.
+let directionBeforeModbusText = form.direction
+watch(modbusReadOnly, readOnly => {
+  if (readOnly) {
+    directionBeforeModbusText = form.direction
+    form.direction = 'SOURCE'
+  } else {
+    form.direction = directionBeforeModbusText
+  }
+})
 
 // Force direction to SOURCE for adapters that observe values instead of writing.
 watch(selectedAdapterType, type => {
@@ -1386,11 +1395,14 @@ function buildConfig() {
     return c
   }
   if (type === 'MODBUS_TCP' || type === 'MODBUS_RTU') {
-    return {
+    const c = {
       unit_id: cfg.unit_id, register_type: cfg.register_type, address: cfg.address,
       count: cfg.count, data_format: cfg.data_format, scale_factor: cfg.scale_factor,
       byte_order: cfg.byte_order, word_order: cfg.word_order, poll_interval: cfg.poll_interval,
     }
+    // A text has no scale; the field is hidden, so an emptied value must not be sent (#1548).
+    if (isModbusStringFormat(cfg)) delete c.scale_factor
+    return c
   }
   if (type === 'MQTT') {
     const c = { topic: cfg.topic, retain: cfg.retain }
