@@ -811,7 +811,7 @@ class WebhookAdapter(AdapterBase):
             return TriggerOutcome(400, str(exc))
 
         await self._emit(binding, value)
-        logger.info("WEBHOOK: dp=%s value=%r (binding %s)", binding.datapoint_id, value, binding.id)
+        logger.debug("WEBHOOK: dp=%s value=%r (binding %s)", binding.datapoint_id, value, binding.id)
         self._schedule_autoreset(binding, config)
         return TriggerOutcome(204, "")
 
@@ -886,7 +886,7 @@ class WebhookAdapter(AdapterBase):
         await self._emit(binding, value)
         # The reset is a value placed on the bus like the trigger, so it counts.
         self._stats.setdefault(str(binding.id), BindingStats()).publish_count += 1
-        logger.info("WEBHOOK: auto-reset dp=%s value=%r (binding %s)", binding.datapoint_id, value, binding.id)
+        logger.debug("WEBHOOK: auto-reset dp=%s value=%r (binding %s)", binding.datapoint_id, value, binding.id)
 
     @staticmethod
     def _reset_signature(binding: Any) -> str:

@@ -784,7 +784,7 @@ class IoBrokerAdapter(AdapterBase):
         self._source_filter_last_sent[last_key] = time.monotonic()
         self._source_filter_last_values[last_key] = pub_value
 
-        logger.info(
+        logger.debug(
             "ioBroker adapter state: state_id=%s → dp=%s value=%r",
             bc.state_id,
             binding.datapoint_id,
@@ -906,7 +906,7 @@ class IoBrokerAdapter(AdapterBase):
             mapped = jsonable(mapped)
             state_id = bc.command_state_id or bc.state_id
             await self._call_socket("setState", state_id, {"val": mapped, "ack": bc.ack})
-            logger.info(
+            logger.debug(
                 "ioBroker adapter write: state=%s value=%r ack=%s",
                 state_id,
                 mapped,

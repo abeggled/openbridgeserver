@@ -13,6 +13,7 @@ import asyncio
 import logging
 
 from obs.db.database import Database
+from obs.db.disk_space import DiskSpaceGuard
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +24,12 @@ CHECKPOINT_INTERVAL_SECONDS = 300.0
 class DatabaseMaintenanceScheduler:
     """Background task that periodically truncates the main DB's WAL file."""
 
-    def __init__(self, db: Database, interval_seconds: float = CHECKPOINT_INTERVAL_SECONDS) -> None:
+    def __init__(self, db: Database, interval_seconds: float = CHECKPOINT_INTERVAL_SECONDS, disk_guard: DiskSpaceGuard | None = None) -> None:
         self._db = db
         self._interval = interval_seconds
+        # Checked with every run, so a disk filling up while OBS runs is named in
+        # the log before SQLite fails on it (#1555).
+        self._disk_guard = disk_guard
         self._task: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -46,6 +50,8 @@ class DatabaseMaintenanceScheduler:
         # the exact full-disk WAL condition this guards against must reclaim space
         # immediately rather than waiting a full interval. See issue #908.
         while True:
+            if self._disk_guard is not None:
+                self._disk_guard.check()
             try:
                 await self._db.checkpoint()
             except asyncio.CancelledError:
@@ -58,9 +64,11 @@ class DatabaseMaintenanceScheduler:
 _scheduler: DatabaseMaintenanceScheduler | None = None
 
 
-def init_db_maintenance_scheduler(db: Database, interval_seconds: float = CHECKPOINT_INTERVAL_SECONDS) -> DatabaseMaintenanceScheduler:
+def init_db_maintenance_scheduler(
+    db: Database, interval_seconds: float = CHECKPOINT_INTERVAL_SECONDS, disk_guard: DiskSpaceGuard | None = None
+) -> DatabaseMaintenanceScheduler:
     global _scheduler
-    _scheduler = DatabaseMaintenanceScheduler(db, interval_seconds)
+    _scheduler = DatabaseMaintenanceScheduler(db, interval_seconds, disk_guard)
     _scheduler.start()
     return _scheduler
 

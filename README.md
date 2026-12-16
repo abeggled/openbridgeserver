@@ -140,6 +140,23 @@ OBS_SECURITY__JWT_SECRET=<at-least-32-random-characters>
 systemctl restart obs
 ```
 
+**Logs and disk space:** the template keeps logs only in the systemd journal, capped at 200 MB
+(`/etc/systemd/journald.conf.d/obs.conf`), and ships without rsyslog, so nothing is written a
+second time to `/var/log/syslog`. A container created from an older template can get the same
+setup once with:
+
+```bash
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=200M\nForwardToSyslog=no\n' > /etc/systemd/journald.conf.d/obs.conf
+systemctl restart systemd-journald
+apt-get purge -y rsyslog && rm -f /var/log/syslog*   # optional: drop the second copy
+journalctl --vacuum-size=200M
+```
+
+At the default log level `INFO`, OBS logs state changes only — connections, start-up,
+configuration. Single value changes, telegrams and writes appear at `DEBUG`. When less than
+100 MB are left next to the database, OBS logs an error naming the full disk.
+
 ---
 
 ## Quick start — Docker Compose

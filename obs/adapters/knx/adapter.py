@@ -1042,7 +1042,7 @@ class KnxAdapter(AdapterBase):
                     from obs.core.transformation import apply_value_map
 
                     value = apply_value_map(value, binding.value_map)
-                logger.info("KNX value: GA=%s → dp=%s value=%s", ga, binding.datapoint_id, value)
+                logger.debug("KNX value: GA=%s → dp=%s value=%s", ga, binding.datapoint_id, value)
                 events.append(
                     DataValueEvent(
                         datapoint_id=binding.datapoint_id,
@@ -1103,7 +1103,7 @@ class KnxAdapter(AdapterBase):
                 except Exception:
                     self._local_read_responses.pop(id(telegram), None)
                     raise
-                logger.info(
+                logger.debug(
                     "KNX read response: GA=%s dp=%s value=%s raw=%s",
                     ga,
                     binding.datapoint_id,
@@ -1531,7 +1531,7 @@ class KnxAdapter(AdapterBase):
                 self._pending_transmissions.pop(id(telegram), None)
                 self._pending_telegram_refs.pop(id(telegram), None)
                 raise
-            logger.info("KNX write: GA=%s value=%s raw=%s", bc.group_address, value, raw.hex())
+            logger.debug("KNX write: GA=%s value=%s raw=%s", bc.group_address, value, raw.hex())
             return binding.direction == "BOTH"
         except Exception:
             logger.exception("KNX write failed for binding %s", binding.id)
@@ -1594,7 +1594,7 @@ def _build_sniffer(xknx_instance: Any, ga_source_map: dict, adapter: KnxAdapter)
             import asyncio
 
             ga = str(telegram.destination_address)
-            logger.info("KNX sniffer.process: GA=%s", ga)
+            logger.debug("KNX sniffer.process: GA=%s", ga)
             asyncio.ensure_future(adapter._on_telegram(telegram))
             return True
 

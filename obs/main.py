@@ -64,6 +64,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     install_webhook_access_log_filter()
     logger.info(f"open bridge server v{__version__} starting …")
 
+    # Before the database: on a full disk its first checkpoint fails with nothing
+    # but "disk I/O error"; this names the cause first (#1555).
+    from obs.db.disk_space import DiskSpaceGuard
+
+    disk_guard = DiskSpaceGuard(settings.database.path)
+    disk_guard.check()
+
     # 1. Database
     db = await init_db(settings.database.path)
     from obs.message_archive import init_message_archive_store
@@ -178,7 +185,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # 11. DB-Wartung — periodischer WAL-TRUNCATE-Checkpoint (siehe issue #908)
     from obs.db.maintenance import init_db_maintenance_scheduler
 
-    db_maintenance_scheduler = init_db_maintenance_scheduler(db=db)
+    db_maintenance_scheduler = init_db_maintenance_scheduler(db=db, disk_guard=disk_guard)
 
     # 12. Update-Prüfung (#1370) — publiziert Kanal + installierte Version sofort,
     #     die erste Online-Prüfung folgt mit zufälligem Versatz.

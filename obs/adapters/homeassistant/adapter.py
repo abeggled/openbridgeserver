@@ -736,7 +736,7 @@ class HomeAssistantAdapter(AdapterBase):
         except NoActionForValueError as exc:
             raise HaActionError(f"{bc.entity_id}: {exc}") from exc
         if call is None:
-            logger.info("HA adapter: no action configured for value %r of binding %s", logical_value, binding.id)
+            logger.debug("HA adapter: no action configured for value %r of binding %s", logical_value, binding.id)
             return
         action = f"{call.domain}.{call.service}"
         try:
@@ -748,7 +748,7 @@ class HomeAssistantAdapter(AdapterBase):
             await self._report_action_failure(action)
             message = _ha_error_message(resp)
             raise HaActionError(f"{action} for {bc.entity_id} failed: HTTP {resp.status_code} {message}".rstrip())
-        logger.info("HA adapter write: %s entity=%s value=%r", action, bc.entity_id, value)
+        logger.debug("HA adapter write: %s entity=%s value=%r", action, bc.entity_id, value)
         # Clear only our own warning: never a status another component set meanwhile.
         if self._connected and self.last_detail_code == "haActionFailed":
             await self._publish_connected()
