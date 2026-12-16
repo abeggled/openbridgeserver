@@ -257,6 +257,19 @@ async def test_factory_reset_keeps_the_update_channel(client, auth_headers):
         await client.put("/api/v1/system/update-channel", json={"channel": before}, headers=auth_headers)
 
 
+async def test_factory_reset_keeps_the_telemetry_decision(client, auth_headers):
+    from obs.db.database import get_db
+
+    key = "telemetry.basic_consent"
+    await get_db().execute_and_commit("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, 'false')", (key,))
+    try:
+        assert (await client.delete("/api/v1/config/reset", headers=auth_headers)).status_code == 200
+        row = await get_db().fetchone("SELECT value FROM app_settings WHERE key = ?", (key,))
+        assert row["value"] == "false"
+    finally:
+        await get_db().execute_and_commit("DELETE FROM app_settings WHERE key = ?", (key,))
+
+
 async def test_factory_reset_leaves_db_empty(client, auth_headers):
     await client.delete("/api/v1/config/reset", headers=auth_headers)
 

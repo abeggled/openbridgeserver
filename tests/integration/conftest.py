@@ -129,6 +129,7 @@ async def app(mosquitto_port):
         MqttSettings,
         SecuritySettings,
         Settings,
+        TelemetrySettings,
         UpdateCheckSettings,
         override_settings,
         reset_settings,
@@ -165,6 +166,8 @@ async def app(mosquitto_port):
             ),
             # No requests to GitHub from the test session (#1370).
             update_check=UpdateCheckSettings(enabled=False),
+            # Hard-off: no telemetry either, whatever a test consents to (#1235).
+            telemetry=TelemetrySettings(enabled=False),
         ),
     )
 

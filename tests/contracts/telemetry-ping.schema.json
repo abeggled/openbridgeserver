@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telemetry.open-bridge.io/schema/ping-1.json",
+  "title": "open bridge server telemetry ping",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "installation_id", "version", "channel", "platform", "arch", "os_id", "python"],
+  "properties": {
+    "schema": { "const": 1 },
+    "installation_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "version": { "type": "string", "pattern": "^[0-9A-Za-z._-]{1,64}$" },
+    "channel": { "enum": ["stable", "rc", "nightly", "dev"] },
+    "platform": { "enum": ["docker", "lxc", "native", "unknown"] },
+    "arch": { "type": "string", "pattern": "^[0-9A-Za-z._-]{1,32}$" },
+    "os_id": { "type": "string", "pattern": "^[a-z0-9._-]{1,32}$" },
+    "python": { "type": "string", "pattern": "^[0-9]{1,2}\\.[0-9]{1,3}$" }
+  }
+}

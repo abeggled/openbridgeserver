@@ -1,0 +1,299 @@
+"""Consent state and heartbeat of the opt-in usage statistics (issue #1237).
+
+Requests go out only while the basic consent is given and the configuration
+does not switch telemetry off (``telemetry.enabled: false``). One background
+task sends everything, strictly one request after the other: a ``DELETE`` after
+a withdrawn consent can therefore never be overtaken by a ping still in flight,
+which would store the installation again.
+
+A ping goes out right after activation and then every 24 h ± 2 h. A failed one
+is logged on DEBUG and not repeated before the next regular one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+
+import obs
+from obs.telemetry.identity import is_installation_id, new_installation_id
+from obs.telemetry.payload import collect_basic_payload
+
+logger = logging.getLogger(__name__)
+
+SETTING_PREFIX = "telemetry."
+
+PING_INTERVAL_SECONDS = 24 * 60 * 60
+PING_JITTER_SECONDS = 2 * 60 * 60
+REQUEST_TIMEOUT_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class TelemetryState:
+    """The persisted part; every field is one ``telemetry.*`` row in ``app_settings``."""
+
+    basic_consent: bool | None = None  # None: not asked yet
+    features_consent: bool | None = None
+    installation_id: str | None = None
+    last_sent_at: datetime | None = None
+    consent_prompt_shown_at: datetime | None = None
+
+
+_BOOLS = {"true": True, "false": False}
+
+
+def _parse_datetime(raw: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _state_to_rows(state: TelemetryState) -> list[str]:
+    """Alternating key and value; an unset field is stored as an empty string."""
+    rows: list[str] = []
+    for name, value in vars(state).items():
+        if value is None:
+            text = ""
+        elif isinstance(value, bool):
+            text = str(value).lower()
+        elif isinstance(value, datetime):
+            text = value.isoformat()
+        else:
+            text = value
+        rows += [SETTING_PREFIX + name, text]
+    return rows
+
+
+def _state_from_rows(rows: dict[str, str]) -> TelemetryState:
+    installation_id = rows.get(SETTING_PREFIX + "installation_id")
+    return TelemetryState(
+        basic_consent=_BOOLS.get(rows.get(SETTING_PREFIX + "basic_consent", "")),
+        features_consent=_BOOLS.get(rows.get(SETTING_PREFIX + "features_consent", "")),
+        installation_id=installation_id if is_installation_id(installation_id) else None,
+        last_sent_at=_parse_datetime(rows.get(SETTING_PREFIX + "last_sent_at", "")),
+        consent_prompt_shown_at=_parse_datetime(rows.get(SETTING_PREFIX + "consent_prompt_shown_at", "")),
+    )
+
+
+class TelemetryService:
+    def __init__(
+        self,
+        db: Any,
+        *,
+        endpoint: str,
+        config_locked: bool,
+        version: str,
+        transport: httpx.AsyncBaseTransport | None = None,
+        rng: random.Random | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._db = db
+        self.endpoint = endpoint.rstrip("/")
+        self.config_locked = config_locked
+        self._version = version
+        self._transport = transport
+        self._rng = rng or random.Random()
+        self._clock = clock
+        self._state = TelemetryState()
+        self._lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        # IDs the server still has to forget.
+        self._to_forget: list[str] = []
+        self._task: asyncio.Task | None = None
+
+    @property
+    def state(self) -> TelemetryState:
+        return self._state
+
+    @property
+    def active(self) -> bool:
+        return not self.config_locked and self._state.basic_consent is True
+
+    @property
+    def consent_prompt_due(self) -> bool:
+        """Whether administrators still have to be asked — once, and not under a hard-off."""
+        return not self.config_locked and self._state.basic_consent is None and self._state.consent_prompt_shown_at is None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def load(self) -> None:
+        """Read the persisted state. An unreadable one counts as "no consent"."""
+        try:
+            rows = await self._db.fetchall("SELECT key, value FROM app_settings WHERE key LIKE 'telemetry.%'")
+            self._state = _state_from_rows({row["key"]: row["value"] for row in rows})
+        except Exception:
+            logger.exception("Telemetry: could not read the persisted state — nothing is sent")
+
+    def start(self) -> None:
+        if self.config_locked:
+            logger.info("Telemetry: disabled by config")
+            return
+        if self.active:
+            logger.info("Telemetry: enabled → %s", self.endpoint)
+        else:
+            logger.info("Telemetry: disabled (opt-in)")
+        self._task = asyncio.create_task(self._run(), name="telemetry")
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        self._task = None
+
+    async def keep_after_restore(self) -> None:
+        """Write this installation's state back after a database restore.
+
+        Neither a consent nor an ID may come from a backup: it can be older than
+        a withdrawal, or come from another installation.
+        """
+        async with self._lock:
+            await self._save(self._state)
+
+    async def _save(self, state: TelemetryState) -> None:
+        """Persist first, then switch over: a state that could not be stored never takes effect."""
+        rows = _state_to_rows(state)
+        placeholders = ",".join(["(?,?)"] * (len(rows) // 2))
+        await self._db.execute_and_commit(f"INSERT OR REPLACE INTO app_settings (key, value) VALUES {placeholders}", rows)
+        self._state = state
+
+    # ------------------------------------------------------------------
+    # Changes from the Admin GUI
+    # ------------------------------------------------------------------
+
+    async def set_consent(self, *, basic: bool, features: bool) -> TelemetryState:
+        async with self._lock:
+            before = self._state
+            after = replace(
+                before,
+                basic_consent=basic,
+                features_consent=features,
+                consent_prompt_shown_at=before.consent_prompt_shown_at or self._clock(),
+            )
+            if not basic:
+                after = replace(after, installation_id=None, last_sent_at=None)
+            elif after.installation_id is None:
+                after = replace(after, installation_id=new_installation_id())
+            await self._save(after)
+            if before.installation_id is not None and after.installation_id is None:
+                self._to_forget.append(before.installation_id)
+            if (before.installation_id, before.features_consent) != (after.installation_id, after.features_consent):
+                self._wake.set()
+            return after
+
+    async def reset_id(self) -> TelemetryState:
+        """Replace the ID; the server forgets the old one. Without consent there is none to replace."""
+        async with self._lock:
+            before = self._state
+            if before.installation_id is None:
+                return before
+            await self._save(replace(before, installation_id=new_installation_id(), last_sent_at=None))
+            self._to_forget.append(before.installation_id)
+            self._wake.set()
+            return self._state
+
+    async def mark_prompt_seen(self) -> TelemetryState:
+        async with self._lock:
+            if self._state.consent_prompt_shown_at is None:
+                await self._save(replace(self._state, consent_prompt_shown_at=self._clock()))
+            return self._state
+
+    # ------------------------------------------------------------------
+    # Requests
+    # ------------------------------------------------------------------
+
+    async def build_payload(self) -> dict[str, Any]:
+        return await asyncio.to_thread(collect_basic_payload, self._state.installation_id, self._version)
+
+    def _interval_seconds(self) -> float:
+        return PING_INTERVAL_SECONDS + self._rng.uniform(-PING_JITTER_SECONDS, PING_JITTER_SECONDS)
+
+    def _initial_delay_seconds(self) -> float:
+        """Continues the schedule across restarts, so a restart loop does not ping each time."""
+        last = self._state.last_sent_at
+        if last is None:
+            return 0.0
+        due = last + timedelta(seconds=self._interval_seconds())
+        # The upper bound covers a clock that has been set back since the last ping.
+        return min(max(0.0, (due - self._clock()).total_seconds()), PING_INTERVAL_SECONDS)
+
+    async def _run(self) -> None:
+        delay = self._initial_delay_seconds()
+        while True:
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=delay if self.active else None)
+            except TimeoutError:
+                pass
+            self._wake.clear()
+            while self._to_forget:
+                await self._request("DELETE", f"/v1/installations/{self._to_forget.pop(0)}")
+            if self.active:
+                await self._ping()
+            delay = self._interval_seconds()
+
+    async def _ping(self) -> None:
+        try:
+            payload = await self.build_payload()
+        except Exception:
+            logger.debug("Telemetry: could not build the payload", exc_info=True)
+            return
+        # The consent may have been withdrawn while the payload was collected.
+        if not self.active or payload["installation_id"] != self._state.installation_id:
+            return
+        if not await self._request("POST", "/v1/ping", json=payload):
+            return
+        async with self._lock:
+            if payload["installation_id"] != self._state.installation_id:
+                return
+            try:
+                await self._save(replace(self._state, last_sent_at=self._clock()))
+            except Exception:
+                logger.exception("Telemetry: could not store the time of the last ping")
+
+    async def _request(self, method: str, path: str, json: dict[str, Any] | None = None) -> bool:
+        try:
+            async with httpx.AsyncClient(
+                timeout=REQUEST_TIMEOUT_SECONDS, transport=self._transport, headers={"User-Agent": f"obs/{obs.__version__}"}
+            ) as client:
+                response = await client.request(method, f"{self.endpoint}{path}", json=json)
+                response.raise_for_status()
+        except (httpx.HTTPError, OSError) as exc:
+            logger.debug("Telemetry: %s %s failed: %s", method, self.endpoint, exc)
+            return False
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Application singleton
+# ---------------------------------------------------------------------------
+
+_service: TelemetryService | None = None
+
+
+def get_optional_telemetry_service() -> TelemetryService | None:
+    return _service
+
+
+async def init_telemetry_service(db: Any, settings: Any) -> TelemetryService:
+    global _service
+    from obs.update.service import resolve_installed_version
+
+    _service = TelemetryService(
+        db,
+        endpoint=str(settings.endpoint),
+        config_locked=settings.enabled is False,
+        version=resolve_installed_version(),
+    )
+    await _service.load()
+    _service.start()
+    return _service

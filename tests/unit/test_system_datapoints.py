@@ -384,14 +384,17 @@ async def test_db_restore_reloads_the_update_status(monkeypatch, tmp_path, varia
         patch("obs.core.event_bus.get_event_bus", return_value=MagicMock()),
         patch("obs.logic.manager.get_logic_manager", return_value=SimpleNamespace(stop=AsyncMock(), start=AsyncMock())),
         patch("obs.update.service.get_optional_update_service", return_value=service),
+        patch("obs.telemetry.scheduler.get_optional_telemetry_service", return_value=service),
         patch.object(config_api, "AuditLogWriter", return_value=SimpleNamespace(write_contract=AsyncMock())),
     ):
         result = await config_api.import_db(file=fake_file, _admin="admin", db=db)
 
     assert result["ok"] is True
     if service is not None:
-        service.keep_after_restore.assert_awaited_once()
+        # The update check and telemetry (#1235) share this mock: both write their state back.
+        assert service.keep_after_restore.await_count == 2
     assert ("Update status reload after DB restore failed" in caplog.text) is (variant == "failing")
+    assert ("Telemetry state write-back after DB restore failed" in caplog.text) is (variant == "failing")
 
 
 async def test_config_export_leaves_out_the_update_settings(db, registry, monkeypatch):

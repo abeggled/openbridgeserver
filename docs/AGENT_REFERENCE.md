@@ -384,6 +384,12 @@ Services initialize in this fixed order (reverse-order shutdown):
     Registry on every load) and schedules the first GitHub check a random 0–719 minutes later.
     `update_check.enabled: false` in `config.yaml` turns every request to GitHub off; the
     integration test session does that.
+14. Telemetry (`init_telemetry_service` from `obs/telemetry/scheduler.py`, issue #1235) — opt-in
+    usage statistics. Without an administrator's consent no request leaves the host;
+    `telemetry.enabled: false` switches it off for good and hides the question in the Admin GUI,
+    which the integration test session and the E2E stack rely on. A payload key may only be added
+    together with `ALLOWED_KEYS`, the JSON schema in `tests/contracts/` and in
+    `abeggled/openbridge-www` (the server first), the help page and the privacy policy.
 
 ### Core Data Flow
 
