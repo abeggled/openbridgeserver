@@ -47,7 +47,7 @@ function dpValue(value: unknown, unit: string | null = null): DataPointValue {
 interface Entity {
   id: string
   direction?: string
-  secondary_id?: string
+  secondary_dp_id?: string
   secondary_label?: string
   secondary_unit?: string
   secondary_decimals?: number
@@ -96,7 +96,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(-1200, 'W'))
     storeValues.set('dp-soc', dpValue(78, '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_label: 'SoC' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_label: 'SoC' })])
 
     expect(textOf('ef-value-0')).toBe('-1.2 kW')
     expect(textOf('ef-secondary-0')).toBe('SoC 78 %')
@@ -117,7 +117,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue(50, '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })])
     expect(textOf('ef-secondary-0')).toBe('50 %')
 
     storeValues.set('dp-soc', dpValue(51, '%'))
@@ -129,7 +129,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue(0.785, null))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_unit: '%', secondary_decimals: 1 })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_unit: '%', secondary_decimals: 1 })])
 
     expect(textOf('ef-secondary-0')).toBe('0.8 %')
   })
@@ -138,7 +138,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue(78, '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_unit: 'Prozent' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_unit: 'Prozent' })])
 
     expect(textOf('ef-secondary-0')).toBe('78 %')
   })
@@ -147,7 +147,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-cnt', dpValue(3, null))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-cnt' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-cnt' })])
 
     expect(textOf('ef-secondary-0')).toBe('3')
   })
@@ -156,7 +156,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue('42', '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })])
 
     expect(textOf('ef-secondary-0')).toBe('42 %')
   })
@@ -168,13 +168,13 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     if (value !== undefined) storeValues.set('dp-soc', dpValue(value, '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_label: 'SoC' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_label: 'SoC' })])
 
     expect(textOf('ef-secondary-0')).toBe(`SoC ${expected}`)
   })
 
   it('shows a placeholder in the editor', () => {
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc' })], { editorMode: true })
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })], { editorMode: true })
 
     expect(textOf('ef-secondary-0')).toBe('—')
     expect(textOf('ef-value-0')).toBe('—')
@@ -183,7 +183,7 @@ describe('Energiefluss second value line (#1565)', () => {
   it('shows the second line while the first value is still loading', () => {
     storeValues.set('dp-soc', dpValue(78, '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc' })])
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })])
 
     expect(textOf('ef-value-0')).toBe('…')
     expect(textOf('ef-secondary-0')).toBe('78 %')
@@ -193,7 +193,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue(5000, 'W'))
 
-    const w = mountWidget([node('dp-bat', { secondary_id: 'dp-soc' })])
+    const w = mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })])
 
     // An idle primary keeps the flow dot hidden whatever the second object says.
     expect(w.find('[data-testid="ef-dot-0"]').attributes('style')).toContain('display: none')
@@ -203,7 +203,7 @@ describe('Energiefluss second value line (#1565)', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue(78, '%'))
 
-    mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_label: 'SoC' })], { locale: 'en' })
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_label: 'SoC' })], { locale: 'en' })
 
     expect(textOf('ef-secondary-0')).toBe('SoC 78 %')
   })
@@ -223,7 +223,7 @@ describe('Energiefluss text layout with a second line (#1565)', () => {
   function mountFour(withSecondary: boolean) {
     for (const id of ids) storeValues.set(id, dpValue(100, 'W'))
     storeValues.set('dp-soc', dpValue(50, '%'))
-    return mountWidget(ids.map((id) => node(id, withSecondary ? { secondary_id: 'dp-soc' } : {})))
+    return mountWidget(ids.map((id) => node(id, withSecondary ? { secondary_dp_id: 'dp-soc' } : {})))
   }
 
   function lineYs(w: VueWrapper, i: number) {
@@ -273,9 +273,9 @@ describe('Energiefluss datapoint subscription (#1565)', () => {
     const ids = def.getExtraDatapointIds!({
       house_dp: 'dp-house',
       entities: [
-        { id: 'dp-bat', secondary_id: 'dp-soc' },
+        { id: 'dp-bat', secondary_dp_id: 'dp-soc' },
         { id: 'dp-pv' },
-        { id: 'dp-grid', secondary_id: '' },
+        { id: 'dp-grid', secondary_dp_id: '' },
       ],
     })
 
@@ -328,7 +328,7 @@ describe('Energiefluss config: second object (#1565)', () => {
 
     expect(lastEntities(w)[0]).toMatchObject({
       id: 'dp-bat',
-      secondary_id: 'dp-soc',
+      secondary_dp_id: 'dp-soc',
       secondary_label: 'SoC',
       secondary_unit: '%',
       secondary_decimals: 1,
@@ -337,7 +337,7 @@ describe('Energiefluss config: second object (#1565)', () => {
   })
 
   it('loads an existing second object and drops its fields once it is cleared', async () => {
-    const w = mountConfig([node('dp-bat', { secondary_id: 'dp-soc', secondary_label: 'SoC', secondary_unit: '%', secondary_decimals: 0 })])
+    const w = mountConfig([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_label: 'SoC', secondary_unit: '%', secondary_decimals: 0 })])
 
     expect((w.find('[data-testid="ef-cfg-secondary-label-0"]').element as HTMLInputElement).value).toBe('SoC')
 

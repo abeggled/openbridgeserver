@@ -4,7 +4,7 @@ import Config from './Config.vue'
 
 interface EntityConfig {
   id: string
-  secondary_id?: string
+  secondary_dp_id?: string
 }
 
 WidgetRegistry.register({
@@ -22,7 +22,7 @@ WidgetRegistry.register({
   getExtraDatapointIds: (config) => {
     const entities = config.entities as EntityConfig[] | undefined
     // Das optionale Zweitobjekt (#1565) wird wie das Leistungsobjekt abonniert.
-    const ids = (entities ?? []).flatMap((e) => [e.id, e.secondary_id]).filter((id): id is string => !!id)
+    const ids = (entities ?? []).flatMap((e) => [e.id, e.secondary_dp_id]).filter((id): id is string => !!id)
     const houseDp = config.house_dp as string | undefined
     if (houseDp) ids.push(houseDp)
     return ids

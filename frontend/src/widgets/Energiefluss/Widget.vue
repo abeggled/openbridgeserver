@@ -16,7 +16,7 @@ interface EntityConfig {
   unit: string
   decimals: number
   invert: boolean
-  secondary_id: string
+  secondary_dp_id: string
   secondary_label: string
   secondary_unit: string
   secondary_decimals: number
@@ -57,7 +57,7 @@ const entities = computed<EntityConfig[]>(() => {
     unit: e.unit ?? 'W',
     decimals: e.decimals ?? 1,
     invert: e.invert ?? false,
-    secondary_id: e.secondary_id ?? '',
+    secondary_dp_id: e.secondary_dp_id ?? '',
     secondary_label: e.secondary_label ?? '',
     secondary_unit: e.secondary_unit ?? '',
     secondary_decimals: e.secondary_decimals ?? 0,
@@ -111,12 +111,12 @@ function resolveIsSource(power: number, direction: FlowDirection): boolean {
  * null = kein Zweitobjekt konfiguriert, die Zeile entfällt.
  */
 function secondaryValue(e: EntityConfig): string | null {
-  if (!e.secondary_id) return null
+  if (!e.secondary_dp_id) return null
   let value: string
   if (props.editorMode) {
     value = '—'
   } else {
-    const dp = dpStore.getValue(e.secondary_id)
+    const dp = dpStore.getValue(e.secondary_dp_id)
     if (dp === null) {
       value = '…'
     } else {

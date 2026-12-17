@@ -15,7 +15,7 @@ interface EntityConfig {
   unit: string
   decimals: number
   invert: boolean
-  secondary_id: string
+  secondary_dp_id: string
   secondary_label: string
   secondary_unit: string
   secondary_decimals: number
@@ -51,7 +51,7 @@ function makeEntity(src?: Partial<EntityConfig>): EntityConfig {
     unit: src?.unit ?? '',
     decimals: src?.decimals ?? 1,
     invert: src?.invert ?? false,
-    secondary_id: src?.secondary_id ?? '',
+    secondary_dp_id: src?.secondary_dp_id ?? '',
     secondary_label: src?.secondary_label ?? '',
     secondary_unit: src?.secondary_unit ?? '',
     secondary_decimals: src?.secondary_decimals ?? 0,
@@ -63,8 +63,8 @@ function makeEntity(src?: Partial<EntityConfig>): EntityConfig {
  * Konfiguration, damit bestehende Knoten unverändert gespeichert werden.
  */
 function serializeEntity(e: EntityConfig): Partial<EntityConfig> {
-  if (e.secondary_id) return { ...e }
-  const { secondary_id: _id, secondary_label: _label, secondary_unit: _unit, secondary_decimals: _dec, ...rest } = e
+  if (e.secondary_dp_id) return { ...e }
+  const { secondary_dp_id: _id, secondary_label: _label, secondary_unit: _unit, secondary_decimals: _dec, ...rest } = e
   return rest
 }
 
@@ -264,11 +264,11 @@ watch(
           <div class="border-t border-gray-700 pt-2 space-y-2" :data-testid="`ef-cfg-secondary-${i}`">
             <p class="text-xs text-gray-400">{{ $t('widgets.energiefluss.secondary') }}</p>
             <DataPointPicker
-              :model-value="entity.secondary_id || null"
+              :model-value="entity.secondary_dp_id || null"
               :compatible-types="['FLOAT', 'INTEGER']"
-              @update:model-value="(id) => (entity.secondary_id = id ?? '')"
+              @update:model-value="(id) => (entity.secondary_dp_id = id ?? '')"
             />
-            <template v-if="entity.secondary_id">
+            <template v-if="entity.secondary_dp_id">
               <input
                 v-model="entity.secondary_label"
                 type="text"
