@@ -233,17 +233,18 @@ const LINE_H = 9
 
 /**
  * Beschriftung, Wert und optionale zweite Wertzeile stehen untereinander am
- * Knoten. Mit zweiter Zeile wächst der Block vom Kreis weg (oben/unten) bzw.
- * bleibt vertikal zentriert (links/rechts), damit nichts in den Kreis ragt.
+ * Knoten. Beschriftung und Wert bleiben beim Kreis, wo sie ohne zweite Zeile
+ * stehen; die zweite Zeile kommt aussen dazu, also oberhalb eines oberen und
+ * unterhalb eines unteren Knotens. Links/rechts bleibt der Block vertikal
+ * zentriert, mit der zweiten Zeile zuunterst.
  */
 function getTextLayout(pos: Point, hasSecondary: boolean): TextLayout {
   const side = textSide(pos)
-  const extra = hasSecondary ? LINE_H : 0
   switch (side) {
     case 'above': {
       const bottom = pos.y - ENTITY_R - TEXT_GAP
-      return { labelX: pos.x, labelY: bottom - LINE_H - extra,
-               valueX: pos.x, valueY: bottom - extra, secondaryY: bottom, anchor: 'middle' }
+      return { labelX: pos.x, labelY: bottom - LINE_H,
+               valueX: pos.x, valueY: bottom, secondaryY: bottom - 2 * LINE_H, anchor: 'middle' }
     }
     case 'below': {
       const top = pos.y + ENTITY_R + TEXT_GAP + 1
@@ -253,7 +254,7 @@ function getTextLayout(pos: Point, hasSecondary: boolean): TextLayout {
     case 'right':
     case 'left': {
       const x = side === 'right' ? pos.x + ENTITY_R + TEXT_GAP : pos.x - ENTITY_R - TEXT_GAP
-      const labelY = pos.y - 4 - extra / 2
+      const labelY = pos.y - 4 - (hasSecondary ? LINE_H / 2 : 0)
       return { labelX: x, labelY,
                valueX: x, valueY: labelY + 10, secondaryY: labelY + 10 + LINE_H,
                anchor: side === 'right' ? 'start' : 'end' }

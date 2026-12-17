@@ -244,12 +244,12 @@ describe('Energiefluss text layout with a second line (#1565)', () => {
   it('stacks label, value and second line without overlapping the node', () => {
     const w = mountFour(true)
 
-    // above: the block grows upwards, its lowest line keeps the old gap to the circle
-    expect(lineYs(w, 0)).toEqual([52 - 41, 52 - 32, 52 - 23])
+    // above: label and value keep their place, the second line is the outermost (topmost)
+    expect(lineYs(w, 0)).toEqual([52 - 32, 52 - 23, 52 - 41])
     // right/left: the block stays centred on the node
     expect(lineYs(w, 1)).toEqual([131.5, 141.5, 150.5])
     expect(lineYs(w, 3)).toEqual([131.5, 141.5, 150.5])
-    // below: the block grows downwards
+    // below: label and value keep their place, the second line is the outermost (lowest)
     expect(lineYs(w, 2)).toEqual([228 + 24, 228 + 33, 228 + 42])
 
     // every line stays within the 280×280 view box
