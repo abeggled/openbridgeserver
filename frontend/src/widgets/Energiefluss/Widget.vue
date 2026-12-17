@@ -287,6 +287,11 @@ const houseDisplay = computed<string>(() => {
  * z.B. «SoC 78 %» rechts (#1565) oder eine lange Bezeichnung. Nach dem Rendern
  * wird der Rahmen deshalb um den Überstand erweitert, symmetrisch, damit das
  * Haus in der Mitte bleibt. Passt alles hinein, bleibt er bei 0 0 280 280.
+ *
+ * Die SVG rendert Text mit text-rendering="geometricPrecision". Sonst misst
+ * Chromium Text abhängig vom Darstellungsmassstab (Hinting bei kleinen
+ * Pixelgrössen): Jeder neue Rahmen änderte den Massstab und damit die nächste
+ * Messung, und der Rahmen pendelte bei unverändertem Wert hin und her.
  */
 const svgEl = ref<SVGSVGElement | null>(null)
 const viewBox = ref(`0 0 ${VB} ${VB}`)
@@ -364,6 +369,7 @@ function animDur(power: number): string {
       v-else
       ref="svgEl"
       :viewBox="viewBox"
+      text-rendering="geometricPrecision"
       class="flex-1 w-full min-h-0"
       xmlns="http://www.w3.org/2000/svg"
     >

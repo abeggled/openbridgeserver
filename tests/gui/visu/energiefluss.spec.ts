@@ -307,7 +307,10 @@ test('Energiefluss: zweite Wertzeile erscheint und alle Beschriftungen passen in
   const base = { icon: '⚡', color: '#60a5fa', direction: 'bidirectional' as const, unit: 'W', decimals: 1, invert: false }
   await buildPage(pageId, widgetId, [
     { ...base, id: dpNetz.id, label: 'Netz', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
-    { ...base, id: dpBat.id, label: 'Batterie', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
+    // Lange Bezeichnung wie im Review: ihr Überstand bestimmt den Rahmen und
+    // damit den Massstab, der in Chromium ohne geometricPrecision wiederum die
+    // Textbreite verändert.
+    { ...base, id: dpBat.id, label: 'Batterie', secondary_dp_id: dpSoc.id, secondary_label: 'Ladezustand der Hauptbatterie', secondary_decimals: 0 },
     { ...base, id: dpPv.id, label: 'PV', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
     { ...base, id: dpAuto.id, label: 'Wallbox', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
   ])
@@ -324,7 +327,8 @@ test('Energiefluss: zweite Wertzeile erscheint und alle Beschriftungen passen in
 
     // Die Seite ist öffentlich: das Zweitobjekt muss im Seiten-Scope liegen.
     const secondary = widget.locator('[data-testid="ef-secondary-1"]')
-    await expect(secondary).toHaveText(/^SoC 78\s%$/, { timeout: 3_000 })
+    await expect(secondary).toHaveText(/^Ladezustand der Hauptbatterie 78\s%$/, { timeout: 3_000 })
+    await expect(widget.locator('[data-testid="ef-secondary-3"]')).toHaveText(/^SoC 78\s%$/)
     await expect(widget.locator('[data-testid="ef-value-1"]')).toContainText('kW')
 
     // Jeder Text muss vollständig im sichtbaren Bereich (viewBox) liegen.
@@ -347,6 +351,22 @@ test('Energiefluss: zweite Wertzeile erscheint und alle Beschriftungen passen in
     })
     await expect.poll(() => widget.locator('svg').getAttribute('viewBox'), { timeout: 3_000 }).not.toBe(before)
     await expect.poll(outside, { timeout: 3_000 }).toEqual([])
+
+    // Bei unverändertem Wert muss der Rahmen danach stehen bleiben. Ein
+    // pendelnder Rahmen fiele bei einer einzelnen Prüfung nicht auf, wenn sie
+    // gerade in eine breite Phase trifft.
+    const changes = await widget.locator('svg').evaluate(async (svg: SVGSVGElement) => {
+      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+      for (let i = 0; i < 10; i++) await frame()
+      const seen: string[] = []
+      const observer = new MutationObserver(() => seen.push(svg.getAttribute('viewBox') ?? ''))
+      observer.observe(svg, { attributes: true, attributeFilter: ['viewBox'] })
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+      observer.disconnect()
+      return seen
+    })
+    expect(changes).toEqual([])
+    expect(await outside()).toEqual([])
   } finally {
     await apiDelete(`/api/v1/visu/nodes/${pageId}`)
     for (const dp of [dpNetz, dpBat, dpSoc, dpPv, dpAuto]) await apiDelete(`/api/v1/datapoints/${dp.id}`)

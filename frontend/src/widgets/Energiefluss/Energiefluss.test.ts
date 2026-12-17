@@ -366,6 +366,15 @@ describe('Energiefluss view box fits the labels (#1565)', () => {
     expect(viewBoxOf(w)).toBe('-12 0 304 280')
   })
 
+  it('renders text at geometric precision so its width does not follow the scale', () => {
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+    bbox = () => box(20, 5, 240, 270)
+
+    const w = mountWidget([node('dp-bat')])
+
+    expect(w.find('svg').attributes('text-rendering')).toBe('geometricPrecision')
+  })
+
   it.each([
     ['a hidden widget measures 0x0', () => box(0, 0, 0, 0)],
     ['the browser cannot measure an unrendered svg', () => { throw new Error('NS_ERROR_FAILURE') }],
