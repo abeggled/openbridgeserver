@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDatapointsStore } from '@/stores/datapoints'
 import { useFormatStore } from '@/stores/format'
@@ -125,8 +125,8 @@ function secondaryValue(e: EntityConfig): string | null {
         value = '—'
       } else {
         // Wie die erste Wertzeile: die Einheit des Objekts hat Vorrang, die
-        // eingetragene gilt nur für ein Objekt ohne Einheit.
-        const unit = dp.u ?? e.secondary_unit
+        // eingetragene gilt für ein Objekt ohne oder mit leerer Einheit.
+        const unit = dp.u || e.secondary_unit
         value = format.fmtNumber(raw, { decimals: e.secondary_decimals }) + (unit ? '\u202F' + unit : '')
       }
     }
@@ -176,7 +176,8 @@ const displays = computed<EntityDisplay[]>(() =>
     }
     const raw = typeof dp.v === 'number' ? dp.v : parseFloat(String(dp.v))
     const power = isNaN(raw) ? 0 : (e.invert ? -raw : raw)
-    const unit = dp.u ?? e.unit
+    // Ein Objekt ohne Einheit liefert je nach Quelle null oder "" (#1565).
+    const unit = dp.u || e.unit
     return {
       label: e.label || e.id,
       icon: e.icon,
@@ -276,8 +277,39 @@ const houseDisplay = computed<string>(() => {
   if (dp === null) return '…'
   const raw = typeof dp.v === 'number' ? dp.v : parseFloat(String(dp.v))
   if (isNaN(raw)) return '—'
-  return formatPower(raw, dp.u ?? houseUnit.value, houseDec.value)
+  return formatPower(raw, dp.u || houseUnit.value, houseDec.value)
 })
+
+// ── Sichtbereich an den Inhalt anpassen ──────────────────────────────────────
+
+/**
+ * Beschriftungen seitlicher Knoten können über den 280er-Rahmen hinausragen,
+ * z.B. «SoC 78 %» rechts (#1565) oder eine lange Bezeichnung. Nach dem Rendern
+ * wird der Rahmen deshalb um den Überstand erweitert, symmetrisch, damit das
+ * Haus in der Mitte bleibt. Passt alles hinein, bleibt er bei 0 0 280 280.
+ */
+const svgEl = ref<SVGSVGElement | null>(null)
+const viewBox = ref(`0 0 ${VB} ${VB}`)
+const FIT_PAD = 2
+
+function fitViewBox() {
+  const svg = svgEl.value
+  if (!svg || typeof svg.getBBox !== 'function') return
+  let bb: DOMRect
+  try {
+    bb = svg.getBBox()
+  } catch {
+    return // nicht gerendert (Firefox wirft dann)
+  }
+  // Ein verborgenes Widget misst 0×0; dann den letzten Rahmen behalten.
+  if (bb.width === 0 && bb.height === 0) return
+  const mx = Math.max(0, FIT_PAD - bb.x, bb.x + bb.width + FIT_PAD - VB)
+  const my = Math.max(0, FIT_PAD - bb.y, bb.y + bb.height + FIT_PAD - VB)
+  viewBox.value = `${-mx} ${-my} ${VB + 2 * mx} ${VB + 2 * my}`
+}
+
+onMounted(fitViewBox)
+watch([displays, houseDisplay], fitViewBox, { flush: 'post' })
 
 // Animation speed: faster at higher power
 function animDur(power: number): string {
@@ -304,7 +336,8 @@ function animDur(power: number): string {
 
     <svg
       v-else
-      :viewBox="`0 0 ${VB} ${VB}`"
+      ref="svgEl"
+      :viewBox="viewBox"
       class="flex-1 w-full min-h-0"
       xmlns="http://www.w3.org/2000/svg"
     >

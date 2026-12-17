@@ -143,6 +143,33 @@ describe('Energiefluss second value line (#1565)', () => {
     expect(textOf('ef-secondary-0')).toBe('78 %')
   })
 
+  it('uses the configured unit when the object reports an empty unit', () => {
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+    storeValues.set('dp-soc', dpValue(78, ''))
+
+    mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc', secondary_unit: '%' })])
+
+    expect(textOf('ef-secondary-0')).toBe('78 %')
+  })
+
+  it('treats an empty object unit the same on the power and house lines', () => {
+    storeValues.set('dp-pv', dpValue(500, ''))
+    storeValues.set('dp-house', dpValue(300, ''))
+
+    wrapper = mount(EnergieflussWidget, {
+      props: {
+        config: { house_dp: 'dp-house', house_unit: 'VA', entities: [node('dp-pv', { unit: 'VA' } as Partial<Entity>)] },
+        datapointId: null,
+        value: null,
+        editorMode: false,
+      },
+      global: { plugins: [makeI18n()] },
+    })
+
+    expect(textOf('ef-value-0')).toBe('500.0 VA')
+    expect(textOf('ef-house-value')).toBe('300.0 VA')
+  })
+
   it('omits the unit when neither config nor object has one', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-cnt', dpValue(3, null))
@@ -264,6 +291,92 @@ describe('Energiefluss text layout with a second line (#1565)', () => {
       w.find(`[data-testid="ef-secondary-${i}"]`).attributes('text-anchor'),
     )
     expect(anchors).toEqual(['middle', 'start', 'middle', 'end'])
+  })
+})
+
+describe('Energiefluss view box fits the labels (#1565)', () => {
+  const proto = SVGElement.prototype as unknown as { getBBox?: () => DOMRect }
+  let bbox: () => DOMRect
+
+  function box(x: number, y: number, width: number, height: number): DOMRect {
+    return { x, y, width, height } as DOMRect
+  }
+
+  beforeEach(() => {
+    proto.getBBox = () => bbox()
+  })
+
+  afterEach(() => {
+    delete proto.getBBox
+  })
+
+  function viewBoxOf(w: VueWrapper) {
+    return w.find('svg').attributes('viewBox')
+  }
+
+  it('keeps the 280 frame when everything fits', async () => {
+    bbox = () => box(20, 5, 240, 270)
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+
+    const w = mountWidget([node('dp-bat')])
+    await nextTick()
+
+    expect(viewBoxOf(w)).toBe('0 0 280 280')
+  })
+
+  it('widens the frame symmetrically when a side label runs past the edge', async () => {
+    // "SoC 78 %" on a right node ends at x=282.41 in Chromium.
+    bbox = () => box(20, 5, 262.41, 270)
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+    storeValues.set('dp-soc', dpValue(78, '%'))
+
+    const w = mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })])
+    await nextTick()
+
+    const [x, y, width, height] = viewBoxOf(w)!.split(' ').map(Number)
+    expect(x).toBeCloseTo(-4.41)
+    expect(width).toBeCloseTo(288.82)
+    expect([y, height]).toEqual([0, 280])
+  })
+
+  it('grows the frame vertically for text above the top edge', async () => {
+    bbox = () => box(20, -3, 240, 270)
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+
+    const w = mountWidget([node('dp-bat')])
+    await nextTick()
+
+    expect(viewBoxOf(w)).toBe('0 -5 280 290')
+  })
+
+  it('refits when a value changes the text width', async () => {
+    let right = 270
+    bbox = () => box(20, 5, right - 20, 270)
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+    storeValues.set('dp-soc', dpValue(5, '%'))
+
+    const w = mountWidget([node('dp-bat', { secondary_dp_id: 'dp-soc' })])
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('0 0 280 280')
+
+    right = 290
+    storeValues.set('dp-soc', dpValue(100, '%'))
+    await nextTick()
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('-12 0 304 280')
+  })
+
+  it.each([
+    ['a hidden widget measures 0x0', () => box(0, 0, 0, 0)],
+    ['the browser cannot measure an unrendered svg', () => { throw new Error('NS_ERROR_FAILURE') }],
+  ])('keeps the frame when %s', async (_case, measure) => {
+    bbox = measure
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+
+    const w = mountWidget([node('dp-bat')])
+    await nextTick()
+
+    expect(viewBoxOf(w)).toBe('0 0 280 280')
   })
 })
 
