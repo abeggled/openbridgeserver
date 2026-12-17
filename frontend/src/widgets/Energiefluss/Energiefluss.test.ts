@@ -125,13 +125,22 @@ describe('Energiefluss second value line (#1565)', () => {
     expect(textOf('ef-secondary-0')).toBe('51 %')
   })
 
-  it('uses the configured unit over the object unit and the configured decimals', () => {
+  it('uses the configured unit and decimals for an object without unit', () => {
     storeValues.set('dp-bat', dpValue(0, 'W'))
     storeValues.set('dp-soc', dpValue(0.785, null))
 
     mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_unit: '%', secondary_decimals: 1 })])
 
     expect(textOf('ef-secondary-0')).toBe('0.8 %')
+  })
+
+  it('prefers the object unit over the configured unit, like the first line', () => {
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+    storeValues.set('dp-soc', dpValue(78, '%'))
+
+    mountWidget([node('dp-bat', { secondary_id: 'dp-soc', secondary_unit: 'Prozent' })])
+
+    expect(textOf('ef-secondary-0')).toBe('78 %')
   })
 
   it('omits the unit when neither config nor object has one', () => {

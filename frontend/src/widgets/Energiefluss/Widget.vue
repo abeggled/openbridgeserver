@@ -124,8 +124,9 @@ function secondaryValue(e: EntityConfig): string | null {
       if (isNaN(raw)) {
         value = '—'
       } else {
-        // Eine eingetragene Einheit übersteuert die des Objekts («leer = vom Objekt»).
-        const unit = e.secondary_unit || dp.u || ''
+        // Wie die erste Wertzeile: die Einheit des Objekts hat Vorrang, die
+        // eingetragene gilt nur für ein Objekt ohne Einheit.
+        const unit = dp.u ?? e.secondary_unit
         value = format.fmtNumber(raw, { decimals: e.secondary_decimals }) + (unit ? '\u202F' + unit : '')
       }
     }
