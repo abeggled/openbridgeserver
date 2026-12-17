@@ -233,18 +233,19 @@ const LINE_H = 9
 
 /**
  * Beschriftung, Wert und optionale zweite Wertzeile stehen untereinander am
- * Knoten. Beschriftung und Wert bleiben beim Kreis, wo sie ohne zweite Zeile
- * stehen; die zweite Zeile kommt aussen dazu, also oberhalb eines oberen und
- * unterhalb eines unteren Knotens. Links/rechts bleibt der Block vertikal
- * zentriert, mit der zweiten Zeile zuunterst.
+ * Knoten. Über einem Knoten bleibt der Leistungswert direkt am Kreis, die
+ * zweite Zeile steht zwischen Beschriftung und Wert und schiebt die
+ * Beschriftung nach oben. Unter einem Knoten kommt sie zuunterst dazu.
+ * Links/rechts bleibt der Block vertikal zentriert, mit der zweiten Zeile
+ * zuunterst.
  */
 function getTextLayout(pos: Point, hasSecondary: boolean): TextLayout {
   const side = textSide(pos)
   switch (side) {
     case 'above': {
       const bottom = pos.y - ENTITY_R - TEXT_GAP
-      return { labelX: pos.x, labelY: bottom - LINE_H,
-               valueX: pos.x, valueY: bottom, secondaryY: bottom - 2 * LINE_H, anchor: 'middle' }
+      return { labelX: pos.x, labelY: bottom - LINE_H - (hasSecondary ? LINE_H : 0),
+               valueX: pos.x, valueY: bottom, secondaryY: bottom - LINE_H, anchor: 'middle' }
     }
     case 'below': {
       const top = pos.y + ENTITY_R + TEXT_GAP + 1
