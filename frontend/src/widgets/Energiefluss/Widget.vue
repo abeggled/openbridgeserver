@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useDatapointsStore } from '@/stores/datapoints'
 import { useFormatStore } from '@/stores/format'
 import { useIcons } from '@/composables/useIcons'
@@ -15,6 +16,10 @@ interface EntityConfig {
   unit: string
   decimals: number
   invert: boolean
+  secondary_id: string
+  secondary_label: string
+  secondary_unit: string
+  secondary_decimals: number
 }
 
 interface Point { x: number; y: number }
@@ -31,6 +36,7 @@ const props = defineProps<{
 const dpStore = useDatapointsStore()
 // Anzeige folgt dem konfigurierten Regionalformat (Issue #1073).
 const format = useFormatStore()
+const { t } = useI18n()
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -51,6 +57,10 @@ const entities = computed<EntityConfig[]>(() => {
     unit: e.unit ?? 'W',
     decimals: e.decimals ?? 1,
     invert: e.invert ?? false,
+    secondary_id: e.secondary_id ?? '',
+    secondary_label: e.secondary_label ?? '',
+    secondary_unit: e.secondary_unit ?? '',
+    secondary_decimals: e.secondary_decimals ?? 0,
   }))
 })
 
@@ -95,6 +105,36 @@ function resolveIsSource(power: number, direction: FlowDirection): boolean {
   return power >= 0
 }
 
+/**
+ * Zweite Wertzeile eines Knotens (#1565), z.B. der SoC einer Batterie. Sie
+ * zeigt den Wert nur an; Flussrichtung und Animation bleiben beim Primärobjekt.
+ * null = kein Zweitobjekt konfiguriert, die Zeile entfällt.
+ */
+function secondaryValue(e: EntityConfig): string | null {
+  if (!e.secondary_id) return null
+  let value: string
+  if (props.editorMode) {
+    value = '—'
+  } else {
+    const dp = dpStore.getValue(e.secondary_id)
+    if (dp === null) {
+      value = '…'
+    } else {
+      const raw = typeof dp.v === 'number' ? dp.v : parseFloat(String(dp.v))
+      if (isNaN(raw)) {
+        value = '—'
+      } else {
+        // Eine eingetragene Einheit übersteuert die des Objekts («leer = vom Objekt»).
+        const unit = e.secondary_unit || dp.u || ''
+        value = format.fmtNumber(raw, { decimals: e.secondary_decimals }) + (unit ? '\u202F' + unit : '')
+      }
+    }
+  }
+  return e.secondary_label
+    ? t('widgets.energiefluss.secondaryLine', { label: e.secondary_label, value })
+    : value
+}
+
 interface EntityDisplay {
   label: string
   icon: string
@@ -103,6 +143,7 @@ interface EntityDisplay {
   displayValue: string
   active: boolean
   isSource: boolean
+  secondaryValue: string | null
 }
 
 const displays = computed<EntityDisplay[]>(() =>
@@ -116,6 +157,7 @@ const displays = computed<EntityDisplay[]>(() =>
         displayValue: '—',
         active: false,
         isSource: resolveIsSource(0, e.direction),
+        secondaryValue: secondaryValue(e),
       }
     }
     const dp = dpStore.getValue(e.id)
@@ -128,6 +170,7 @@ const displays = computed<EntityDisplay[]>(() =>
         displayValue: '…',
         active: false,
         isSource: resolveIsSource(0, e.direction),
+        secondaryValue: secondaryValue(e),
       }
     }
     const raw = typeof dp.v === 'number' ? dp.v : parseFloat(String(dp.v))
@@ -141,6 +184,7 @@ const displays = computed<EntityDisplay[]>(() =>
       displayValue: formatPower(power, unit, e.decimals),
       active: Math.abs(power) > 1,
       isSource: resolveIsSource(power, e.direction),
+      secondaryValue: secondaryValue(e),
     }
   })
 )
@@ -179,28 +223,46 @@ interface TextLayout {
   labelY: number
   valueX: number
   valueY: number
+  secondaryY: number
   anchor: string
 }
 
 const TEXT_GAP = 7
+const LINE_H = 9
 
-function getTextLayout(pos: Point): TextLayout {
+/**
+ * Beschriftung, Wert und optionale zweite Wertzeile stehen untereinander am
+ * Knoten. Mit zweiter Zeile wächst der Block vom Kreis weg (oben/unten) bzw.
+ * bleibt vertikal zentriert (links/rechts), damit nichts in den Kreis ragt.
+ */
+function getTextLayout(pos: Point, hasSecondary: boolean): TextLayout {
   const side = textSide(pos)
+  const extra = hasSecondary ? LINE_H : 0
   switch (side) {
-    case 'above':
-      return { labelX: pos.x, labelY: pos.y - ENTITY_R - TEXT_GAP - 9,
-               valueX: pos.x, valueY: pos.y - ENTITY_R - TEXT_GAP, anchor: 'middle' }
-    case 'below':
-      return { labelX: pos.x, labelY: pos.y + ENTITY_R + TEXT_GAP + 1,
-               valueX: pos.x, valueY: pos.y + ENTITY_R + TEXT_GAP + 10, anchor: 'middle' }
+    case 'above': {
+      const bottom = pos.y - ENTITY_R - TEXT_GAP
+      return { labelX: pos.x, labelY: bottom - LINE_H - extra,
+               valueX: pos.x, valueY: bottom - extra, secondaryY: bottom, anchor: 'middle' }
+    }
+    case 'below': {
+      const top = pos.y + ENTITY_R + TEXT_GAP + 1
+      return { labelX: pos.x, labelY: top,
+               valueX: pos.x, valueY: top + LINE_H, secondaryY: top + 2 * LINE_H, anchor: 'middle' }
+    }
     case 'right':
-      return { labelX: pos.x + ENTITY_R + TEXT_GAP, labelY: pos.y - 4,
-               valueX: pos.x + ENTITY_R + TEXT_GAP, valueY: pos.y + 6, anchor: 'start' }
-    case 'left':
-      return { labelX: pos.x - ENTITY_R - TEXT_GAP, labelY: pos.y - 4,
-               valueX: pos.x - ENTITY_R - TEXT_GAP, valueY: pos.y + 6, anchor: 'end' }
+    case 'left': {
+      const x = side === 'right' ? pos.x + ENTITY_R + TEXT_GAP : pos.x - ENTITY_R - TEXT_GAP
+      const labelY = pos.y - 4 - extra / 2
+      return { labelX: x, labelY,
+               valueX: x, valueY: labelY + 10, secondaryY: labelY + 10 + LINE_H,
+               anchor: side === 'right' ? 'start' : 'end' }
+    }
   }
 }
+
+const textLayouts = computed<TextLayout[]>(() =>
+  positions.value.map((pos, i) => getTextLayout(pos, displays.value[i].secondaryValue !== null))
+)
 
 // ── Hausverbrauch ─────────────────────────────────────────────────────────────
 
@@ -234,7 +296,7 @@ function animDur(power: number): string {
       v-if="displays.length === 0"
       class="flex-1 flex items-center justify-center text-gray-400 dark:text-gray-500 text-xs text-center p-4"
     >
-      Keine Energieknoten konfiguriert.<br />Bitte Widget konfigurieren.
+      {{ $t('widgets.energiefluss.emptyLine1') }}<br />{{ $t('widgets.energiefluss.emptyLine2') }}
     </div>
 
     <svg
@@ -355,9 +417,9 @@ function animDur(power: number): string {
 
         <!-- Entity label -->
         <text
-          :x="getTextLayout(positions[i]).labelX"
-          :y="getTextLayout(positions[i]).labelY"
-          :text-anchor="getTextLayout(positions[i]).anchor"
+          :x="textLayouts[i].labelX"
+          :y="textLayouts[i].labelY"
+          :text-anchor="textLayouts[i].anchor"
           dominant-baseline="auto"
           font-size="8"
           fill="#9ca3af"
@@ -365,14 +427,26 @@ function animDur(power: number): string {
 
         <!-- Power value (node color when active) -->
         <text
-          :x="getTextLayout(positions[i]).valueX"
-          :y="getTextLayout(positions[i]).valueY"
-          :text-anchor="getTextLayout(positions[i]).anchor"
+          :x="textLayouts[i].valueX"
+          :y="textLayouts[i].valueY"
+          :text-anchor="textLayouts[i].anchor"
           dominant-baseline="auto"
           font-size="8"
           :fill="d.active ? d.color : '#6b7280'"
           :data-testid="`ef-value-${i}`"
         >{{ d.displayValue }}</text>
+
+        <!-- Zweite Wertzeile (#1565), nur mit konfiguriertem Zweitobjekt -->
+        <text
+          v-if="d.secondaryValue !== null"
+          :x="textLayouts[i].valueX"
+          :y="textLayouts[i].secondaryY"
+          :text-anchor="textLayouts[i].anchor"
+          dominant-baseline="auto"
+          font-size="7.5"
+          fill="#9ca3af"
+          :data-testid="`ef-secondary-${i}`"
+        >{{ d.secondaryValue }}</text>
       </g>
     </svg>
   </div>
