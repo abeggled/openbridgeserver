@@ -254,7 +254,7 @@ describe('Energiefluss text layout with a second line (#1565)', () => {
   }
 
   function lineYs(w: VueWrapper, i: number) {
-    const texts = w.findAll('svg g')[i].findAll('text')
+    const texts = w.findAll('svg g g')[i].findAll('text')
     // [icon, label, value, (secondary)]
     return texts.slice(1).map((t) => Number(t.attributes('y')))
   }
@@ -377,6 +377,105 @@ describe('Energiefluss view box fits the labels (#1565)', () => {
     await nextTick()
 
     expect(viewBoxOf(w)).toBe('0 0 280 280')
+  })
+})
+
+describe('Energiefluss refits after a late font swap (#1565)', () => {
+  const proto = SVGElement.prototype as unknown as { getBBox?: () => DOMRect }
+  let right: number
+  let observers: { cb: () => void; observed: Element[]; disconnected: boolean }[]
+
+  class FakeResizeObserver {
+    entry: { cb: () => void; observed: Element[]; disconnected: boolean }
+    constructor(cb: () => void) {
+      this.entry = { cb, observed: [], disconnected: false }
+      observers.push(this.entry)
+    }
+    observe(el: Element) { this.entry.observed.push(el) }
+    disconnect() { this.entry.disconnected = true }
+  }
+
+  function viewBoxOf(w: VueWrapper) {
+    return w.find('svg').attributes('viewBox')
+  }
+
+  beforeEach(() => {
+    right = 270
+    observers = []
+    proto.getBBox = () => ({ x: 20, y: 5, width: right - 20, height: 270 }) as DOMRect
+  })
+
+  afterEach(() => {
+    delete proto.getBBox
+    vi.unstubAllGlobals()
+    delete (document as { fonts?: unknown }).fonts
+  })
+
+  it('refits when the content grows without a value change', async () => {
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+
+    const w = mountWidget([node('dp-bat')])
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('0 0 280 280')
+    expect(observers).toHaveLength(1)
+    expect(observers[0].observed[0].tagName).toBe('g')
+
+    right = 290 // Inter ersetzt die Ersatzschrift, der Text wird breiter
+    observers[0].cb()
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('-12 0 304 280')
+
+    w.unmount()
+    wrapper = null
+    expect(observers[0].disconnected).toBe(true)
+  })
+
+  it('drops the observer when the svg goes away', async () => {
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+
+    const w = mountWidget([node('dp-bat')])
+    await nextTick()
+    await w.setProps({ config: { entities: [] } })
+    await nextTick()
+
+    expect(w.find('svg').exists()).toBe(false)
+    expect(observers[0].disconnected).toBe(true)
+  })
+
+  it('refits once a font has loaded and stops listening when unmounted', async () => {
+    const listeners = new Set<() => void>()
+    let fontsReady!: () => void
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        ready: new Promise<void>((resolve) => { fontsReady = resolve }),
+        addEventListener: (_type: string, cb: () => void) => listeners.add(cb),
+        removeEventListener: (_type: string, cb: () => void) => listeners.delete(cb),
+      },
+    })
+    storeValues.set('dp-bat', dpValue(0, 'W'))
+
+    const w = mountWidget([node('dp-bat')])
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('0 0 280 280')
+    expect(listeners.size).toBe(1)
+
+    right = 290
+    fontsReady()
+    await new Promise((r) => setTimeout(r))
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('-12 0 304 280')
+
+    right = 300
+    for (const cb of listeners) cb()
+    await nextTick()
+    expect(viewBoxOf(w)).toBe('-22 0 324 280')
+
+    w.unmount()
+    wrapper = null
+    expect(listeners.size).toBe(0)
   })
 })
 

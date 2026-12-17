@@ -328,14 +328,25 @@ test('Energiefluss: zweite Wertzeile erscheint und alle Beschriftungen passen in
     await expect(widget.locator('[data-testid="ef-value-1"]')).toContainText('kW')
 
     // Jeder Text muss vollständig im sichtbaren Bereich (viewBox) liegen.
-    await expect.poll(async () => widget.locator('svg').evaluate((svg: SVGSVGElement) => {
+    const outside = () => widget.locator('svg').evaluate((svg: SVGSVGElement) => {
       const vb = svg.viewBox.baseVal
       return Array.from(svg.querySelectorAll('text'))
         .map((t) => ({ text: t.textContent ?? '', b: t.getBBox() }))
         .filter(({ b }) => b.x < vb.x || b.y < vb.y
           || b.x + b.width > vb.x + vb.width || b.y + b.height > vb.y + vb.height)
         .map(({ text, b }) => `${text} [${b.x.toFixed(1)}, ${b.y.toFixed(1)}, ${(b.x + b.width).toFixed(1)}, ${(b.y + b.height).toFixed(1)}] outside [${vb.x}, ${vb.y}, ${vb.x + vb.width}, ${vb.y + vb.height}]`)
-    }), { timeout: 3_000 }).toEqual([])
+    })
+    await expect.poll(outside, { timeout: 3_000 }).toEqual([])
+
+    // Spät geladene Schrift (Inter mit display=swap): der Text wird breiter,
+    // ohne dass sich ein Wert ändert. Ein breiterer Schriftsatz bildet das
+    // nach; der Rahmen muss trotzdem nachziehen.
+    const before = await widget.locator('svg').getAttribute('viewBox')
+    await page.addStyleTag({
+      content: `[data-widget-id="${widgetId}"] svg text { font-family: monospace; letter-spacing: 1.5px; }`,
+    })
+    await expect.poll(() => widget.locator('svg').getAttribute('viewBox'), { timeout: 3_000 }).not.toBe(before)
+    await expect.poll(outside, { timeout: 3_000 }).toEqual([])
   } finally {
     await apiDelete(`/api/v1/visu/nodes/${pageId}`)
     for (const dp of [dpNetz, dpBat, dpSoc, dpPv, dpAuto]) await apiDelete(`/api/v1/datapoints/${dp.id}`)

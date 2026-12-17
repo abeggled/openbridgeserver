@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDatapointsStore } from '@/stores/datapoints'
 import { useFormatStore } from '@/stores/format'
@@ -308,7 +308,33 @@ function fitViewBox() {
   viewBox.value = `${-mx} ${-my} ${VB + 2 * mx} ${VB + 2 * my}`
 }
 
-onMounted(fitViewBox)
+/*
+ * Die Breite eines Textes ändert sich auch ohne neuen Wert, etwa wenn Inter
+ * (display=swap) erst nach dem Mount geladen ist. Ein ResizeObserver auf dem
+ * Inhalt misst dann neu; das Laden einer Schrift löst die Messung zusätzlich
+ * aus, falls ein Browser SVG-Inhalte nicht beobachten kann.
+ */
+const contentEl = ref<SVGGElement | null>(null)
+let contentObserver: ResizeObserver | null = null
+const fontSet = document.fonts as FontFaceSet | undefined
+
+watch(contentEl, (el) => {
+  contentObserver?.disconnect()
+  contentObserver = null
+  if (!el || typeof ResizeObserver === 'undefined') return
+  contentObserver = new ResizeObserver(() => fitViewBox())
+  contentObserver.observe(el)
+}, { flush: 'post' })
+
+onMounted(() => {
+  fitViewBox()
+  fontSet?.addEventListener('loadingdone', fitViewBox)
+  void fontSet?.ready.then(fitViewBox)
+})
+onBeforeUnmount(() => {
+  contentObserver?.disconnect()
+  fontSet?.removeEventListener('loadingdone', fitViewBox)
+})
 watch([displays, houseDisplay], fitViewBox, { flush: 'post' })
 
 // Animation speed: faster at higher power
@@ -350,6 +376,8 @@ function animDur(power: number): string {
           :d="`M ${pos.x} ${pos.y} L ${CX} ${CY}`"
         />
       </defs>
+
+      <g ref="contentEl">
 
       <!-- Connecting lines (use node color) -->
       <line
@@ -483,6 +511,7 @@ function animDur(power: number): string {
           fill="#9ca3af"
           :data-testid="`ef-secondary-${i}`"
         >{{ d.secondaryValue }}</text>
+      </g>
       </g>
     </svg>
   </div>
