@@ -10,21 +10,37 @@ import { mount, flushPromises } from '@vue/test-utils'
 
 const push = vi.fn()
 const markSetupComplete = vi.fn()
+const wsConnect = vi.fn()
+let saveConsent
 
 beforeEach(() => {
   vi.resetModules()
   push.mockReset()
   markSetupComplete.mockReset()
+  wsConnect.mockReset()
 })
 
 afterEach(() => {
+  localStorage.clear()
   vi.doUnmock('@/api/client')
+  vi.doUnmock('@/stores/websocket')
   vi.doUnmock('@/utils/setupStatus')
   vi.doUnmock('vue-router')
 })
 
-async function mountSetup({ createOwner = vi.fn().mockResolvedValue({ data: { username: 'admin' } }) } = {}) {
-  vi.doMock('@/api/client', () => ({ setupApi: { createOwner, status: vi.fn() } }))
+async function mountSetup({
+  createOwner = vi.fn().mockResolvedValue({ data: { username: 'admin' } }),
+  login = vi.fn().mockResolvedValue({ data: { access_token: 'a', refresh_token: 'r' } }),
+  promptDue = true,
+} = {}) {
+  saveConsent = vi.fn().mockResolvedValue({ data: {} })
+  vi.doMock('@/api/client', () => ({
+    setupApi: { createOwner, status: vi.fn() },
+    authApi: { login, me: vi.fn().mockResolvedValue({ data: { username: 'admin', is_admin: true } }) },
+    settingsApi: { get: vi.fn().mockRejectedValue(new Error('none')), displaySettings: vi.fn().mockRejectedValue(new Error('none')) },
+    telemetryApi: { status: vi.fn().mockResolvedValue({ data: { consent_prompt_due: promptDue } }), saveConsent },
+  }))
+  vi.doMock('@/stores/websocket', () => ({ useWebSocketStore: () => ({ connect: wsConnect }) }))
   vi.doMock('@/utils/setupStatus', () => ({ markSetupComplete, fetchSetupRequired: vi.fn(), resetSetupStatusCache: vi.fn() }))
   vi.doMock('vue-router', () => ({ useRouter: () => ({ push }) }))
 
@@ -71,13 +87,14 @@ describe('SetupView — validation', () => {
 })
 
 describe('SetupView — claiming the installation', () => {
-  it('creates the owner with a trimmed username and hands over to the login', async () => {
-    const { wrapper, createOwner } = await mountSetup()
+  it('creates the owner with a trimmed username; a failing login hands over to the login page', async () => {
+    const { wrapper, createOwner } = await mountSetup({ login: vi.fn().mockRejectedValue(new Error('down')) })
     await fill(wrapper, { username: '  owner  ' })
 
     expect(createOwner).toHaveBeenCalledWith('owner', 'a-good-password')
     expect(markSetupComplete).toHaveBeenCalled()
     expect(push).toHaveBeenCalledWith({ name: 'Login' })
+    expect(wrapper.find('[data-testid="setup-telemetry"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="setup-error"]').exists()).toBe(false)
   })
 
@@ -107,5 +124,32 @@ describe('SetupView — claiming the installation', () => {
     await fill(wrapper)
 
     expect(wrapper.find('[data-testid="setup-submit"]').attributes('disabled')).toBeUndefined()
+  })
+})
+
+describe('SetupView — usage statistics step (#1238)', () => {
+  it('asks in a step of its own that only an answer leaves', async () => {
+    const { wrapper } = await mountSetup()
+    await fill(wrapper)
+
+    expect(wrapper.find('[data-testid="setup-telemetry"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="setup-submit"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="telemetry-later"]').exists()).toBe(false)
+    expect(push).not.toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="telemetry-decline"]').trigger('click')
+    await flushPromises()
+    expect(saveConsent).toHaveBeenCalledWith(false, false)
+    expect(wsConnect).toHaveBeenCalled()
+    expect(push).toHaveBeenCalledWith('/')
+  })
+
+  it('is left out when the configuration switches telemetry off', async () => {
+    const { wrapper } = await mountSetup({ promptDue: false })
+    await fill(wrapper)
+
+    expect(wrapper.find('[data-testid="setup-telemetry"]').exists()).toBe(false)
+    expect(saveConsent).not.toHaveBeenCalled()
+    expect(push).toHaveBeenCalledWith('/')
   })
 })

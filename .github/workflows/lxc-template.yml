@@ -290,6 +290,9 @@ jobs:
           sudo cp    requirements.txt "$ROOTFS/opt/obs/"
           sudo cp    scripts/obs-admin   "$ROOTFS/opt/obs/"
           echo "${{ steps.meta.outputs.version }}" | sudo tee "$ROOTFS/opt/obs/version" > /dev/null
+          # Tells OBS how it was installed (obs/core/platform_info.py). Only in the
+          # template, never in the app bundle: obs-update leaves the file alone.
+          echo "lxc" | sudo tee "$ROOTFS/opt/obs/install-kind" > /dev/null
           sudo cp obs-update "$ROOTFS/usr/local/bin/obs-update"
           sudo cp scripts/obs-admin "$ROOTFS/usr/local/bin/obs-admin"
           sudo chmod +x "$ROOTFS/usr/local/bin/obs-admin"

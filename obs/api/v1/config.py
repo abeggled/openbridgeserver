@@ -75,6 +75,8 @@ _SYSTEM_DP_PARAMS = tuple(sorted(str(dp_id) for dp_id in SYSTEM_DATAPOINT_IDS))
 _NOT_SYSTEM_DP_SQL = f"NOT IN ({', '.join('?' * len(_SYSTEM_DP_PARAMS))})"
 # app_settings keys of the update check, see obs/update/service.py.
 _UPDATE_SETTING_PREFIX = "update."
+# Consent and installation ID (#1235) belong to this installation, never to a backup.
+_TELEMETRY_SETTING_PREFIX = "telemetry."
 
 
 _EXPORT_VERSION = "5"
@@ -524,9 +526,10 @@ async def export_config(
     ]
 
     # App-Settings (alle außer FA-Key — der wird separat übergeben für Rückwärtskompatibilität —
-    # und außer dem Update-Kanal und -Status (#1370), die zur jeweiligen Installation gehören)
+    # und außer Update-Kanal und -Status (#1370) und Telemetrie (#1235), die zur jeweiligen Installation gehören)
     setting_rows = await db.fetchall(
-        f"SELECT key, value FROM app_settings WHERE key != 'icons.fontawesome_api_key' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%' ORDER BY key"
+        f"SELECT key, value FROM app_settings WHERE key != 'icons.fontawesome_api_key' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%' "
+        f"AND key NOT LIKE '{_TELEMETRY_SETTING_PREFIX}%' ORDER BY key"
     )
     app_settings = [ExportedAppSetting(key=r["key"], value=r["value"]) for r in setting_rows]
 
@@ -790,6 +793,16 @@ async def import_db(
                 await update_service.keep_after_restore()
         except Exception:
             logger.exception("Update status reload after DB restore failed")
+
+        # Dasselbe für die Telemetrie (#1235): eine Einwilligung aus dem Backup zählt nicht
+        try:
+            from obs.telemetry.scheduler import get_optional_telemetry_service
+
+            telemetry_service = get_optional_telemetry_service()
+            if telemetry_service is not None:
+                await telemetry_service.keep_after_restore()
+        except Exception:
+            logger.exception("Telemetry state write-back after DB restore failed")
 
         operation_succeeded = True
         writer = AuditLogWriter(db, audit_context)
@@ -1355,9 +1368,10 @@ async def import_config(
     imported_datetime_settings: dict[str, str] = {}
     deferred_alarms = None
     for s in body.app_settings:
-        if s.key.startswith(_UPDATE_SETTING_PREFIX):
-            # Installation-specific (#1370): the channel follows the installed
-            # version, the status is a cache. Neither is taken from a backup.
+        if s.key.startswith((_UPDATE_SETTING_PREFIX, _TELEMETRY_SETTING_PREFIX)):
+            # Installation-specific: the update channel follows the installed
+            # version, its status is a cache (#1370), and nobody on this
+            # installation gave a consent found in a backup (#1235).
             continue
         try:
             if s.key in DATETIME_SETTING_KEYS:
@@ -1699,10 +1713,13 @@ async def factory_reset(
         logger.exception("Hierarchy reset failed")
         result.errors.append(f"Hierarchy reset failed: {exc}")
 
-    # App-Settings zurücksetzen (Autobackup-Einstellungen sowie Update-Kanal und -Status (#1370)
-    # behalten — beide gehören zur Installation, nicht zur Konfiguration —, Standard-Timezone wiederherstellen)
+    # App-Settings zurücksetzen (Autobackup-Einstellungen, Update-Kanal und -Status (#1370)
+    # und Telemetrie (#1235) behalten — sie gehören zur Installation, nicht zur Konfiguration —, Standard-Timezone wiederherstellen)
     try:
-        await db.execute_and_commit(f"DELETE FROM app_settings WHERE key NOT LIKE 'autobackup.%' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%'")
+        await db.execute_and_commit(
+            f"DELETE FROM app_settings WHERE key NOT LIKE 'autobackup.%' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%' "
+            f"AND key NOT LIKE '{_TELEMETRY_SETTING_PREFIX}%'"
+        )
         await db.execute_and_commit("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('timezone', 'Europe/Zurich')")
         await db.execute_and_commit("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('date_format', 'dd.MM.yyyy')")
         await db.execute_and_commit("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('time_format', 'HH:mm:ss')")

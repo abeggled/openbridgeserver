@@ -318,6 +318,12 @@ By default, the YAML file is written to `OBS_SECRET_FILE_DIR/url-target-allowlis
 
 If a hostname such as `internal.example` resolves to a private IP address, allowlist the resolved IP or CIDR. A hostname-only entry does not override private-IP blocking and does not bypass DNS validation.
 
+### Telemetry (opt-in)
+
+OBS can send anonymous usage statistics to the project: version, kind of installation, architecture, operating system and Python version and, with a second consent, the adapter types in use and rough size classes. **It is off until an administrator agrees**, either in the setup, in the one-time question after login or under **Settings → Usage statistics**, where the exact JSON is shown and the consent can be withdrawn at any time. Names, addresses, data points and settings are never sent.
+
+`OBS_TELEMETRY__ENABLED=false` (or `telemetry.enabled: false` in `config.yaml`) switches it off for good and hides the question. What is sent, where to and for how long: [help page](help/en/settings/telemetry.md), [privacy policy](https://www.open-bridge.io/en/privacy/), [published numbers](https://github.com/abeggled/openbridgeserver-ops/tree/main/stats).
+
 ---
 
 ## How does open bridge work?
@@ -1844,6 +1850,8 @@ Formatting conventions and translated names are deliberately separated: **separa
 **Users** (administrators only): Create, delete users, manage MQTT access
 
 **API keys:** Create and revoke keys for connecting external systems
+
+**Usage statistics** (administrators only): Consent to the anonymous usage statistics, see [Telemetry](#telemetry-opt-in)
 
 **Backup:** Download or restore complete configuration
 

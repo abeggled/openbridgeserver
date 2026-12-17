@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, HttpUrl, UrlConstraints, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -116,6 +116,25 @@ class UpdateCheckSettings(BaseModel):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", v):
             raise ValueError("repository must look like 'owner/name'")
         return v
+
+
+class TelemetrySettings(BaseModel):
+    """Opt-in usage statistics (issue #1235).
+
+    ``enabled: false`` is a hard-off for fleets and headless hosts: nothing is
+    sent, and the Admin GUI neither asks nor offers the switch. It never works
+    the other way round — with ``true`` as with no value, only an
+    administrator's consent in the Admin GUI turns telemetry on.
+    """
+
+    enabled: bool | None = None
+    endpoint: Annotated[HttpUrl, UrlConstraints(allowed_schemes=["https"])] = HttpUrl("https://telemetry.open-bridge.io")
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _empty_means_unset(cls, v: Any) -> Any:
+        # docker-compose.yml passes an unset variable on as an empty string.
+        return None if v == "" else v
 
 
 class YamlConfigSource(PydanticBaseSettingsSource):
@@ -244,6 +263,7 @@ class Settings(BaseSettings):
     mosquitto: MosquittoSettings = Field(default_factory=MosquittoSettings)
     cors: CorsSettings = Field(default_factory=CorsSettings)
     update_check: UpdateCheckSettings = Field(default_factory=UpdateCheckSettings)
+    telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
 
     @staticmethod
     def _database_path_from_input(result: dict[str, Any], database_key: str | None, default_path: str) -> str:

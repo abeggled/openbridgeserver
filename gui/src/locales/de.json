@@ -3175,7 +3175,8 @@
       "support": "Support",
       "visuDevices": "Visu-Geräte",
       "visuAlarms": "Visu-Alarme",
-      "updates": "Updates"
+      "updates": "Updates",
+      "telemetry": "Nutzungsstatistik"
     },
     "general": {
       "title": "Allgemeine Einstellungen",
@@ -4177,6 +4178,39 @@
       "openOnGithub": "Auf GitHub öffnen"
     },
     "statusLoadError": "Der Update-Status konnte nicht geladen werden.",
+    "retry": "Erneut versuchen"
+  },
+  "telemetry": {
+    "title": "Anonyme Nutzungsstatistik",
+    "consent": {
+      "intro": "Hilf mit, open bridge server weiterzuentwickeln: Mit deiner Zustimmung meldet diese Installation einmal täglich, dass es sie gibt und worauf sie läuft. Ohne Zustimmung wird nichts gesendet. Namen, Adressen, Datenpunkte oder Einstellungen werden nie übertragen.",
+      "revocable": "Du kannst die Auswahl jederzeit unter Einstellungen → Nutzungsstatistik ändern.",
+      "decline": "Nein, nichts senden",
+      "accept": "Zustimmen",
+      "later": "Später"
+    },
+    "basic": {
+      "label": "Basis",
+      "hint": "Version, Installationsart (Docker, LXC, nativ), Prozessorarchitektur, Betriebssystem und Python-Version."
+    },
+    "features": {
+      "label": "Feature-Nutzung",
+      "hint": "Zusätzlich die verwendeten Adapter-Typen, die Art der Historie und grobe Größenklassen für Datenpunkte und Logikblätter. Setzt „Basis“ voraus."
+    },
+    "preview": {
+      "show": "Gesendete Daten anzeigen",
+      "hide": "Gesendete Daten ausblenden",
+      "error": "Die Vorschau konnte nicht geladen werden.",
+      "noId": "Die zufällige Installations-ID entsteht erst mit der Zustimmung."
+    },
+    "installationId": "Installations-ID",
+    "resetId": "ID zurücksetzen",
+    "lastSent": "Letzte Übermittlung",
+    "never": "Noch keine",
+    "endpoint": "Empfänger",
+    "locked": "Durch die Konfiguration deaktiviert (telemetry.enabled: false). Es wird nichts gesendet.",
+    "loadError": "Der Status konnte nicht geladen werden.",
+    "saveError": "Die Änderung konnte nicht gespeichert werden. Bitte erneut versuchen.",
     "retry": "Erneut versuchen"
   }
 }
