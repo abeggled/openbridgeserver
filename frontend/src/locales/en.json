@@ -501,7 +501,15 @@
       "dirToHouse": "From node to house only",
       "dirBidir": "Bidirectional (sign decides)",
       "dirFromHouse": "From house to node only",
-      "invertSign": "Invert sign"
+      "invertSign": "Invert sign",
+      "titlePlaceholder": "e.g. Energy flow",
+      "icon": "Icon",
+      "labelPlaceholder": "Label (e.g. PV system)",
+      "emptyLine1": "No energy nodes configured.",
+      "emptyLine2": "Please configure the widget.",
+      "secondary": "Second value line (optional, e.g. state of charge)",
+      "secondaryLabelPlaceholder": "Label (e.g. SoC)",
+      "secondaryLine": "{label} {value}"
     },
     "fenster": {
       "title": "Window / Door",
