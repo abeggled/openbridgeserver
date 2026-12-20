@@ -650,6 +650,19 @@ describe('AdaptersView — test connection', () => {
     expect(wrapper.text()).toContain('Timeout')
   })
 
+  it('shows a generic error when testInstance fails without a response', async () => {
+    adapterApiMock.testInstance.mockRejectedValue(new Error('network'))
+
+    const { wrapper } = await mountAdapters({ instances: [makeInstance()] })
+    await wrapper.find('[data-testid="btn-expand-1"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.findAll('button').find(b => b.text() === 'Verbindung testen').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.bg-red-500\\/10').text()).toBe('Fehler')
+  })
+
   it('does not show the generic test button for MESSAGE instances', async () => {
     const { wrapper } = await mountAdapters({ instances: [makeInstance({ adapter_type: 'MESSAGE', name: 'Nachrichten' })] })
     await wrapper.find('[data-testid="btn-expand-1"]').trigger('click')
@@ -827,6 +840,49 @@ describe('AdaptersView — Modbus unit IDs', () => {
     await wrapper.find('[data-testid="modbus-unit-scan"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain(text)
+  })
+
+  it('keeps a failed unit test visible while the live adapter stays connected', async () => {
+    adapterApiMock.testInstance.mockResolvedValue({
+      data: { success: false, detail: 'silent', units: { answered: [], gateway: [], silent: [7], untested: [] } },
+    })
+    const wrapper = await openModbus()
+    await wrapper.find('[data-testid="modbus-unit-id"]').setValue('7')
+    await testButton(wrapper).trigger('click')
+    await flushPromises()
+    vi.advanceTimersByTime(10001)
+    await flushPromises()
+
+    expect(adapterApiMock.listInstances).toHaveBeenCalledTimes(3) // mount, after the test, poll
+    expect(wrapper.find('[data-testid="unit-result-silent"]').text()).toBe('Keine Antwort von Unit-ID: 7')
+  })
+
+  it('still clears a failure of another action once the adapter is connected', async () => {
+    adapterApiMock.updateInstance.mockRejectedValue({ response: { data: { detail: 'Validation error' } } })
+    const wrapper = await openModbus()
+    await wrapper.findAll('button').find(b => b.text() === 'Speichern').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Validation error')
+
+    vi.advanceTimersByTime(10001)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Validation error')
+  })
+
+  it('unblocks the connection test when the panel is closed during a scan', async () => {
+    adapterApiMock.scanModbusUnits = vi.fn((_id, _config, _first, _last, signal) =>
+      new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('canceled')))))
+    const wrapper = await openModbus()
+    const toggle = async () => {
+      await wrapper.find('[data-testid="btn-expand-1"]').trigger('click')
+      await flushPromises()
+    }
+    await wrapper.find('[data-testid="modbus-unit-scan"]').trigger('click')
+    await toggle()
+    expect(adapterApiMock.scanModbusUnits.mock.calls[0][4].aborted).toBe(true)
+
+    await toggle()
+    expect(testButton(wrapper).attributes('disabled')).toBeUndefined()
   })
 
   it('offers no unit check in demo mode or for other adapters', async () => {

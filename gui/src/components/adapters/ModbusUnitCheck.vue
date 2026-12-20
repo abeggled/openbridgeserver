@@ -127,5 +127,9 @@ function cancel() {
   state.value = 'cancelled'
 }
 
-onBeforeUnmount(() => abort?.abort())
+onBeforeUnmount(() => {
+  // The aborted request settles after unmount, when the parent no longer hears `scanning`.
+  emit('scanning', false)
+  abort?.abort()
+})
 </script>

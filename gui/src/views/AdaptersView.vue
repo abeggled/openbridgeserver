@@ -596,7 +596,8 @@ async function refreshInstances({ silent = false } = {}) {
   initDrafts()
   for (const a of store.instances) {
     const fb = feedback[a.id]
-    if (a.connected && fb && fb.success === false) {
+    // A connection test checks the draft config, not the live adapter: its result stays.
+    if (a.connected && fb && fb.success === false && !fb.fromTest) {
       delete feedback[a.id]
     }
   }
@@ -716,10 +717,10 @@ async function testConnection(a) {
   delete feedback[a.id]
   try {
     const result = await store.testInstance(a.id, drafts[a.id].config, testUnitIds[a.id])
-    feedback[a.id] = result
+    feedback[a.id] = { ...result, fromTest: true }
     await refreshInstances()
   } catch (e) {
-    feedback[a.id] = { success: false, detail: e.response?.data?.detail ?? t('common.error') }
+    feedback[a.id] = { success: false, detail: e.response?.data?.detail ?? t('common.error'), fromTest: true }
   } finally {
     busy[a.id] = null
   }
@@ -727,8 +728,8 @@ async function testConnection(a) {
 
 function onScanFailure(a, failure) {
   feedback[a.id] = failure.detail_code
-    ? failure
-    : { success: false, detail: failure.response?.data?.detail ?? t('common.error') }
+    ? { ...failure, fromTest: true }
+    : { success: false, detail: failure.response?.data?.detail ?? t('common.error'), fromTest: true }
 }
 
 // ---------- Speichern ----------
