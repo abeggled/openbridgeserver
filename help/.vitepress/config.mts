@@ -61,7 +61,10 @@ export default defineConfig({
           },
           {
             text: 'KNX-Geräte',
-            items: [{ text: 'Geräteliste', link: '/de/knxdevices/list' }],
+            items: [
+              { text: 'Geräteliste', link: '/de/knxdevices/list' },
+              { text: 'KNX-Diagnose', link: '/de/knxdevices/diagnostics' },
+            ],
           },
           {
             text: 'Adapter',
@@ -158,7 +161,10 @@ export default defineConfig({
           },
           {
             text: 'KNX Devices',
-            items: [{ text: 'Device List', link: '/en/knxdevices/list' }],
+            items: [
+              { text: 'Device List', link: '/en/knxdevices/list' },
+              { text: 'KNX Diagnostics', link: '/en/knxdevices/diagnostics' },
+            ],
           },
           {
             text: 'Adapters',

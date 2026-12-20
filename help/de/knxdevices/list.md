@@ -45,3 +45,32 @@ Nach Auswahl eines Geräts zeigt das Panel:
   oder beides tun, und ob diese Verknüpfung aktuell aktiviert oder deaktiviert ist.
 
 Ist noch kein Gerät ausgewählt, bleibt das Panel leer mit einem entsprechenden Hinweis.
+
+## Gerätegesundheit {#knxdevices-health}
+
+Unter den Stammdaten zeigt das Panel die **Gerätegesundheit** (#1474). Sie ist Live-Zustand
+und überschreibt nie die importierten ETS-Daten.
+
+- **Passiv** — OBS beobachtet adapterweit jedes Telegramm auf dem Bus, auch ohne Verknüpfung,
+  und erzeugt dafür keinen zusätzlichen Busverkehr. *Nicht beobachtet* heißt: noch nie ein
+  Telegramm dieses Geräts gesehen. *Gesehen* heißt: innerhalb des Fensters (Standard 24 h)
+  aktiv. *Länger still* heißt nur, dass seither nichts beobachtet wurde — ereignisgesteuerte
+  Geräte dürfen lange still sein, das ist **kein Ausfallnachweis**.
+- **Letztes Telegramm** — Dienst (z. B. `GroupValueWrite`), Ziel, Data-Secure- und
+  Wiederholungs-Kennzeichen sowie die Adapterinstanz, über die es kam.
+- **Aktive Prüfung** — Ergebnis von Prüfungen, nicht von Beobachtung: *Erreichbar*,
+  *Verdächtig* (einzelne Fehlschläge), *Nicht erreichbar* (Alarm nach der eingestellten
+  Anzahl Fehlschläge in Folge), *Prüfung blockiert* oder *Prüfung nicht möglich* (z. B.
+  Data Secure, Wartungsmodus, Verbindung getrennt). Entwarnung erst nach der eingestellten
+  Anzahl Erfolge in Folge.
+- **Jetzt prüfen** (Admins) — führt die eingestellte Methode sofort aus, sonst eine
+  PA-Prüfung. Das Rate-Limit der Adapterinstanz gilt auch hier.
+- **Überwachung** (Admins) — standardmäßig aus. Methoden:
+  - *Physikalische Adresse prüfen*: verbindungsloses `DeviceDescriptorRead`; mehrere
+    Antworten deuten auf einen Adresskonflikt hin.
+  - *Gruppenadresse aktiv lesen*: `GroupValueRead`; nur eine Antwort des erwarteten Geräts
+    zählt als Erfolg. Die Antwort aktualisiert den Wert, löst aber weder Weiterleitung noch
+    Logik aus.
+  - *Gruppenadresse passiv überwachen*: kein Telegramm — erwartet innerhalb des Fensters
+    ein Telegramm des Geräts auf der Gruppenadresse. Für zyklisch sendende Geräte die
+    schonendste Variante.
