@@ -55,6 +55,15 @@
     </form>
 
     <div
+      v-if="canImport && unknownSources > 0"
+      class="flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300"
+      data-testid="knx-devices-unknown-sources"
+    >
+      <span class="flex-1">{{ t('knxHealth.unknownSourcesHint', { count: unknownSources }) }}</span>
+      <RouterLink class="btn-secondary btn-sm" :to="{ name: 'KnxDiagnostics' }">{{ t('knxHealth.openDiagnostics') }}</RouterLink>
+    </div>
+
+    <div
       v-if="error"
       class="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-600 dark:text-red-300"
       data-testid="knx-devices-error"
@@ -87,6 +96,8 @@
               <tr>
                 <th class="px-4 py-3 text-left font-semibold">{{ t('knxDevices.table.pa') }}</th>
                 <th class="px-4 py-3 text-left font-semibold">{{ t('knxDevices.table.name') }}</th>
+                <th class="px-4 py-3 text-left font-semibold">{{ t('knxHealth.table.state') }}</th>
+                <th class="px-4 py-3 text-left font-semibold">{{ t('knxHealth.table.lastSeen') }}</th>
                 <th class="px-4 py-3 text-left font-semibold">{{ t('knxDevices.table.manufacturer') }}</th>
                 <th class="px-4 py-3 text-left font-semibold">{{ t('knxDevices.table.orderNumber') }}</th>
                 <th class="px-4 py-3 text-left font-semibold">{{ t('knxDevices.table.hierarchies') }}</th>
@@ -106,6 +117,24 @@
               >
                 <td class="px-4 py-3 font-mono text-slate-900 dark:text-slate-100 whitespace-nowrap">{{ device.pa }}</td>
                 <td class="px-4 py-3 text-slate-700 dark:text-slate-200">{{ valueOrDash(device.name) }}</td>
+                <td class="px-4 py-3 whitespace-nowrap" :data-testid="`knx-device-health-${device.pa}`">
+                  <template v-if="healthByPa[device.pa]">
+                    <Badge :variant="passiveStateVariant(healthByPa[device.pa].passive_state)" size="xs">
+                      {{ t(passiveStateKey(healthByPa[device.pa].passive_state)) }}
+                    </Badge>
+                    <Badge
+                      v-if="healthByPa[device.pa].monitoring?.enabled || healthByPa[device.pa].check?.state !== 'unknown'"
+                      :variant="activeStateVariant(healthByPa[device.pa].check?.state)"
+                      size="xs"
+                      class="ml-1"
+                      :title="t(methodKey(healthByPa[device.pa].monitoring?.enabled ? healthByPa[device.pa].monitoring?.method : 'none'))"
+                    >
+                      {{ t(activeStateKey(healthByPa[device.pa].check?.state)) }}
+                    </Badge>
+                  </template>
+                  <span v-else class="text-slate-400">—</span>
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ healthByPa[device.pa]?.last_seen_at ? fmtDateTime(healthByPa[device.pa].last_seen_at) : '—' }}</td>
                 <td class="px-4 py-3 text-slate-600 dark:text-slate-300">{{ valueOrDash(device.manufacturer) }}</td>
                 <td class="px-4 py-3 font-mono text-slate-600 dark:text-slate-300">{{ valueOrDash(device.order_number) }}</td>
                 <td class="px-4 py-3 text-slate-600 dark:text-slate-300">
@@ -139,7 +168,7 @@
               class="btn-ghost text-sm"
               data-testid="knx-devices-refresh"
               :disabled="loading"
-              @click="loadDevices"
+              @click="reloadAll"
             >
               {{ t('knxDevices.reload') }}
             </button>
@@ -226,6 +255,8 @@
             </span>
           </div>
 
+          <KnxDeviceHealthPanel :pa="String(selectedDevice.pa)" :can-edit="canImport" @updated="loadHealth" />
+
           <GaStyleNotice class="mt-4" />
           <h4 class="mt-5 text-sm font-semibold text-slate-700 dark:text-slate-200">
             {{ t('knxDevices.commObjectsTitle', { count: selectedDevice.comm_objects?.length ?? 0 }) }}
@@ -296,7 +327,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { knxprojApi } from '@/api/client'
+import { knxHealthApi, knxprojApi } from '@/api/client'
 import HelpButton from '@/components/ui/HelpButton.vue'
 import HierarchyCombobox from '@/components/ui/HierarchyCombobox.vue'
 import PathLabel from '@/components/ui/PathLabel.vue'
@@ -306,10 +337,18 @@ import { useKnxProjectStore } from '@/stores/knxProject'
 import { formatGa } from '@/utils/groupAddress'
 import GaStyleNotice from '@/components/ui/GaStyleNotice.vue'
 import { hierarchyDisplayPath } from '@/utils/hierarchyDisplay'
+import Badge from '@/components/ui/Badge.vue'
+import KnxDeviceHealthPanel from '@/components/knx/KnxDeviceHealthPanel.vue'
+import { useTz } from '@/composables/useTz'
+import { activeStateKey, activeStateVariant, methodKey, passiveStateKey, passiveStateVariant } from '@/utils/knxHealth'
 
 const { t } = useI18n()
 const auth = useAuthStore()
 const knxProject = useKnxProjectStore()
+const { fmtDateTime } = useTz()
+// KNX health per PA (#1474); best effort — the list works without it.
+const healthByPa = ref({})
+const unknownSources = ref(0)
 
 const filters = reactive({
   q: '',
@@ -350,8 +389,20 @@ const requestParams = computed(() => ({
 
 onMounted(() => {
   loadDevices()
+  loadHealth()
   knxProject.load()
 })
+
+async function loadHealth() {
+  try {
+    const { data } = await knxHealthApi.listDevices()
+    healthByPa.value = Object.fromEntries((data.items ?? []).map((item) => [item.individual_address, item]))
+    unknownSources.value = data.unknown_sources ?? 0
+  } catch {
+    healthByPa.value = {}
+    unknownSources.value = 0
+  }
+}
 
 onBeforeUnmount(() => {
   clearTimeout(queryFilterTimer)
@@ -380,6 +431,11 @@ async function loadDevices() {
       loading.value = false
     }
   }
+}
+
+function reloadAll() {
+  loadDevices()
+  loadHealth()
 }
 
 function applyFilters() {

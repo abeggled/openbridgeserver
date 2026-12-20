@@ -162,6 +162,19 @@ export const knxKeyfileApi = {
   delete: (fileId)      => api.delete(`/knx/keyfile/${fileId}`),
 }
 
+// ── KNX health and bus diagnostics (#1474) ──────────────────────────────────
+export const knxHealthApi = {
+  listDevices:     ()               => api.get('/knx/health/devices'),
+  getDevice:       (pa)             => api.get(`/knx/health/devices/${encodeURIComponent(pa)}`),
+  setMonitoring:   (pa, data)       => api.put(`/knx/health/devices/${encodeURIComponent(pa)}/monitoring`, data),
+  check:           (pa, data = {})  => api.post(`/knx/health/devices/${encodeURIComponent(pa)}/check`, data, { timeout: 60_000 }),
+  unknownSources:  ()               => api.get('/knx/health/unknown-sources'),
+  instances:       ()               => api.get('/knx/health/instances'),
+  history:         (id, minutes)    => api.get(`/knx/health/instances/${encodeURIComponent(id)}/history`, { params: { minutes } }),
+  setSettings:     (id, data)       => api.put(`/knx/health/instances/${encodeURIComponent(id)}/settings`, data),
+  events:          (params = {})    => api.get('/knx/health/events', { params }),
+}
+
 // ── KNX Project Import ────────────────────────────────────────────────────
 export const knxprojApi = {
   import:  (formData, params = {}) => api.post('/knxproj/import', formData, { headers: { 'Content-Type': 'multipart/form-data' }, params, timeout: 300_000 }),
