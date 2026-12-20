@@ -225,8 +225,10 @@ class KnxHealthService:
         self._task: asyncio.Task | None = None
         self._check_tasks: set[asyncio.Task] = set()
         self._event_tasks: set[asyncio.Task] = set()
-        self._last_flush = 0.0
-        self._last_prune = 0.0
+        # "Never": the first tick flushes and prunes, however young the monotonic clock is
+        # (it starts near 0 on a freshly booted host).
+        self._last_flush = float("-inf")
+        self._last_prune = float("-inf")
         self._started = False
 
     # ------------------------------------------------------------------

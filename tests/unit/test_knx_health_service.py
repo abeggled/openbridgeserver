@@ -942,6 +942,7 @@ async def test_tick_without_due_flush_or_prune(service, monkeypatch):
         calls.append("prune")
 
     monkeypatch.setattr(store, "prune", counting_prune)
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: 5.0)  # a freshly booted host
     await service.tick()
     await service.tick()
     assert calls == ["prune"]

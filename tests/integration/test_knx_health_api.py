@@ -292,8 +292,13 @@ async def test_service_unavailable(client, auth_headers, monkeypatch):
 
 
 async def test_sqlite_restore_reloads_the_knx_monitoring(client, auth_headers):
+    from obs.logic.manager import get_logic_manager
+
     route = "/api/v1/knx/health/group-addresses"
     ga = "14/6/150"
+    # The restart after a restore loads every app setting into the logic engine; later tests
+    # compare that config, so this test leaves it as it found it.
+    app_config = dict(get_logic_manager()._app_config)
     backup = await client.get("/api/v1/config/export/db", headers=auth_headers)
     assert backup.status_code == 200, backup.text
     enabled = await client.put(
@@ -314,3 +319,5 @@ async def test_sqlite_restore_reloads_the_knx_monitoring(client, auth_headers):
         assert current.json()[0]["monitoring"]["method"] == "none", current.json()[0]["monitoring"]
     finally:
         await client.put(route + "/monitoring", headers=auth_headers, json={"group_address": ga})
+        get_logic_manager()._app_config.clear()
+        get_logic_manager()._app_config.update(app_config)
