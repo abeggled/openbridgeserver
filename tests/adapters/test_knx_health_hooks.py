@@ -141,3 +141,13 @@ async def test_outgoing_responses_are_not_classified(mock_bus, service):
     )
     await adapter._on_telegram(telegram)
     service.diag.diagnostic_response_window.assert_not_called()
+
+
+async def test_a_regular_read_ends_the_diagnostic_marking_of_its_address(mock_bus):
+    adapter = KnxAdapter(event_bus=mock_bus, config={"host": "127.0.0.1"})
+    adapter._xknx = _mock_xknx()
+    await adapter._send_group_value_read("1/2/3")  # without diagnostics nothing to coordinate
+    adapter._health_diag = MagicMock()
+    await adapter._send_group_value_read("1/2/3")
+    adapter._health_diag.regular_read_sent.assert_called_once_with("1/2/3")
+    assert adapter._xknx.telegrams.put.await_count == 2

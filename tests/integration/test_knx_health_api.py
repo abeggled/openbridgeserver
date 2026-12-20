@@ -289,3 +289,28 @@ async def test_service_unavailable(client, auth_headers, monkeypatch):
     monkeypatch.setattr(api, "try_get_knx_health", lambda: None)
     resp = await client.get("/api/v1/knx/health/devices", headers=auth_headers)
     assert resp.status_code == 503
+
+
+async def test_sqlite_restore_reloads_the_knx_monitoring(client, auth_headers):
+    route = "/api/v1/knx/health/group-addresses"
+    ga = "14/6/150"
+    backup = await client.get("/api/v1/config/export/db", headers=auth_headers)
+    assert backup.status_code == 200, backup.text
+    enabled = await client.put(
+        route + "/monitoring",
+        headers=auth_headers,
+        json={"group_address": ga, "method": "ga_passive", "enabled": True, "passive_window_s": 600},
+    )
+    assert enabled.status_code == 200, enabled.text
+    try:
+        restored = await client.post(
+            "/api/v1/config/import/db",
+            headers=auth_headers,
+            files={"file": ("backup.sqlite", backup.content, "application/octet-stream")},
+        )
+        assert restored.status_code == 200, restored.text
+        current = await client.get(route, params={"ga": ga}, headers=auth_headers)
+        assert current.status_code == 200, current.text
+        assert current.json()[0]["monitoring"]["method"] == "none", current.json()[0]["monitoring"]
+    finally:
+        await client.put(route + "/monitoring", headers=auth_headers, json={"group_address": ga})

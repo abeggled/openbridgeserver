@@ -77,6 +77,21 @@ async def pa_check(xknx: Any, individual_address: str, timeout_s: float, *, loop
     return CheckOutcome(kind=OutcomeKind.SUCCESS, method=method, code="ok", response_ms=responders[0].response_ms, responders=responders)
 
 
+def discount_repeated_responses(outcome: CheckOutcome, original_responses: int) -> CheckOutcome:
+    """An address conflict needs more than one response that is no repetition.
+
+    xknx hands a repeated frame (cEMI repeat flag) on like any other, so a single
+    device whose response was repeated on the line gives two telegrams.
+    ``original_responses`` counts the responses whose repeat flag says they are
+    no repetition, as the cEMI observer saw them.
+    """
+    if outcome.code != "addressConflict" or original_responses > 1:
+        return outcome
+    return CheckOutcome(
+        kind=OutcomeKind.SUCCESS, method=outcome.method, code="ok", response_ms=outcome.response_ms, responders=outcome.responders[:1]
+    )
+
+
 def _responder(telegram: Any, started: float, clock: Any) -> Responder:
     return Responder(individual_address=str(telegram.source_address), response_ms=round((clock() - started) * 1000, 1))
 

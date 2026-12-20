@@ -36,6 +36,8 @@ from obs.knx_health.service import (
     get_knx_health,
     init_knx_health,
     reset_knx_health,
+    resume_knx_health,
+    suspend_knx_health,
     try_get_knx_health,
 )
 
@@ -576,7 +578,8 @@ async def test_check_now_refusals_do_not_touch_the_state(service):
 
 
 async def test_check_now_pa_check_updates_the_state(service, db):
-    attach(service, responses=[["1.1.5"], ["1.1.5"]])
+    diag, _, _ = attach(service, responses=[["1.1.5"], ["1.1.5"]])
+    diag.observer_installed = False  # without the repeat flag every response counts
     outcome, check = await service.check_now("1.1.5")
     assert outcome.method is MonitoringMethod.PA_CHECK and outcome.code == "addressConflict"
     assert check.state is ActiveState.REACHABLE and check.last_method is MonitoringMethod.PA_CHECK
@@ -974,3 +977,216 @@ async def test_unchanged_state_emits_no_event(service, db, clock):
     service._apply(PA5, config, ok, clock())
     await drain(service)
     assert len(await store.list_events(db)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Review of #1587
+# ---------------------------------------------------------------------------
+
+
+async def test_suspend_and_resume_rebuild_from_the_database(db):
+    reset_knx_health()
+    await suspend_knx_health()  # no service: nothing to do
+    await resume_knx_health()
+    svc = init_knx_health(db)
+    await svc.start()
+    await svc.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600))
+    await suspend_knx_health()
+    assert svc._task is None
+    await db.execute("DELETE FROM knx_ga_monitoring")  # the restored database knows no watch
+    await db.commit()
+    await resume_knx_health()
+    assert svc.ga_monitoring_for("1/2/3").method is MonitoringMethod.NONE and svc._task is not None
+    await svc.stop()
+    reset_knx_health()
+
+
+async def test_a_regular_read_ends_the_diagnostic_marking(service, monkeypatch):
+    diag, _, _ = attach(service)
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: 100.0)
+    diag.diag_read_until["1/2/3"] = 101.0
+    diag.regular_read_sent("1/2/4")  # another address keeps its marking
+    assert diag.diagnostic_response_window("1/2/3") is True
+    diag.regular_read_sent("1/2/3")
+    assert diag.diagnostic_response_window("1/2/3") is False
+
+
+async def test_the_marking_ends_shortly_after_the_check(service, monkeypatch):
+    diag, _, xknx = attach(service)
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: 100.0)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=30.0))
+
+    async def answer():
+        await xknx.telegrams.get()
+        assert diag.diag_read_until["1/2/3"] == 100.0 + 30.0 + service_mod.DIAGNOSTIC_RESPONSE_GRACE_S
+        diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
+
+    responder = asyncio.ensure_future(answer())
+    await service.check_ga_now("1/2/3")
+    await responder
+    assert diag.diag_read_until["1/2/3"] == 100.0 + service_mod.DIAGNOSTIC_RESPONSE_GRACE_S
+
+
+async def test_the_marking_is_kept_when_a_regular_read_ended_it_meanwhile(service):
+    diag, _, xknx = attach(service)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0))
+
+    async def answer():
+        await xknx.telegrams.get()
+        diag.regular_read_sent("1/2/3")
+        diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
+
+    responder = asyncio.ensure_future(answer())
+    outcome, _ = await service.check_ga_now("1/2/3")
+    await responder
+    assert outcome.code == "ok" and "1/2/3" not in diag.diag_read_until
+
+
+async def test_passive_uses_the_pinned_interface(service, clock):
+    a, _, _ = attach(service, INSTANCE_A)
+    b, _, _ = attach(service, INSTANCE_B)
+    service.on_connection_state(INSTANCE_A, True)
+    service.on_connection_state(INSTANCE_B, True)
+    await service.set_ga_monitoring(
+        "1/2/3",
+        G(method="ga_passive", enabled=True, passive_window_s=600, adapter_instance_id=INSTANCE_A, expected_source="1.1.5", fail_threshold=1),
+    )
+    clock.advance(seconds=700)
+    a.on_frame_in(frame())
+    clock.advance(seconds=1)
+    b.on_frame_in(frame())  # a telegram through B neither overwrites A's nor wakes A's watch
+    await service.tick()
+    state = service.check_state_out(GA3)
+    assert state.state is ActiveState.REACHABLE, (state.state, state.last_error_code)
+    assert service.ga_last_seen("1/2/3") == (clock().isoformat(), "1.1.5")
+
+
+async def test_passive_waits_a_window_after_reconnect(service, clock):
+    diag, _, _ = attach(service)
+    service.on_connection_state(INSTANCE_A, True)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600, fail_threshold=1))
+    diag.on_frame_in(frame())
+    service.on_connection_state(INSTANCE_A, False)
+    clock.advance(seconds=900)
+    service.on_connection_state(INSTANCE_A, True)
+    outcome, state = await service.check_ga_now("1/2/3")
+    assert (outcome.code, state.alarm_active) == ("windowNotElapsed", False)
+    clock.advance(seconds=600)
+    outcome, _ = await service.check_ga_now("1/2/3")
+    assert outcome.code == "notSeenInWindow"
+
+
+async def test_a_telegram_before_a_short_gap_still_counts_within_the_window(service, clock):
+    diag, _, _ = attach(service)
+    service.on_connection_state(INSTANCE_A, True)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600))
+    diag.on_frame_in(frame())
+    service.on_connection_state(INSTANCE_A, False)
+    clock.advance(seconds=10)
+    service.on_connection_state(INSTANCE_A, True)
+    outcome, _ = await service.check_ga_now("1/2/3")
+    assert outcome.code == "ok"
+
+
+async def test_a_read_does_not_restore_a_removed_watch(service):
+    diag, _, xknx = attach(service)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", enabled=True))
+    check = asyncio.create_task(service.check_ga_now("1/2/3"))
+    await asyncio.wait_for(xknx.telegrams.get(), 1)
+    await service.set_ga_monitoring("1/2/3", G())
+    diag.on_frame_in(frame(apci="GroupValueResponse"))
+    outcome, _ = await asyncio.wait_for(check, 1)
+    assert outcome.code == "ok"
+    state = service.check_state_out(GA3)
+    assert state.state is ActiveState.UNKNOWN and state.next_check_at is None
+
+
+async def test_a_scheduled_result_of_a_changed_watch_is_dropped(service):
+    diag, _, xknx = attach(service)
+    config = G(method="ga_read", enabled=True, timeout_s=1.0)
+    await service.set_ga_monitoring("1/2/3", config)
+    run = asyncio.create_task(service._run_scheduled(GA3, config, diag))
+    await asyncio.wait_for(xknx.telegrams.get(), 1)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", enabled=True, timeout_s=2.0))
+    diag.on_frame_in(frame(apci="GroupValueResponse"))
+    await asyncio.wait_for(run, 1)
+    assert service.check_state_out(GA3).last_checked_at is None
+
+
+async def test_a_repeated_descriptor_response_is_no_conflict(service, clock, monkeypatch):
+    from xknx import XKNX
+    from xknx.cemi.cemi_handler import CEMIHandler
+    from xknx.telegram.apci import DeviceDescriptorResponse
+    from xknx.telegram.tpci import TDataIndividual
+
+    from tests.unit.test_knx_health_observer import _raw
+
+    xknx = XKNX()
+    service.attach(make_adapter(INSTANCE_A), xknx, "tunneling")
+    repeats = {"value": (False, True)}
+
+    async def reply(self, telegram):
+        for repeated in repeats["value"]:
+            self.handle_raw_cemi(
+                _raw(
+                    src="1.1.5",
+                    dst=xknx.current_address,
+                    tpci=TDataIndividual(),
+                    payload=DeviceDescriptorResponse(descriptor=0, value=0x07B0),
+                    repeated=repeated,
+                )
+            )
+
+    monkeypatch.setattr(CEMIHandler, "send_telegram", reply)
+    outcome, _ = await service.check_now("1.1.5")
+    assert outcome.code == "ok" and len(outcome.responders) == 1
+    repeats["value"] = (False, False)  # two devices answer on the same address
+    clock.advance(seconds=60)  # past the rate limit of the instance
+    outcome, _ = await service.check_now("1.1.5")
+    assert outcome.code == "addressConflict" and len(outcome.responders) == 2
+
+
+async def test_a_regular_read_after_a_check_still_propagates(service, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from xknx.dpt import DPTArray
+    from xknx.telegram.apci import GroupValueResponse
+    from xknx.telegram.telegram import TelegramDirection
+
+    from obs.adapters.knx.adapter import KnxAdapter
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+    from tests.adapters.conftest import make_binding
+
+    bus = SimpleNamespace(publish=AsyncMock())
+    adapter = KnxAdapter(event_bus=bus, config={"host": "127.0.0.1"})
+    monkeypatch.setattr(adapter, "_bus_connected", lambda: True)
+    dpt = DPTRegistry.get("DPT9.001")
+    binding = make_binding({"group_address": "1/2/3", "dpt_id": "DPT9.001"}, direction="BOTH")
+    adapter._ga_source_map["1/2/3"] = [(binding, dpt)]
+    adapter._xknx = make_xknx()
+    diag = service.attach(adapter, adapter._xknx, "tunneling")
+    adapter._health_diag = diag
+
+    def response():
+        return Telegram(
+            destination_address=GroupAddress("1/2/3"),
+            source_address=IndividualAddress("1.1.5"),
+            payload=GroupValueResponse(DPTArray(list(dpt.encoder(22.5)))),
+            direction=TelegramDirection.INCOMING,
+        )
+
+    check = asyncio.create_task(service.check_ga_now("1/2/3"))
+    await asyncio.wait_for(adapter._xknx.telegrams.get(), 1)
+    diag.on_frame_in(frame(apci="GroupValueResponse"))
+    outcome, _ = await asyncio.wait_for(check, 1)
+    assert outcome.code == "ok"
+    await adapter._on_telegram(response())  # the check's own answer: no logic, no propagation
+    event = bus.publish.call_args.args[0]
+    assert (event.suppress_action_triggers, event.suppress_write_propagation) == (True, True)
+
+    await adapter._send_group_value_read("1/2/3")
+    read = await asyncio.wait_for(adapter._xknx.telegrams.get(), 1)
+    assert not diag.is_diagnostic_outgoing(read)
+    await adapter._on_telegram(response())
+    event = bus.publish.call_args.args[0]
+    assert (event.suppress_action_triggers, event.suppress_write_propagation) == (False, False)

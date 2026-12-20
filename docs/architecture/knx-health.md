@@ -96,22 +96,31 @@ Methods:
 - **`pa_check`** — connectionless `A_DeviceDescriptor_Read` through
   `xknx.management.connectionless()` (DMP_Connect_RCl pattern, KNX 03.05.02 §3.2.2). Responses
   are collected 0.5 s past the first; more than one is reported as a possible address conflict
-  (`address_conflict` event). A management error is `blocked`, never a device failure.
+  (`address_conflict` event). xknx hands a repeated frame on like any other, so with the cEMI
+  observer only responses whose repeat flag says they are no repetition count
+  (`discount_repeated_responses`): one device whose response was repeated is no conflict.
+  Without the observer every response counts. A management error is `blocked`, never a device
+  failure.
 - **`ga_read`** (group address) — a `GroupValueRead` marked as diagnostic. Without an expected
   sender the first `GroupValueResponse` is a success; with one, only its response is, others
   are recorded (`unexpectedResponder`). An encrypted frame on
-  the address makes the check `blocked` (`dataSecure`). For the timeout plus 2 s, responses on
-  that address are published without write propagation and without action triggers
-  (`KnxAdapter._is_diagnostic_response`), so a check never starts logic.
+  the address makes the check `blocked` (`dataSecure`). While the check runs and for 2 s after it
+  ended, responses on that address are published without write propagation and without action
+  triggers (`KnxAdapter._is_diagnostic_response`), so a check never starts logic. A regular read
+  of OBS on the address (binding or periodic read) ends that marking at once
+  (`InstanceDiagnostics.regular_read_sent`): its response propagates and triggers as usual.
 - **`ga_passive`** (group address) — no telegram: was a frame seen on the group address within
-  the window — from any device, or from the expected sender if one is set? The window is the
-  period (`monitoring.period_s`); `interval_s` is ignored. Silence is a finding only after one
-  full window of observation since the last connect (`observing_since`); before that the
-  outcome is `blocked` (`windowNotElapsed`), never a failure. The last frame per group address
-  is kept for every address (bounded by the 16-bit address space), so a new watch knows it at
-  once; a telegram on a watched address that is not `reachable` wakes the watch for an
-  evaluation at the next tick instead of a window later. Changing method, expected sender or
-  window starts a fresh series.
+  the window — from any device, or from the expected sender if one is set? Only frames received
+  through the instance the watch runs through count; a telegram on another instance neither
+  overwrites them nor wakes the watch. The window is the period (`monitoring.period_s`);
+  `interval_s` is ignored. A frame within the window settles it; silence is a finding only after
+  one full window of observation since the last connect (`observing_since`) — a frame from
+  before a reconnect says nothing about the gap — so until then the outcome is `blocked`
+  (`windowNotElapsed`), never a failure. The last frame per instance and group address is kept
+  for every address (bounded by the 16-bit address space), so a new watch knows it at once; a
+  telegram on a watched address that is not `reachable` wakes the watch for an evaluation at the
+  next tick instead of a window later. Changing method, expected sender or window starts a fresh
+  series.
 
 Scheduler per instance: global rate limit (default 6 active checks/min), jitter (≤ 10 % of the
 interval, ≤ 300 s), next check always counted from now (no catch-up), startup delay after
@@ -128,6 +137,12 @@ Hysteresis: `fail_threshold` failures in a row → `unreachable` + alarm; fewer 
 `recover_threshold` successes in a row clear the alarm. `blocked`/`unsupported` leave both
 series and an active alarm untouched. A manual "check now" refused for OBS' own situation
 (maintenance, rate limit, disconnected, no instance) is returned without touching the state.
+The result of a check — manual or scheduled — is only taken over while the target's monitoring
+is still the one it started with; changed or removed meanwhile, the result is dropped.
+
+A SQLite restore (`POST /api/v1/config/import/db`) stops the service before the database is
+replaced and rebuilds every state from the restored database before the adapters restart
+(`suspend_knx_health` / `resume_knx_health`).
 
 ## Capability matrix (derived from xknx 4.1.1, not lab-verified)
 

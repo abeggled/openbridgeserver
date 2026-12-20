@@ -50,7 +50,8 @@ Admins sehen bei jeder Gruppenadresse einer KNX-Verknüpfung zusätzlich ihre **
   schonendste Variante. Ein Telegramm meldet sofort „Liefert Werte“; ausgewertet wird einmal
   pro Fenster, ein eigenes Intervall gibt es nicht. „Liefert keine Werte“ ist erst nach einem
   ganzen beobachteten Fenster möglich — nach dem Start oder einer Wiederverbindung meldet
-  „Jetzt prüfen“ bis dahin, wie lange es noch dauert.
+  „Jetzt prüfen“ bis dahin, wie lange es noch dauert. Es zählen nur Telegramme, die über
+  die prüfende Adapterinstanz ankommen.
 - *Aktiv lesen* — sendet ein `GroupValueRead`; ein Gerät mit gesetztem Lese-Flag antwortet.
   Die Antwort aktualisiert den Wert, löst aber weder Weiterleitung noch Logik aus.
 - *Erwarteter Absender* (optional) — leer zählt jedes Gerät; mit Adresse zählt nur dieses

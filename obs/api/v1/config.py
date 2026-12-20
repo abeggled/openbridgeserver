@@ -733,6 +733,14 @@ async def import_db(
         except Exception:
             logger.exception("Logic engine stop before DB restore failed — continuing restore anyway")
 
+        # KNX diagnostics (#1474): its loaded monitoring and check states belong to the replaced DB
+        try:
+            from obs.knx_health.service import suspend_knx_health
+
+            await suspend_knx_health()
+        except Exception:
+            logger.exception("KNX diagnostics stop before DB restore failed — continuing restore anyway")
+
         # Keep private transactions blocked until the replacement connection
         # and its in-memory registry snapshot are consistent again.
         async with db.exclusive_lifecycle() as lifecycle:
@@ -757,6 +765,14 @@ async def import_db(
             reg = get_registry()
             reg.forget()
             await reg.load_from_db()
+
+        # KNX-Diagnose aus der wiederhergestellten DB aufbauen, bevor die Adapter sie wieder nutzen
+        try:
+            from obs.knx_health.service import resume_knx_health
+
+            await resume_knx_health()
+        except Exception:
+            logger.exception("KNX diagnostics reload after DB restore failed")
 
         # Logic Engine neu starten
         try:

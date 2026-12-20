@@ -1508,6 +1508,8 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
         patch("obs.adapters.registry.get_all_instances", return_value={}),
         patch("obs.core.event_bus.get_event_bus", return_value=MagicMock()),
         patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
+        patch("obs.knx_health.service.suspend_knx_health", AsyncMock(side_effect=RuntimeError("knx stop failed"))) as suspend,
+        patch("obs.knx_health.service.resume_knx_health", AsyncMock(side_effect=RuntimeError("knx reload failed"))) as resume,
     ):
         result = await config_api.import_db(file=fake_file, _admin="admin", db=db)
 
@@ -1515,6 +1517,8 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
     assert result["adapters_restarted"] == 0
     logic_manager.stop.assert_awaited_once()
     logic_manager.start.assert_awaited_once()
+    suspend.assert_awaited_once()
+    resume.assert_awaited_once()
 
 
 # ===========================================================================

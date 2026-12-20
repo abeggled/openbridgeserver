@@ -45,7 +45,8 @@ can have it monitored:
   window. The gentlest option for functions that send cyclically (temperatures, meters). A
   telegram reports "Delivers values" at once; the watch is evaluated once per window, there is
   no own interval. "Delivers no values" needs one full observed window — after a start or a
-  reconnect "Check now" tells how long that still takes.
+  reconnect "Check now" tells how long that still takes. Only telegrams received through the checking
+  adapter instance count.
 - *Read actively* — sends a `GroupValueRead`; a device with the read flag set answers. The
   response updates the value but neither propagates nor triggers logic.
 - *Expected sender* (optional) — empty counts every device; with an address only that device

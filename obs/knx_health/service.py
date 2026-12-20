@@ -30,7 +30,7 @@ from typing import Any
 from obs.knx_health import store
 from obs.knx_health.bus_stats import BusAggregator, ThresholdState, evaluate_thresholds
 from obs.knx_health.capabilities import capability_matrix
-from obs.knx_health.checks import GroupReadWaiter, ga_passive_outcome, ga_read_outcome, pa_check
+from obs.knx_health.checks import GroupReadWaiter, discount_repeated_responses, ga_passive_outcome, ga_read_outcome, pa_check
 from obs.knx_health.models import (
     ActiveState,
     CheckOutcome,
@@ -63,7 +63,8 @@ TICK_S = 1.0
 FLUSH_INTERVAL_S = 30.0
 PRUNE_INTERVAL_S = 3600.0
 # A GroupValueResponse on a group address read by a check stays marked as a
-# diagnostic response this long after the check's timeout (adapter dispatch is async).
+# diagnostic response this long after the check ended (adapter dispatch is async),
+# unless OBS sends a regular read of the address meanwhile.
 DIAGNOSTIC_RESPONSE_GRACE_S = 2.0
 # Bound of the passive observation table held in memory per instance.
 MAX_OBSERVED_SOURCES = 4096
@@ -99,6 +100,8 @@ class InstanceDiagnostics:
         self.check_lock = asyncio.Lock()
         self.diag_telegrams: dict[int, Any] = {}
         self.diag_pa_pending: set[str] = set()
+        # Descriptor responses of a pending PA check that are no repetition (cEMI repeat flag).
+        self.pa_original_responses: Counter = Counter()
         self.ga_waiters: dict[str, list[GroupReadWaiter]] = {}
         self.diag_read_until: dict[str, float] = {}
 
@@ -128,6 +131,8 @@ class InstanceDiagnostics:
         if frame.repeated:
             self.evidence["repeated_frames"] += 1
         self.service.observe(self, frame, now)
+        if frame.apci == "DeviceDescriptorResponse" and not frame.repeated and frame.source in self.diag_pa_pending:
+            self.pa_original_responses[frame.source] += 1
         if frame.destination_group is not None:
             waiters = self.ga_waiters.get(frame.destination_group)
             if waiters:
@@ -186,6 +191,14 @@ class InstanceDiagnostics:
         self.diag_read_until.pop(group_address, None)
         return False
 
+    def regular_read_sent(self, group_address: str) -> None:
+        """OBS itself asked for ``group_address`` (a binding or periodic read).
+
+        From now on a response answers that read too, so it must propagate and
+        trigger as usual: the diagnostic marking of the address ends here.
+        """
+        self.diag_read_until.pop(group_address, None)
+
 
 class KnxHealthService:
     def __init__(self, db: Any, *, now: Callable[[], datetime] | None = None, rng: random.Random | None = None) -> None:
@@ -201,12 +214,14 @@ class KnxHealthService:
         self._monitoring: dict[Target, MonitoringConfig] = {}
         self._check_states: dict[Target, CheckState] = {}
         self._dirty_states: set[Target] = set()
-        # Passive watches: group address → last frame (time, instance, source); and
-        # (group address, expected source) → last frame of that source (time, instance).
+        # Group address → last frame on any instance (time, instance, source), for display.
+        self._ga_last_seen: dict[str, tuple[datetime, str, str]] = {}
+        # Passive watches are judged per instance: (instance, group address) → last frame;
+        # (instance, group address, expected source) → last frame of that source.
         self._watched_gas: set[str] = set()
         self._watched_ga_sources: set[tuple[str, str]] = set()
-        self._ga_last_seen: dict[str, tuple[datetime, str, str]] = {}
-        self._ga_source_last_seen: dict[tuple[str, str], tuple[datetime, str]] = {}
+        self._ga_instance_last_seen: dict[tuple[str, str], datetime] = {}
+        self._ga_source_last_seen: dict[tuple[str, str, str], datetime] = {}
         self._task: asyncio.Task | None = None
         self._check_tasks: set[asyncio.Task] = set()
         self._event_tasks: set[asyncio.Task] = set()
@@ -361,7 +376,8 @@ class KnxHealthService:
             if not instance_ids:
                 self._instances_by_pa.pop(key[1], None)
         self._ga_last_seen = {key: value for key, value in self._ga_last_seen.items() if value[1] != instance_id}
-        self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if value[1] != instance_id}
+        self._ga_instance_last_seen = {key: value for key, value in self._ga_instance_last_seen.items() if key[0] != instance_id}
+        self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if key[0] != instance_id}
 
     def forget_all(self) -> None:
         """Factory reset: drop every in-memory state (the tables were emptied by the caller)."""
@@ -375,6 +391,7 @@ class KnxHealthService:
         self._check_states.clear()
         self._dirty_states.clear()
         self._ga_last_seen.clear()
+        self._ga_instance_last_seen.clear()
         self._rebuild_watched()
 
     # ------------------------------------------------------------------
@@ -411,12 +428,13 @@ class KnxHealthService:
             # Every group address, watched or not (bounded: the 16-bit address space), so a
             # new watch knows the last telegram at once and the overview can show it.
             self._ga_last_seen[ga] = (now, diag.instance_id, frame.source)
+            self._ga_instance_last_seen[(diag.instance_id, ga)] = now
             if ga in self._watched_gas:
                 if (ga, frame.source) in self._watched_ga_sources:
-                    self._ga_source_last_seen[(ga, frame.source)] = (now, diag.instance_id)
-                self._wake_passive(ga, frame.source, now)
+                    self._ga_source_last_seen[(diag.instance_id, ga, frame.source)] = now
+                self._wake_passive(ga, frame.source, diag.instance_id, now)
 
-    def _wake_passive(self, group_address: str, source: str, now: datetime) -> None:
+    def _wake_passive(self, group_address: str, source: str, instance_id: str, now: datetime) -> None:
         """A telegram on a watched address settles a watch that is not yet known good at once.
 
         Without this, a watch that failed would stay failed until its next
@@ -425,7 +443,7 @@ class KnxHealthService:
         target = (GROUP_ADDRESS, group_address)
         config = self._monitoring[target]
         expected = getattr(config, "expected_source", None)
-        if not config.active or (expected and expected != source):
+        if not config.active or (expected and expected != source) or config.adapter_instance_id not in (None, instance_id):
             return
         state = self._check_states.setdefault(target, CheckState())
         if state.state is not ActiveState.REACHABLE:
@@ -572,7 +590,7 @@ class KnxHealthService:
         ]
         self._watched_gas = {address for address, _ in passive}
         self._watched_ga_sources = {(address, config.expected_source) for address, config in passive if config.expected_source}
-        self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if key in self._watched_ga_sources}
+        self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if key[1:] in self._watched_ga_sources}
 
     def resolve_instance(self, target: Target, config: MonitoringConfig) -> InstanceDiagnostics | None:
         """Instance a target is checked through.
@@ -638,22 +656,33 @@ class KnxHealthService:
             task.add_done_callback(self._check_tasks.discard)
 
     async def _run_scheduled(self, target: Target, config: MonitoringConfig, diag: InstanceDiagnostics) -> None:
+        started_with = self._monitoring.get(target)
         try:
             outcome = await self._execute(target, config.method, config, diag)
         except Exception as exc:
             logger.exception("KNX diagnostics: check of %s %s failed", *target)
             outcome = CheckOutcome(kind=OutcomeKind.BLOCKED, method=config.method, code="internalError", params={"error": str(exc)})
-        self._apply(target, config, outcome, self.now(), diag.instance_id)
+        if self._monitoring.get(target) is started_with:
+            self._apply(target, config, outcome, self.now(), diag.instance_id)
 
     def _passive_outcome(self, group_address: str, config: MonitoringConfig, diag: InstanceDiagnostics, now: datetime) -> CheckOutcome:
+        """Judge a passive watch by what the instance it runs through has seen.
+
+        A telegram within the window settles it at once. Silence is only a
+        finding after one full window of observation on the current
+        connection: a telegram from before a reconnect proves nothing about the
+        gap, so until then the outcome is ``windowNotElapsed`` (blocked).
+        """
         expected = getattr(config, "expected_source", None)
-        # Both tables hold (time, instance, ...): with an expectation only that sender counts.
-        seen: tuple[Any, ...] | None = self._ga_source_last_seen.get((group_address, expected)) if expected else self._ga_last_seen.get(group_address)
-        last_seen = seen[0] if seen is not None and (not config.adapter_instance_id or seen[1] == diag.instance_id) else None
+        last_seen = (
+            self._ga_source_last_seen.get((diag.instance_id, group_address, expected))
+            if expected
+            else self._ga_instance_last_seen.get((diag.instance_id, group_address))
+        )
         window_s = int(getattr(config, "passive_window_s", None) or 0)
+        seen_in_window = last_seen is not None and (now - last_seen).total_seconds() <= window_s
         observed_s = (now - diag.observing_since).total_seconds() if diag.observing_since is not None else 0.0
-        if last_seen is None and observed_s < window_s:
-            # Silence is only a finding after one full window of observation.
+        if not seen_in_window and observed_s < window_s:
             return CheckOutcome(
                 kind=OutcomeKind.BLOCKED,
                 method=MonitoringMethod.GA_PASSIVE,
@@ -726,12 +755,15 @@ class KnxHealthService:
         if refusal is not None:
             return CheckOutcome(kind=OutcomeKind.BLOCKED, method=method, code=refusal, params=params), self.check_state_out(target)
         assert diag is not None
+        started_with = self._monitoring.get(target)
         if method is MonitoringMethod.GA_PASSIVE:
             outcome = self._passive_outcome(target[1], config, diag, now)
         else:
             diag.rate_limiter.note(now)
             outcome = await self._execute(target, method, config, diag)
-        if outcome.code not in _PRECHECK_CODES:
+        # A result is only taken over while it still answers the current configuration:
+        # monitoring changed or removed during the wait asks another question.
+        if outcome.code not in _PRECHECK_CODES and self._monitoring.get(target) is started_with:
             self._apply(target, config, outcome, self.now(), diag.instance_id)
         return outcome, self.check_state_out(target)
 
@@ -742,10 +774,14 @@ class KnxHealthService:
             address = target[1]
             if method is MonitoringMethod.PA_CHECK:
                 diag.diag_pa_pending.add(address)
+                diag.pa_original_responses.pop(address, None)
                 try:
-                    return await pa_check(diag.xknx, address, config.timeout_s)
+                    outcome = await pa_check(diag.xknx, address, config.timeout_s)
                 finally:
                     diag.diag_pa_pending.discard(address)
+                originals = diag.pa_original_responses.pop(address, 0)
+                # Only the observer sees the repeat flag; without it every response counts.
+                return discount_repeated_responses(outcome, originals) if diag.observer_installed else outcome
             return await self._ga_read(address, config, diag)
 
     async def _ga_read(self, ga: str, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
@@ -772,6 +808,10 @@ class KnxHealthService:
                 diag.ga_waiters.pop(ga, None)
             if diag.diag_telegrams.get(id(telegram)) is telegram:
                 diag.diag_telegrams.pop(id(telegram), None)
+            # The check is over: only responses already on their way to the adapter stay marked.
+            until = diag.diag_read_until.get(ga)
+            if until is not None:
+                diag.diag_read_until[ga] = min(until, time.monotonic() + DIAGNOSTIC_RESPONSE_GRACE_S)
         return ga_read_outcome(waiter, config.timeout_s)
 
     # ------------------------------------------------------------------
@@ -871,6 +911,19 @@ def forget_all_knx_health() -> None:
     """Factory reset: drop every in-memory diagnostics state, if the service runs."""
     if _service is not None:
         _service.forget_all()
+
+
+async def suspend_knx_health() -> None:
+    """Before a database restore: stop the service and persist what is pending."""
+    if _service is not None:
+        await _service.stop()
+
+
+async def resume_knx_health() -> None:
+    """After a database restore: rebuild every state from the restored database and start again."""
+    if _service is not None:
+        _service.forget_all()
+        await _service.start()
 
 
 def reset_knx_health() -> None:
