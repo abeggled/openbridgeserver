@@ -20,9 +20,10 @@ from obs.knx_health.bus_stats import Bucket
 from obs.knx_health.models import (
     ActiveState,
     CheckOutcome,
+    DeviceMonitoringConfig,
     DiagnosticEventOut,
+    GroupAddressMonitoringConfig,
     InstanceSettings,
-    MonitoringConfig,
     MonitoringMethod,
     OutcomeKind,
 )
@@ -39,6 +40,10 @@ from obs.knx_health.service import (
 )
 
 T0 = datetime(2026, 12, 20, 12, 0, 30, tzinfo=UTC)
+D = DeviceMonitoringConfig
+G = GroupAddressMonitoringConfig
+PA5 = ("pa", "1.1.5")
+GA3 = ("ga", "1/2/3")
 
 
 class Clock:
@@ -302,34 +307,61 @@ async def test_stale_after(service):
     assert service.stale_after_s("1.1.5") == 86400  # ambiguous, not seen
     diag.on_frame_in(frame("1.1.5"))
     assert service.stale_after_s("1.1.5") == 600  # seen through A
-    await service.set_monitoring("1.1.5", MonitoringConfig(stale_after_s=120))
+    await service.set_monitoring("1.1.5", D(stale_after_s=120))
     assert service.stale_after_s("1.1.5") == 120
 
 
-async def test_set_monitoring_resets_the_series_only_for_a_new_target(service, db):
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True))
-    state = service._check_states["1.1.5"]
+async def test_set_monitoring_resets_the_series_only_for_a_new_method(service, db):
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True))
+    state = service._check_states[PA5]
     state.consecutive_ok = 4
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True, interval_s=900))
-    assert service._check_states["1.1.5"] is state and state.consecutive_ok == 4
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="ga_passive", enabled=True, group_address="1/2/3", passive_window_s=600))
-    assert service._check_states["1.1.5"].consecutive_ok == 0
-    assert service._watched_pairs == {("1.1.5", "1/2/3")}
-    service._check_states.pop("1.1.5")
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="ga_passive", enabled=True, group_address="1/2/3", passive_window_s=900))
-    assert "1.1.5" in service._check_states
-    assert (await store.load_monitoring(db))["1.1.5"].passive_window_s == 900
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True, interval_s=900))
+    assert service._check_states[PA5] is state and state.consecutive_ok == 4
+    await service.set_monitoring("1.1.5", D(method="none"))
+    assert service._check_states[PA5].consecutive_ok == 0
+    service._check_states.pop(PA5)
+    await service.set_monitoring("1.1.5", D(stale_after_s=900))
+    assert PA5 in service._check_states
+    assert (await store.load_monitoring(db))[PA5].stale_after_s == 900
     assert service.monitoring_for("9.9.9").method is MonitoringMethod.NONE
+
+
+async def test_set_ga_monitoring_watches_resets_and_removes(service, db):
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600, expected_source="1.1.5"))
+    assert service._watched_gas == {"1/2/3"} and service._watched_ga_sources == {("1/2/3", "1.1.5")}
+    state = service._check_states[GA3]
+    state.consecutive_ok = 3
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600, expected_source="1.1.5", fail_threshold=5))
+    assert service._check_states[GA3] is state  # same question: the series goes on
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=900, expected_source="1.1.5"))
+    assert service._check_states[GA3].consecutive_ok == 0  # another window
+    service._check_states[GA3].consecutive_ok = 3
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=900))
+    assert service._check_states[GA3].consecutive_ok == 0 and service._watched_ga_sources == set()  # another expectation
+    service._check_states[GA3].consecutive_ok = 2
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", enabled=True))
+    assert service._check_states[GA3].consecutive_ok == 0 and service._watched_gas == set()  # another method
+    loaded = await store.load_monitoring(db)
+    assert loaded[GA3].method is MonitoringMethod.GA_READ and loaded[GA3].expected_source is None
+    assert service.monitored_group_addresses() == ["1/2/3"]
+    await service.flush()
+    assert GA3 in await store.load_check_states(db)
+    await service.set_ga_monitoring("1/2/3", G())  # switched off: removed
+    assert service.monitored_group_addresses() == [] and GA3 not in service._check_states
+    assert GA3 not in await store.load_monitoring(db) and GA3 not in await store.load_check_states(db)
+    assert service.ga_monitoring_for("1/2/3").method is MonitoringMethod.NONE
+    await service.set_ga_monitoring("1/2/4", G(method="ga_read"))  # configured but disabled: kept
+    assert service.monitored_group_addresses() == ["1/2/4"]
 
 
 async def test_instance_settings_and_maintenance(service, db, clock):
     await service.set_instance_settings(INSTANCE_B, InstanceSettings(maintenance=True))  # no diagnostics attached
     diag, _, _ = attach(service)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True))
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True))
     await service.set_instance_settings(INSTANCE_A, InstanceSettings(max_checks_per_minute=2, maintenance=True))
     assert diag.rate_limiter.max_per_minute == 2
     await service.set_instance_settings(INSTANCE_A, InstanceSettings(max_checks_per_minute=2, maintenance=False))
-    assert service._check_states["1.1.5"].next_check_at is not None
+    assert service._check_states[PA5].next_check_at is not None
     await service.set_instance_settings(INSTANCE_A, InstanceSettings(max_checks_per_minute=3))
     await drain(service)
     kinds = sorted(event.kind for event in await store.list_events(db))
@@ -338,18 +370,27 @@ async def test_instance_settings_and_maintenance(service, db, clock):
 
 
 async def test_resolve_instance(service):
-    config = MonitoringConfig()
-    assert service.resolve_instance("1.1.5", config) is None
+    config = D()
+    assert service.resolve_instance(PA5, config) is None
     diag_a, _, _ = attach(service, INSTANCE_A)
-    assert service.resolve_instance("1.1.5", config) is diag_a
+    assert service.resolve_instance(PA5, config) is diag_a
     diag_b, _, _ = attach(service, INSTANCE_B)
-    assert service.resolve_instance("1.1.5", config) is None
+    assert service.resolve_instance(PA5, config) is None
     diag_b.on_frame_in(frame("1.1.5"))
-    assert service.resolve_instance("1.1.5", config) is diag_b
-    assert service.resolve_instance("1.1.5", MonitoringConfig(adapter_instance_id=INSTANCE_A)) is diag_a
+    assert service.resolve_instance(PA5, config) is diag_b
+    assert service.resolve_instance(PA5, D(adapter_instance_id=INSTANCE_A)) is diag_a
     service.detach(INSTANCE_A)
-    assert service.resolve_instance("1.1.5", MonitoringConfig(adapter_instance_id=INSTANCE_A)) is None
-    assert service.resolve_instance("1.1.5", MonitoringConfig(adapter_instance_id="nope")) is None
+    assert service.resolve_instance(PA5, D(adapter_instance_id=INSTANCE_A)) is None
+    assert service.resolve_instance(PA5, D(adapter_instance_id="nope")) is None
+
+
+async def test_resolve_instance_of_a_group_address(service):
+    attach(service, INSTANCE_A)
+    diag_b, _, _ = attach(service, INSTANCE_B)
+    assert service.resolve_instance(GA3, G()) is None  # two instances, no expected sender
+    diag_b.on_frame_in(frame("1.1.5"))
+    assert service.resolve_instance(GA3, G(expected_source="1.1.5")) is diag_b
+    assert service.resolve_instance(GA3, G(expected_source="1.1.9")) is None
 
 
 # ---------------------------------------------------------------------------
@@ -359,14 +400,14 @@ async def test_resolve_instance(service):
 
 async def test_scheduler_waits_for_the_startup_delay_and_respects_the_rate_limit(service, clock):
     _diag, _, xknx = attach(service, responses=[["1.1.5"], [], ["1.1.6"], []])
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True))
-    await service.set_monitoring("1.1.6", MonitoringConfig(method="pa_check", enabled=True))
-    await service.set_monitoring("1.1.7", MonitoringConfig(method="pa_check", enabled=False))
-    await service.set_monitoring("1.1.8", MonitoringConfig())
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True))
+    await service.set_monitoring("1.1.6", D(method="pa_check", enabled=True))
+    await service.set_monitoring("1.1.7", D(method="pa_check", enabled=False))
+    await service.set_monitoring("1.1.8", D())
     service.schedule_checks(clock())  # not connected yet: no ready_at
-    assert service._check_states["1.1.5"].next_check_at is None
+    assert service._check_states[PA5].next_check_at is None
     service.on_connection_state(INSTANCE_A, True)
-    first_due = service._check_states["1.1.5"].next_check_at
+    first_due = service._check_states[PA5].next_check_at
     assert first_due >= T0 + timedelta(seconds=120)
     service.schedule_checks(clock())
     assert xknx.management.calls == 0
@@ -379,23 +420,23 @@ async def test_scheduler_waits_for_the_startup_delay_and_respects_the_rate_limit
     service.schedule_checks(clock())
     await drain(service)
     assert xknx.management.calls == 2
-    assert service._check_states["1.1.5"].state is ActiveState.REACHABLE
-    assert service._check_states["1.1.6"].state is ActiveState.REACHABLE
-    assert service._check_states["1.1.5"].next_check_at >= clock() + timedelta(seconds=3600 - 11)
+    assert service._check_states[PA5].state is ActiveState.REACHABLE
+    assert service._check_states[("pa", "1.1.6")].state is ActiveState.REACHABLE
+    assert service._check_states[PA5].next_check_at >= clock() + timedelta(seconds=3600 - 11)
 
 
 async def test_scheduler_first_due_and_skips(service, clock):
     diag, adapter, xknx = attach(service)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True))
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True))
     service.on_connection_state(INSTANCE_A, True)
-    service._check_states["1.1.5"].next_check_at = None
+    service._check_states[PA5].next_check_at = None
     service.schedule_checks(clock())  # first due computed, nothing started
-    assert service._check_states["1.1.5"].next_check_at is not None and xknx.management.calls == 0
-    service._check_states["1.1.5"].next_check_at = clock()
+    assert service._check_states[PA5].next_check_at is not None and xknx.management.calls == 0
+    service._check_states[PA5].next_check_at = clock()
     service.schedule_checks(clock())  # inside the startup delay
     assert xknx.management.calls == 0
     clock.advance(seconds=300)
-    service._check_states["1.1.5"].next_check_at = clock()
+    service._check_states[PA5].next_check_at = clock()
     await diag.check_lock.acquire()
     service.schedule_checks(clock())  # a check is running
     diag.check_lock.release()
@@ -405,7 +446,7 @@ async def test_scheduler_first_due_and_skips(service, clock):
     service.schedule_checks(clock())
     await service.set_instance_settings(INSTANCE_A, InstanceSettings())
     adapter.connected = False
-    service._check_states["1.1.5"].next_check_at = clock()
+    service._check_states[PA5].next_check_at = clock()
     clock.advance(seconds=300)
     service.schedule_checks(clock())
     await drain(service)
@@ -414,31 +455,90 @@ async def test_scheduler_first_due_and_skips(service, clock):
 
 async def test_passive_watch_is_evaluated_without_bus_traffic(service, clock, db):
     diag, _, xknx = attach(service)
-    config = MonitoringConfig(method="ga_passive", enabled=True, group_address="1/2/3", passive_window_s=600, fail_threshold=1)
-    await service.set_monitoring("1.1.5", config)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600, fail_threshold=1))
     service.on_connection_state(INSTANCE_A, True)
     clock.advance(seconds=120 + 600 + 61)
-    diag.on_frame_in(frame("1.1.5", "1/2/3"))
+    diag.on_frame_in(frame("1.1.9", "1/2/3"))  # any sender keeps the address alive
+    assert service.ga_last_seen("1/2/3") == (clock().isoformat(), "1.1.9")
     service.schedule_checks(clock())
-    assert service._check_states["1.1.5"].state is ActiveState.REACHABLE
+    assert service._check_states[GA3].state is ActiveState.REACHABLE
     clock.advance(seconds=4000)
     service.schedule_checks(clock())
-    assert service._check_states["1.1.5"].state is ActiveState.UNREACHABLE
-    assert service._check_states["1.1.5"].last_error_code == "notSeenInWindow"
+    assert service._check_states[GA3].state is ActiveState.UNREACHABLE
+    assert service._check_states[GA3].last_error_code == "notSeenInWindow"
     assert xknx.management.calls == 0 and xknx.telegrams.empty()
     await drain(service)
-    events = await store.list_events(db, individual_addresses={"1.1.5"}, include_instance_events=False)
-    assert events[0].kind == "device_unreachable" and events[0].group_address == "1/2/3"
+    events = await store.list_events(db, group_address="1/2/3")
+    assert events[0].kind == "ga_unreachable" and events[0].individual_address is None
+    assert events[0].adapter_instance_id == INSTANCE_A  # listed with the instance it was checked through
+    assert service.ga_last_seen("4/5/6") is None
+
+
+async def test_passive_watch_with_an_expected_sender(service, clock):
+    diag, _, _ = attach(service)
+    diag.observing_since = clock() - timedelta(hours=1)
+    config = G(method="ga_passive", passive_window_s=600, expected_source="1.1.5")
+    await service.set_ga_monitoring("1/2/3", config)
+    diag.on_frame_in(frame("1.1.9", "1/2/3"))
+    assert service._passive_outcome("1/2/3", config, diag, clock()).code == "notSeenInWindow"
+    diag.on_frame_in(frame("1.1.5", "1/2/3"))
+    assert service._passive_outcome("1/2/3", config, diag, clock()).code == "ok"
 
 
 async def test_passive_watch_bound_to_another_instance(service, clock):
     diag_a, _, _ = attach(service, INSTANCE_A)
-    attach(service, INSTANCE_B)
-    config = MonitoringConfig(method="ga_passive", group_address="1/2/3", passive_window_s=600, adapter_instance_id=INSTANCE_B)
-    await service.set_monitoring("1.1.5", config)
+    diag_b, _, _ = attach(service, INSTANCE_B)
+    diag_b.observing_since = clock() - timedelta(hours=1)
+    config = G(method="ga_passive", passive_window_s=600, adapter_instance_id=INSTANCE_B)
+    await service.set_ga_monitoring("1/2/3", config)
     diag_a.on_frame_in(frame("1.1.5", "1/2/3"))
-    outcome = service._passive_outcome("1.1.5", config, service.instance(INSTANCE_B), clock())
+    outcome = service._passive_outcome("1/2/3", config, service.instance(INSTANCE_B), clock())
     assert outcome.code == "notSeenInWindow"
+    config_a = G(method="ga_passive", passive_window_s=600, adapter_instance_id=INSTANCE_A)
+    assert service._passive_outcome("1/2/3", config_a, diag_a, clock()).code == "ok"
+
+
+async def test_silence_is_only_a_finding_after_one_observed_window(service, clock, db):
+    diag, _, _ = attach(service)
+    config = G(method="ga_passive", enabled=True, passive_window_s=600)
+    await service.set_ga_monitoring("1/2/3", config)
+    outcome = service._passive_outcome("1/2/3", config, diag, clock())  # never connected
+    assert outcome.kind is OutcomeKind.BLOCKED and outcome.code == "windowNotElapsed" and outcome.params["remaining_s"] == 600
+    service.on_connection_state(INSTANCE_A, True)
+    assert diag.observing_since == clock()
+    clock.advance(seconds=200)
+    outcome, check = await service.check_ga_now("1/2/3")
+    assert outcome.code == "windowNotElapsed" and outcome.params["remaining_s"] == 400
+    assert check.consecutive_fail == 0  # blocked: no failure of the address
+    clock.advance(seconds=400)
+    assert service._passive_outcome("1/2/3", config, diag, clock()).code == "notSeenInWindow"
+    service.on_connection_state(INSTANCE_A, False)
+    assert diag.observing_since is None
+
+
+async def test_a_telegram_wakes_a_watch_that_is_not_known_good(service, clock):
+    diag, _, _ = attach(service)
+    service.on_connection_state(INSTANCE_A, True)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", enabled=True, passive_window_s=600, expected_source="1.1.5"))
+    await service.set_ga_monitoring("1/2/4", G(method="ga_passive", enabled=False, passive_window_s=600))
+    state = service._check_states[GA3]
+    state.state, state.next_check_at = ActiveState.SUSPECT, clock() + timedelta(hours=1)
+    diag.on_frame_in(frame("1.1.9", "1/2/3"))  # not the expected sender
+    assert state.next_check_at == clock() + timedelta(hours=1)
+    diag.on_frame_in(frame("1.1.5", "1/2/3"))
+    assert state.next_check_at == clock()
+    clock.advance(seconds=200)  # past the startup delay
+    service.schedule_checks(clock())
+    assert state.state is ActiveState.REACHABLE and state.next_check_at >= clock() + timedelta(seconds=600)
+    due = state.next_check_at
+    diag.on_frame_in(frame("1.1.5", "1/2/3"))  # known good: no extra evaluation
+    assert state.next_check_at == due
+    paused = service._check_states[("ga", "1/2/4")]
+    paused.next_check_at = None
+    diag.on_frame_in(frame("1.1.5", "1/2/4"))  # a paused watch is not woken
+    assert paused.next_check_at is None
+    diag.on_frame_in(frame("1.1.9", "7/7/7"))  # unwatched addresses are remembered too
+    assert service.ga_last_seen("7/7/7") == (clock().isoformat(), "1.1.9")
 
 
 async def test_scheduled_check_failure_is_blocked(service, monkeypatch):
@@ -448,9 +548,9 @@ async def test_scheduled_check_failure_is_blocked(service, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(service, "_execute", broken)
-    config = MonitoringConfig(method="pa_check", enabled=True)
-    await service._run_scheduled("1.1.5", config, diag)
-    state = service._check_states["1.1.5"]
+    config = D(method="pa_check", enabled=True)
+    await service._run_scheduled(PA5, config, diag)
+    state = service._check_states[PA5]
     assert state.state is ActiveState.BLOCKED and state.last_error_code == "internalError"
 
 
@@ -460,12 +560,8 @@ async def test_scheduled_check_failure_is_blocked(service, monkeypatch):
 
 
 async def test_check_now_refusals_do_not_touch_the_state(service):
-    outcome, check = await service.check_now("1.1.5", MonitoringMethod.NONE)
-    assert outcome.code == "methodNone" and check.state is ActiveState.UNKNOWN
-    outcome, _ = await service.check_now("1.1.5", MonitoringMethod.GA_READ)
-    assert outcome.code == "noGroupAddress"
-    outcome, _ = await service.check_now("1.1.5")
-    assert outcome.code == "noInstance" and outcome.kind is OutcomeKind.BLOCKED
+    outcome, check = await service.check_now("1.1.5")
+    assert outcome.code == "noInstance" and outcome.kind is OutcomeKind.BLOCKED and check.state is ActiveState.UNKNOWN
     diag, adapter, _ = attach(service)
     await service.set_instance_settings(INSTANCE_A, InstanceSettings(maintenance=True))
     assert (await service.check_now("1.1.5"))[0].code == "maintenance"
@@ -489,15 +585,23 @@ async def test_check_now_pa_check_updates_the_state(service, db):
     await drain(service)
     events = await store.list_events(db)
     assert [e.kind for e in events] == ["device_state_changed", "address_conflict"]
+    assert {e.adapter_instance_id for e in events} == {INSTANCE_A}
     assert events[1].params == {"responses": 2}
 
 
-async def test_check_now_uses_the_configured_method(service, clock):
+async def test_check_ga_now_uses_the_configured_method(service, clock):
     diag, _, _ = attach(service)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="ga_passive", group_address="1/2/3", passive_window_s=600))
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", passive_window_s=600))
     diag.on_frame_in(frame("1.1.5", "1/2/3"))
-    outcome, check = await service.check_now("1.1.5")
+    outcome, check = await service.check_ga_now("1/2/3")
     assert outcome.method is MonitoringMethod.GA_PASSIVE and check.state is ActiveState.REACHABLE
+
+
+async def test_check_now_of_a_device_is_always_a_pa_check(service):
+    attach(service, responses=[["1.1.5"], []])
+    await service.set_monitoring("1.1.5", D(method="none"))
+    outcome, _ = await service.check_now("1.1.5")
+    assert outcome.method is MonitoringMethod.PA_CHECK and outcome.code == "ok"
 
 
 async def test_execute_while_disconnected_is_not_applied(service):
@@ -509,8 +613,7 @@ async def test_execute_while_disconnected_is_not_applied(service):
 
 async def test_group_read_check(service, monkeypatch):
     diag, _, xknx = attach(service)
-    config = MonitoringConfig(method="ga_read", group_address="1/2/3", timeout_s=1.0)
-    await service.set_monitoring("1.1.5", config)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0, expected_source="1.1.5"))
 
     async def answer():
         telegram = await xknx.telegrams.get()
@@ -520,7 +623,7 @@ async def test_group_read_check(service, monkeypatch):
         diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
 
     responder = asyncio.ensure_future(answer())
-    outcome, check = await service.check_now("1.1.5")
+    outcome, check = await service.check_ga_now("1/2/3")
     await responder
     assert outcome.kind is OutcomeKind.SUCCESS and [r.individual_address for r in outcome.responders] == ["1.1.9", "1.1.5"]
     assert check.state is ActiveState.REACHABLE
@@ -528,9 +631,23 @@ async def test_group_read_check(service, monkeypatch):
     assert diag.diagnostic_response_window("1/2/3") is True
 
 
+async def test_group_read_without_expectation_takes_any_answer(service):
+    diag, _, xknx = attach(service)
+
+    async def answer():
+        await xknx.telegrams.get()
+        diag.on_frame_in(frame("1.1.9", "1/2/3", apci="GroupValueResponse"))
+
+    responder = asyncio.ensure_future(answer())
+    outcome, check = await service.check_ga_now("1/2/3")  # not configured: a read
+    await responder
+    assert outcome.method is MonitoringMethod.GA_READ and outcome.code == "ok"
+    assert [r.individual_address for r in outcome.responders] == ["1.1.9"] and check.state is ActiveState.REACHABLE
+
+
 async def test_group_read_check_on_a_secure_address_times_out_blocked(service):
     diag, _, xknx = attach(service)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="ga_read", group_address="1/2/3", timeout_s=1.0))
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0))
     other = GroupReadWaiterHolder()
 
     async def answer():
@@ -539,7 +656,7 @@ async def test_group_read_check_on_a_secure_address_times_out_blocked(service):
         diag.on_frame_in(frame("1.1.5", "1/2/3", apci="SecureAPDU", secure=True))
 
     responder = asyncio.ensure_future(answer())
-    outcome, check = await service.check_now("1.1.5")
+    outcome, check = await service.check_ga_now("1/2/3")
     await responder
     assert outcome.code == "dataSecure" and check.state is ActiveState.BLOCKED
     # A second waiter on the same address stays registered.
@@ -555,14 +672,14 @@ class GroupReadWaiterHolder:
 
 async def test_group_read_send_failure_cleans_up(service):
     diag, _, xknx = attach(service)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="ga_read", group_address="1/2/3", timeout_s=1.0))
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0))
 
     async def broken_put(telegram):
         raise RuntimeError("queue closed")
 
     xknx.telegrams.put = broken_put
     with pytest.raises(RuntimeError):
-        await service.check_now("1.1.5")
+        await service.check_ga_now("1/2/3")
     assert diag.ga_waiters == {} and diag.diag_telegrams == {}
 
 
@@ -572,12 +689,12 @@ async def test_group_read_send_failure_cleans_up(service):
 
 
 async def test_alarm_and_recovery_events(service, db, clock):
-    config = MonitoringConfig(method="pa_check", enabled=True, fail_threshold=2, recover_threshold=1)
+    config = D(method="pa_check", enabled=True, fail_threshold=2, recover_threshold=1)
     fail = CheckOutcome(kind=OutcomeKind.FAILURE, method=MonitoringMethod.PA_CHECK, code="noResponse")
     ok = CheckOutcome(kind=OutcomeKind.SUCCESS, method=MonitoringMethod.PA_CHECK, code="ok")
     blocked = CheckOutcome(kind=OutcomeKind.BLOCKED, method=MonitoringMethod.PA_CHECK, code="busy")
     for outcome in (ok, fail, fail, ok, blocked, ok):
-        service._apply("1.1.5", config, outcome, clock())
+        service._apply(PA5, config, outcome, clock())
     await drain(service)
     events = list(reversed(await store.list_events(db)))
     assert [(e.kind, e.severity) for e in events] == [
@@ -590,6 +707,18 @@ async def test_alarm_and_recovery_events(service, db, clock):
     ]
     assert events[2].params == {"method": "pa_check", "cause": "noResponse", "failures": 2}
     assert events[2].group_address is None
+
+
+async def test_group_address_alarm_events_carry_the_group_address(service, db, clock):
+    config = G(method="ga_read", enabled=True, fail_threshold=1, recover_threshold=1)
+    fail = CheckOutcome(kind=OutcomeKind.FAILURE, method=MonitoringMethod.GA_READ, code="noResponse")
+    ok = CheckOutcome(kind=OutcomeKind.SUCCESS, method=MonitoringMethod.GA_READ, code="ok")
+    for outcome in (fail, ok, ok):
+        service._apply(GA3, config, outcome, clock())
+    await drain(service)
+    events = list(reversed(await store.list_events(db, group_address="1/2/3")))
+    assert [e.kind for e in events] == ["ga_unreachable", "ga_recovered"]
+    assert all(e.individual_address is None for e in events)
 
 
 async def test_tick_rolls_buckets_evaluates_thresholds_flushes_and_prunes(service, db, clock, monkeypatch):
@@ -653,9 +782,10 @@ async def test_event_store_failure_is_logged(service, monkeypatch):
 async def test_persistence_round_trip(service, db, clock):
     diag, _, _ = attach(service)
     diag.on_frame_in(frame("1.1.5", "1/2/3", secure=True))
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True))
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True))
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", passive_window_s=600, expected_source="1.1.5"))
     service._apply(
-        "1.1.5",
+        PA5,
         service.monitoring_for("1.1.5"),
         CheckOutcome(kind=OutcomeKind.FAILURE, method=MonitoringMethod.PA_CHECK, code="noResponse", params={"timeout_s": 3}),
         clock(),
@@ -667,10 +797,12 @@ async def test_persistence_round_trip(service, db, clock):
     assert fresh.attach(make_adapter(INSTANCE_A), make_xknx(), "tunneling").observed_sources == 1
     observation = fresh.observations_for("1.1.5")[0]
     assert observation.last_data_secure is True and observation.last_group_address == "1/2/3"
-    state = fresh._check_states["1.1.5"]
+    state = fresh._check_states[PA5]
     assert state.state is ActiveState.SUSPECT and state.last_error_params == {"timeout_s": 3}
     assert state.next_check_at is None  # restarts after the startup delay, no catch-up
     assert fresh.monitoring_for("1.1.5").method is MonitoringMethod.PA_CHECK
+    assert fresh.ga_monitoring_for("1/2/3").expected_source == "1.1.5"
+    assert fresh._watched_ga_sources == {("1/2/3", "1.1.5")}
 
 
 async def test_loop_survives_a_failing_tick(service, monkeypatch):
@@ -694,18 +826,19 @@ async def test_loop_survives_a_failing_tick(service, monkeypatch):
 async def test_forget_instance_and_all(service, db):
     diag_a, _, _ = attach(service, INSTANCE_A)
     diag_b, _, _ = attach(service, INSTANCE_B)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="ga_passive", group_address="1/2/3", passive_window_s=600))
+    await service.set_ga_monitoring("1/2/3", G(method="ga_passive", passive_window_s=600, expected_source="1.1.5"))
+    await service.set_ga_monitoring("1/2/4", G(method="ga_passive", passive_window_s=600))
     diag_a.on_frame_in(frame("1.1.5", "1/2/3"))
     diag_b.on_frame_in(frame("1.1.6", "1/2/4"))
     diag_b.on_frame_in(frame("1.1.7", "1/2/4"))
-    diag_a.on_frame_in(frame("1.1.7", "1/2/4"))
+    diag_a.on_frame_in(frame("1.1.7", "1/2/5"))
     service.forget_instance(INSTANCE_A)
     assert service.instance(INSTANCE_A) is None and service.observed_addresses() == {"1.1.6", "1.1.7"}
     assert [o.adapter_instance_id for o in service.observations_for("1.1.7")] == [INSTANCE_B]
-    assert service._pair_last_seen == {}
+    assert set(service._ga_last_seen) == {"1/2/4"} and service._ga_source_last_seen == {}
     service.forget_all()
     assert service.instances() == [] and service.observed_addresses() == set()
-    assert service.monitoring_for("1.1.5").method is MonitoringMethod.NONE
+    assert service.ga_monitoring_for("1/2/3").method is MonitoringMethod.NONE and service._watched_gas == set()
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +883,13 @@ async def test_store_event_filters_and_retention(db, monkeypatch):
     await store.insert_event(db, _event(T0, instance=INSTANCE_A, kind="connection_lost"))
     await store.insert_event(db, _event(T0, pa="1.1.6", instance=INSTANCE_B))
     assert len(await store.list_events(db)) == 4
+    ga_event = DiagnosticEventOut(id=0, ts=T0.isoformat(), kind="ga_unreachable", severity="error", group_address="1/2/3", code="ga")
+    ga_id = await store.insert_event(db, ga_event)
+    # A group address event is no instance event of a device's list.
+    assert all(e.id != ga_id for e in await store.list_events(db, individual_addresses={"1.1.5"}))
+    assert [e.id for e in await store.list_events(db, group_address="1/2/3")] == [ga_id]
+    await db.execute("DELETE FROM knx_diagnostic_events WHERE id = ?", (ga_id,))
+    await db.commit()
     assert len(await store.list_events(db, adapter_instance_id=INSTANCE_A)) == 2
     assert {e.kind for e in await store.list_events(db, individual_addresses={"1.1.5"})} == {"k", "device_unreachable", "connection_lost"}
     assert len(await store.list_events(db, individual_addresses={"1.1.5"}, include_instance_events=False)) == 2
@@ -765,18 +905,21 @@ async def test_store_event_filters_and_retention(db, monkeypatch):
 
 
 async def test_store_check_state_round_trip(db):
-    state = CheckState(state=ActiveState.REACHABLE, last_method=MonitoringMethod.GA_READ, last_checked_at=T0, next_check_at=T0)
-    await store.save_check_states(db, {"1.1.5": state, "1.1.6": CheckState()}, T0)
+    state = CheckState(state=ActiveState.REACHABLE, last_method=MonitoringMethod.PA_CHECK, last_checked_at=T0, next_check_at=T0)
+    ga_state = CheckState(state=ActiveState.SUSPECT, last_method=MonitoringMethod.GA_READ)
+    await store.save_check_states(db, {PA5: state, ("pa", "1.1.6"): CheckState()}, T0)
+    await store.save_check_states(db, {GA3: ga_state}, T0)  # only group addresses
     loaded = await store.load_check_states(db)
-    assert loaded["1.1.5"].last_method is MonitoringMethod.GA_READ and loaded["1.1.5"].last_checked_at == T0
-    assert loaded["1.1.6"].last_method is None and loaded["1.1.6"].last_checked_at is None
+    assert loaded[PA5].last_method is MonitoringMethod.PA_CHECK and loaded[PA5].last_checked_at == T0
+    assert loaded[("pa", "1.1.6")].last_method is None and loaded[("pa", "1.1.6")].last_checked_at is None
+    assert loaded[GA3].state is ActiveState.SUSPECT and loaded[GA3].last_method is MonitoringMethod.GA_READ
 
 
 async def test_group_address_triggers_protect_the_new_columns(db):
     with pytest.raises(Exception, match="interner Schreibweise"):
-        await store.save_monitoring(
-            db, "1.1.5", MonitoringConfig.model_construct(**{**MonitoringConfig().model_dump(), "group_address": "1/515"}), T0
-        )
+        await store.save_ga_monitoring(db, "1/515", G(), T0)
+    with pytest.raises(Exception, match="interner Schreibweise"):
+        await store.save_check_states(db, {("ga", "2563"): CheckState()}, T0)
     with pytest.raises(Exception, match="interner Schreibweise"):
         await store.insert_event(db, DiagnosticEventOut.model_construct(**{**_event(T0).model_dump(), "group_address": "2563"}))
 
@@ -806,28 +949,28 @@ async def test_resolve_instance_skips_observations_of_stopped_instances(service)
     diag_b, _, _ = attach(service, INSTANCE_B)
     diag_a.on_frame_in(frame("1.1.5"))
     service.detach(INSTANCE_A)
-    assert service.resolve_instance("1.1.5", MonitoringConfig()) is diag_b
+    assert service.resolve_instance(PA5, D()) is diag_b
 
 
 async def test_reschedule_ignores_disabled_devices(service):
     attach(service)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=False))
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=False))
     service.on_connection_state(INSTANCE_A, True)
-    assert service._check_states["1.1.5"].next_check_at is None
+    assert service._check_states[PA5].next_check_at is None
 
 
 async def test_reschedule_ignores_devices_of_other_instances(service):
     attach(service, INSTANCE_A)
     attach(service, INSTANCE_B)
-    await service.set_monitoring("1.1.5", MonitoringConfig(method="pa_check", enabled=True, adapter_instance_id=INSTANCE_B))
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True, adapter_instance_id=INSTANCE_B))
     service.on_connection_state(INSTANCE_A, True)
-    assert service._check_states["1.1.5"].next_check_at is None
+    assert service._check_states[PA5].next_check_at is None
 
 
 async def test_unchanged_state_emits_no_event(service, db, clock):
-    config = MonitoringConfig(method="pa_check")
+    config = D(method="pa_check")
     ok = CheckOutcome(kind=OutcomeKind.SUCCESS, method=MonitoringMethod.PA_CHECK, code="ok")
-    service._apply("1.1.5", config, ok, clock())
-    service._apply("1.1.5", config, ok, clock())
+    service._apply(PA5, config, ok, clock())
+    service._apply(PA5, config, ok, clock())
     await drain(service)
     assert len(await store.list_events(db)) == 1

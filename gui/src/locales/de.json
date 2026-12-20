@@ -4200,11 +4200,19 @@
       "blocked": "Prüfung blockiert",
       "unsupported": "Prüfung nicht möglich"
     },
+    "gaState": {
+      "unknown": "Ungeprüft",
+      "reachable": "Liefert Werte",
+      "suspect": "Verdächtig",
+      "unreachable": "Liefert keine Werte",
+      "blocked": "Prüfung blockiert",
+      "unsupported": "Prüfung nicht möglich"
+    },
     "method": {
-      "none": "Keine aktive Überwachung",
+      "none": "Keine Überwachung",
       "pa_check": "Physikalische Adresse prüfen",
-      "ga_read": "Gruppenadresse aktiv lesen",
-      "ga_passive": "Gruppenadresse passiv überwachen"
+      "ga_read": "Aktiv lesen (GroupValueRead)",
+      "ga_passive": "Passiv überwachen"
     },
     "cause": {
       "ok": "Antwort erhalten.",
@@ -4213,23 +4221,25 @@
       "invalidAddress": "Ungültige physikalische Adresse.",
       "busy": "Eine andere Prüfung dieser Adresse läuft gerade.",
       "sendFailed": "Telegramm konnte nicht gesendet werden: {error}",
-      "unexpectedResponder": "Antwort nur von anderen Geräten ({responders}) — kein Erfolg für dieses Gerät.",
+      "unexpectedResponder": "Antwort nur von anderen Geräten ({responders}) — nicht vom erwarteten Absender.",
       "dataSecure": "Data-Secure-Telegramme auf der Adresse — Antwort nicht auswertbar.",
-      "notSeenInWindow": "Kein Telegramm des Geräts auf der Gruppenadresse innerhalb von {window_s} s.",
+      "notSeenInWindow": "Kein passendes Telegramm auf der Gruppenadresse innerhalb von {window_s} s.",
       "maintenance": "Wartungsmodus aktiv — keine Prüfung.",
       "adapterDisconnected": "KNX-Verbindung getrennt — keine Prüfung.",
       "rateLimited": "Rate-Limit — bitte in {retry_after_s} s erneut versuchen.",
-      "noInstance": "Keine eindeutige KNX-Adapterinstanz für dieses Gerät — bitte in der Überwachung wählen.",
-      "methodNone": "Keine Prüfmethode gewählt.",
-      "noGroupAddress": "Für diese Methode fehlt die Gruppenadresse.",
+      "noInstance": "Keine eindeutige KNX-Adapterinstanz — bitte in der Überwachung wählen.",
       "internalError": "Interner Fehler bei der Prüfung: {error}",
-      "requestFailed": "Die Prüfung konnte nicht angefordert werden."
+      "requestFailed": "Die Prüfung konnte nicht angefordert werden.",
+      "windowNotElapsed": "Noch kein ganzes Fenster beobachtet — Befund in {remaining_s} s möglich."
     },
     "events": {
       "device_state_changed": "Prüfzustand: {current}",
       "device_unreachable": "Gerät nicht erreichbar ({failures} Fehlschläge in Folge)",
       "device_recovered": "Gerät wieder erreichbar",
       "address_conflict": "Möglicher Adresskonflikt ({responses} Antworten)",
+      "ga_state_changed": "Prüfzustand der Gruppenadresse: {current}",
+      "ga_unreachable": "Gruppenadresse liefert keine Werte ({failures} Fehlschläge in Folge)",
+      "ga_recovered": "Gruppenadresse liefert wieder Werte",
       "bus_repeat_ratio_high": "Wiederholungsquote über Schwelle ({percent} %)",
       "bus_repeat_ratio_normal": "Wiederholungsquote wieder normal ({percent} %)",
       "bus_confirmation_errors_high": "Gehäufte Bestätigungsfehler ({errors} Fehler, {timeouts} Timeouts)",
@@ -4294,14 +4304,19 @@
       "checkNow": "Jetzt prüfen",
       "events": "Letzte Diagnoseereignisse",
       "noEvents": "Keine Diagnoseereignisse.",
-      "unavailable": "Gerätegesundheit ist nicht verfügbar."
+      "unavailable": "Gerätegesundheit ist nicht verfügbar.",
+      "gaHint": "Gruppenadressen werden beim KNX-Binding eines Datenpunkts überwacht, nicht hier: auf eine Gruppenadresse kann jedes Gerät antworten."
     },
     "form": {
       "title": "Überwachung",
-      "enabled": "Periodische Überwachung aktiv",
+      "enabled": "Überwachung eingeschaltet",
+      "enabledDevice": "Physikalische Adresse regelmäßig prüfen",
       "method": "Methode",
-      "groupAddress": "Gruppenadresse",
       "passiveWindow": "Erwartungsfenster (s)",
+      "passiveWindowHint": "Spätestens nach dieser Zeit muss ein Telegramm kommen. Ein Telegramm meldet sofort „Liefert Werte“; ausgewertet wird einmal pro Fenster.",
+      "expectedSource": "Erwarteter Absender (optional)",
+      "expectedSourceHint": "Leer lassen: Jedes Gerät, das antwortet oder sendet, zählt.",
+      "expectedSourcePlaceholder": "beliebiges Gerät, z. B. 1.1.5",
       "interval": "Intervall (s)",
       "timeout": "Timeout (s)",
       "failThreshold": "Alarm nach Fehlschlägen",
@@ -4310,8 +4325,9 @@
       "staleAfterDefault": "Standard der Adapterinstanz",
       "instance": "Adapterinstanz",
       "instanceAuto": "Automatisch",
-      "busLoadHint": "Aktive Methoden senden Telegramme; die passive Überwachung belastet den Bus nicht.",
-      "saveError": "Überwachung konnte nicht gespeichert werden."
+      "busLoadHint": "Jede PA-Prüfung sendet ein Telegramm; die passive Beobachtung belastet den Bus nicht.",
+      "saveError": "Überwachung konnte nicht gespeichert werden.",
+      "remove": "Überwachung entfernen"
     },
     "trend": {
       "logical": "Logische Telegramme",
@@ -4388,6 +4404,21 @@
       "repeat_min_frames": "Mindestanzahl Frames für die Quote",
       "confirmation_error_threshold": "Schwelle Bestätigungsfehler (5 min)",
       "saveError": "Einstellungen konnten nicht gespeichert werden."
+    },
+    "ga": {
+      "title": "Überwachte Gruppenadressen",
+      "notMonitored": "Nicht überwacht",
+      "paused": "pausiert",
+      "monitor": "Überwachen …",
+      "edit": "Überwachung bearbeiten",
+      "lastChecked": "Geprüft {time}",
+      "lastSeen": "Letztes Telegramm {time} von {source}",
+      "none": "Keine Gruppenadresse überwacht. Die Überwachung wird beim KNX-Binding eines Datenpunkts eingerichtet.",
+      "address": "Gruppenadresse",
+      "datapoints": "Datenpunkte",
+      "method": "Methode",
+      "state": "Zustand",
+      "busLoadHint": "Aktives Lesen sendet ein Telegramm; ein Gerät mit gesetztem Lese-Flag antwortet. Die passive Überwachung belastet den Bus nicht."
     }
   }
 }

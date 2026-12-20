@@ -1658,7 +1658,13 @@ async def factory_reset(
         for table in ("knx_space_device_links", "knx_co_ga_links", "knx_comm_objects", "knx_devices", "knx_project", "knx_ga_merge_conflicts"):
             await db.execute_and_commit(f"DELETE FROM {table}")
         # KNX health (#1474): monitoring, check states and events; the per-instance tables went with the instances.
-        for table in ("knx_device_monitoring", "knx_device_check_state", "knx_diagnostic_events"):
+        for table in (
+            "knx_device_monitoring",
+            "knx_device_check_state",
+            "knx_ga_monitoring",
+            "knx_ga_check_state",
+            "knx_diagnostic_events",
+        ):
             await db.execute_and_commit(f"DELETE FROM {table}")
         from obs.knx_health.service import forget_all_knx_health
 

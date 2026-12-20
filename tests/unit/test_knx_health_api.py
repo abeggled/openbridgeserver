@@ -83,11 +83,11 @@ async def test_non_admin_events_are_limited_to_authorized_devices(env):
             env.db,
             DiagnosticEventOut(id=0, ts=T0.isoformat(), kind="k", severity="info", individual_address=pa, code="k"),
         )
-    events = await api.list_diagnostic_events(instance_id=None, pa=None, kind=None, limit=50, _user=USER, db=env.db)
+    events = await api.list_diagnostic_events(instance_id=None, pa=None, group_address=None, kind=None, limit=50, _user=USER, db=env.db)
     assert [event.individual_address for event in events] == ["1.1.1"]
-    filtered = await api.list_diagnostic_events(instance_id=None, pa="1.1.2", kind=None, limit=50, _user=USER, db=env.db)
+    filtered = await api.list_diagnostic_events(instance_id=None, pa="1.1.2", group_address=None, kind=None, limit=50, _user=USER, db=env.db)
     assert filtered == []
-    everything = await api.list_diagnostic_events(instance_id=None, pa=None, kind=None, limit=50, _user=ADMIN, db=env.db)
+    everything = await api.list_diagnostic_events(instance_id=None, pa=None, group_address=None, kind=None, limit=50, _user=ADMIN, db=env.db)
     assert len(everything) == 3
 
 

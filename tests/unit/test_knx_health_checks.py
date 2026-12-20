@@ -113,6 +113,14 @@ def test_group_read_success_only_for_the_expected_device():
     assert [r.individual_address for r in outcome.responders] == ["1.1.9", "1.1.5"]
 
 
+def test_group_read_without_expectation_takes_the_first_answer():
+    waiter = GroupReadWaiter("1/2/3", None, 10.0)
+    waiter.offer("1.1.9", 10.1)
+    assert waiter.expected_seen.is_set()
+    outcome = ga_read_outcome(waiter, 3.0)
+    assert outcome.kind is OutcomeKind.SUCCESS and outcome.response_ms == 100.0
+
+
 def test_group_read_answered_by_another_device_is_no_success():
     waiter = GroupReadWaiter("1/2/3", "1.1.5", 10.0)
     waiter.offer("1.1.9", 10.1)

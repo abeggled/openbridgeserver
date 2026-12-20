@@ -53,8 +53,8 @@ und überschreibt nie die importierten ETS-Daten.
 
 - **Passiv** — OBS beobachtet adapterweit jedes Telegramm auf dem Bus, auch ohne Verknüpfung,
   und erzeugt dafür keinen zusätzlichen Busverkehr. *Nicht beobachtet* heißt: noch nie ein
-  Telegramm dieses Geräts gesehen. *Gesehen* heißt: innerhalb des Fensters (Standard 24 h)
-  aktiv. *Länger still* heißt nur, dass seither nichts beobachtet wurde — ereignisgesteuerte
+  Telegramm dieses Geräts gesehen. *Gesehen* heißt: innerhalb des Fensters (Standard 24 h, je
+  Gerät in der Überwachung änderbar) aktiv. *Länger still* heißt nur, dass seither nichts beobachtet wurde — ereignisgesteuerte
   Geräte dürfen lange still sein, das ist **kein Ausfallnachweis**.
 - **Letztes Telegramm** — Dienst (z. B. `GroupValueWrite`), Ziel, Data-Secure- und
   Wiederholungs-Kennzeichen sowie die Adapterinstanz, über die es kam.
@@ -63,14 +63,14 @@ und überschreibt nie die importierten ETS-Daten.
   Anzahl Fehlschläge in Folge), *Prüfung blockiert* oder *Prüfung nicht möglich* (z. B.
   Data Secure, Wartungsmodus, Verbindung getrennt). Entwarnung erst nach der eingestellten
   Anzahl Erfolge in Folge.
-- **Jetzt prüfen** (Admins) — führt die eingestellte Methode sofort aus, sonst eine
-  PA-Prüfung. Das Rate-Limit der Adapterinstanz gilt auch hier.
-- **Überwachung** (Admins) — standardmäßig aus. Methoden:
-  - *Physikalische Adresse prüfen*: verbindungsloses `DeviceDescriptorRead`; mehrere
-    Antworten deuten auf einen Adresskonflikt hin.
-  - *Gruppenadresse aktiv lesen*: `GroupValueRead`; nur eine Antwort des erwarteten Geräts
-    zählt als Erfolg. Die Antwort aktualisiert den Wert, löst aber weder Weiterleitung noch
-    Logik aus.
-  - *Gruppenadresse passiv überwachen*: kein Telegramm — erwartet innerhalb des Fensters
-    ein Telegramm des Geräts auf der Gruppenadresse. Für zyklisch sendende Geräte die
-    schonendste Variante.
+- **Jetzt prüfen** (Admins) — führt sofort eine PA-Prüfung aus. Das Rate-Limit der
+  Adapterinstanz gilt auch hier.
+- **Überwachung** (Admins) — standardmäßig aus. Ein Gerät wird über seine physikalische
+  Adresse geprüft: verbindungsloses `DeviceDescriptorRead`; mehrere Antworten deuten auf
+  einen Adresskonflikt hin.
+
+Gruppenadressen werden **nicht hier** überwacht, sondern beim KNX-Binding eines Datenpunkts
+(siehe [Adapter-Verknüpfungen](../datapoints/detail.md#datapoints-detail-bindings)): Auf eine
+Gruppenadresse kann jedes Gerät mit gesetztem Lese-Flag antworten, und ein zyklischer Sender
+kann ein anderes Gerät sein. Eine GA-Prüfung sagt deshalb etwas über die Funktion aus, nicht
+über ein bestimmtes Gerät.

@@ -279,10 +279,22 @@ async def test_factory_reset_clears_knx_health(client, auth_headers):
 
     resp = await client.put("/api/v1/knx/health/devices/1.1.99/monitoring", json={"method": "pa_check"}, headers=auth_headers)
     assert resp.status_code == 200
+    resp = await client.put(
+        "/api/v1/knx/health/group-addresses/monitoring", json={"group_address": "1/2/99", "method": "ga_read"}, headers=auth_headers
+    )
+    assert resp.status_code == 200
     await client.delete("/api/v1/config/reset", headers=auth_headers)
 
     db = get_db()
-    for table in ("knx_device_monitoring", "knx_device_check_state", "knx_diagnostic_events", "knx_device_observations"):
+    for table in (
+        "knx_device_monitoring",
+        "knx_device_check_state",
+        "knx_ga_monitoring",
+        "knx_ga_check_state",
+        "knx_diagnostic_events",
+        "knx_device_observations",
+    ):
         row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")
         assert row["n"] == 0, table
     assert get_knx_health().monitoring_for("1.1.99").method == "none"
+    assert get_knx_health().monitored_group_addresses() == []

@@ -37,7 +37,8 @@ KnxHealthService ── scheduler ── pa_check / ga_read / ga_passive ──�
   (`obs/main.py`). The KNX adapter attaches on every connect (`_attach_health`), reports
   connection state, and detaches on stop. Instances never share counters.
 - `obs/knx_health/monitoring.py` — pure hysteresis and scheduling rules.
-- `obs/knx_health/checks.py` — the three monitoring methods.
+- `obs/knx_health/checks.py` — the three monitoring methods (one for devices, two for group
+  addresses).
 - `obs/knx_health/bus_stats.py` — aggregation, top talkers, threshold events.
 - `obs/knx_health/store.py` — persistence and retention.
 - `obs/api/v1/knx_health.py` — REST API under `/api/v1/knx/health`.
@@ -45,21 +46,30 @@ KnxHealthService ── scheduler ── pa_check / ga_read / ga_passive ──�
 Diagnostics never publish a `DataValueEvent`. The monitor (#36) stays value-based; diagnostic
 events live in their own table and view.
 
-## Storage (migration V57)
+## Storage (migrations V57, V58)
 
 | Table | Content | Bound |
 |---|---|---|
 | `knx_device_observations` | last seen per (instance, PA) | one row per source; ≤ 4096 sources per instance in memory |
-| `knx_device_monitoring` | monitoring configuration per PA (survives a re-import) | one row per PA |
+| `knx_device_monitoring` | device monitoring per PA: PA check only (survives a re-import) | one row per PA |
 | `knx_device_check_state` | active check state per PA | one row per PA |
+| `knx_ga_monitoring` | group address monitoring: read or passive watch, optional expected sender | one row per monitored group address |
+| `knx_ga_check_state` | active check state per group address | one row per monitored group address |
 | `knx_health_instance_settings` | per-instance settings (JSON) | one row per instance |
 | `knx_bus_stats` | minute buckets with counters, top 10 talkers, hop count and priority distribution | 7 days |
 | `knx_diagnostic_events` | typed events | 30 days and 10 000 rows |
 
 Per-instance tables cascade with `adapter_instances`; the factory reset empties the rest.
 Writes are batched every 30 s. The group address columns (`last_group_address`,
-`group_address`) hold the internal notation and carry the V56 triggers (#1296); the data
-invariant (`tests/knx_group_address_invariant.py`) scans them. No raw frame is stored.
+`knx_ga_monitoring.group_address`, `knx_ga_check_state.group_address`,
+`knx_diagnostic_events.group_address`) hold the internal notation and carry the V56 triggers
+(#1296); the data invariant (`tests/knx_group_address_invariant.py`) scans them. No raw frame
+is stored. Switching a group address monitoring off (method `none`, disabled) deletes its rows.
+
+V58 split the group address checks off the device: V57 configured them per PA. A V57 row with
+`ga_read`/`ga_passive` moves to `knx_ga_monitoring` with the device as expected sender (the
+first device wins per address); its check series is dropped, because it described the group
+address.
 The JSON config export does not carry monitoring configuration yet.
 
 ## Passive health
@@ -71,19 +81,37 @@ time. Unknown source addresses are listed, never created as devices.
 
 ## Active monitoring
 
-Off by default — an update adds no bus traffic. Methods:
+Off by default — an update adds no bus traffic. Devices and group addresses are monitored
+separately: a device by its physical address, a group address by a read or a passive watch. A
+group address check tests a function, not a device — any device with the read flag set may
+answer, and a cyclic sender may be another device than the one an installer has in mind. So
+the device is no target of a group address check, only an optional expectation
+(`expected_source`). Both kinds share the scheduler, the rate limit and the hysteresis; a
+target is `("pa", address)` or `("ga", address)`. Group address monitoring is configured at a
+datapoint's KNX binding and listed in KNX diagnostics; its API is admin-only
+(`/api/v1/knx/health/group-addresses`, the address travels in the body or as `?ga=`).
+
+Methods:
 
 - **`pa_check`** — connectionless `A_DeviceDescriptor_Read` through
   `xknx.management.connectionless()` (DMP_Connect_RCl pattern, KNX 03.05.02 §3.2.2). Responses
   are collected 0.5 s past the first; more than one is reported as a possible address conflict
   (`address_conflict` event). A management error is `blocked`, never a device failure.
-- **`ga_read`** — a `GroupValueRead` marked as diagnostic. Only a `GroupValueResponse` from the
-  expected PA is a success; others are recorded (`unexpectedResponder`). An encrypted frame on
+- **`ga_read`** (group address) — a `GroupValueRead` marked as diagnostic. Without an expected
+  sender the first `GroupValueResponse` is a success; with one, only its response is, others
+  are recorded (`unexpectedResponder`). An encrypted frame on
   the address makes the check `blocked` (`dataSecure`). For the timeout plus 2 s, responses on
   that address are published without write propagation and without action triggers
   (`KnxAdapter._is_diagnostic_response`), so a check never starts logic.
-- **`ga_passive`** — no telegram: was the expected PA seen on the group address within the
-  window? The first evaluation after a connect waits a full window.
+- **`ga_passive`** (group address) — no telegram: was a frame seen on the group address within
+  the window — from any device, or from the expected sender if one is set? The window is the
+  period (`monitoring.period_s`); `interval_s` is ignored. Silence is a finding only after one
+  full window of observation since the last connect (`observing_since`); before that the
+  outcome is `blocked` (`windowNotElapsed`), never a failure. The last frame per group address
+  is kept for every address (bounded by the 16-bit address space), so a new watch knows it at
+  once; a telegram on a watched address that is not `reachable` wakes the watch for an
+  evaluation at the next tick instead of a window later. Changing method, expected sender or
+  window starts a fresh series.
 
 Scheduler per instance: global rate limit (default 6 active checks/min), jitter (≤ 10 % of the
 interval, ≤ 300 s), next check always counted from now (no catch-up), startup delay after
@@ -91,6 +119,10 @@ start and every reconnect (default 120 s, first checks spread over ≤ 60 s), ma
 (no active checks; leaving it reschedules). Passive watches do not count against the rate
 limit. Bus voltage return is not visible through KNXnet/IP; a tunnel reconnect is the closest
 signal, and maintenance mode covers planned work.
+
+Events name the device (`device_*`, `address_conflict`) or the group address (`ga_unreachable`,
+`ga_recovered`, `ga_state_changed`) and the instance the check ran through. An instance event
+names neither, so a device's event list never picks up group address events.
 
 Hysteresis: `fail_threshold` failures in a row → `unreachable` + alarm; fewer → `suspect`;
 `recover_threshold` successes in a row clear the alarm. `blocked`/`unsupported` leave both

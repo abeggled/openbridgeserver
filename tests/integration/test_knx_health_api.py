@@ -8,6 +8,7 @@ same code paths as on a bus.
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import uuid
 from contextlib import asynccontextmanager
@@ -124,15 +125,10 @@ async def test_device_health_passive_state_and_unknown_sources(client, auth_head
 async def test_monitoring_configuration(client, auth_headers, knx_instance):
     pa = _unique_pa()
     url = f"/api/v1/knx/health/devices/{pa}/monitoring"
-    resp = await client.put(
-        url,
-        headers=auth_headers,
-        json={"method": "ga_read", "enabled": True, "group_address": "1/515", "adapter_instance_id": knx_instance.id},
-    )
+    resp = await client.put(url, headers=auth_headers, json={"method": "pa_check", "enabled": True, "adapter_instance_id": knx_instance.id})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["group_address"] == "1/2/3"
-    assert await non_internal_group_addresses(get_db(), binding_ids=set()) == []
-
+    assert resp.json()["method"] == "pa_check"
+    # A group address check belongs to the group address, not to a device.
     assert (await client.put(url, headers=auth_headers, json={"method": "ga_read"})).status_code == 422
     unknown_instance = await client.put(url, headers=auth_headers, json={"method": "pa_check", "adapter_instance_id": str(uuid.uuid4())})
     assert unknown_instance.status_code == 422
@@ -140,12 +136,78 @@ async def test_monitoring_configuration(client, auth_headers, knx_instance):
     assert (await client.put(url, headers=auth_headers, json={})).status_code == 200
 
 
+async def _seed_group_address_with_datapoint(address: str, name: str) -> str:
+    db = get_db()
+    now = datetime.now(UTC).isoformat()
+    datapoint_id = str(uuid.uuid4())
+    await db.execute("INSERT OR REPLACE INTO knx_group_addresses (address, name, imported_at) VALUES (?, ?, ?)", (address, name, now))
+    await db.execute(
+        "INSERT INTO datapoints (id, name, data_type, mqtt_topic, created_at, updated_at) VALUES (?, ?, 'FLOAT', ?, ?, ?)",
+        (datapoint_id, f"DP {name}", f"dp/{datapoint_id}", now, now),
+    )
+    for config in ({"group_address": address}, {"state_group_address": address}, {"group_address": "31/6/1"}):
+        await db.execute(
+            "INSERT INTO adapter_bindings (id, datapoint_id, adapter_type, direction, config, created_at, updated_at) VALUES (?, ?, 'KNX', 'SOURCE', ?, ?, ?)",
+            (str(uuid.uuid4()), datapoint_id, json.dumps(config), now, now),
+        )
+    await db.commit()
+    return datapoint_id
+
+
+async def test_group_address_monitoring_and_check(client, auth_headers, knx_instance):
+    sub = random.randint(1, 250)
+    address = f"31/7/{sub}"
+    datapoint_id = await _seed_group_address_with_datapoint(address, "Aussentemperatur")
+    knx_instance.diag.rate_limiter._last = None
+    url = "/api/v1/knx/health/group-addresses"
+    resp = await client.put(
+        f"{url}/monitoring",
+        headers=auth_headers,
+        json={
+            "group_address": f"31/{7 * 256 + sub}",  # two-level notation, stored internal (#1296)
+            "method": "ga_passive",
+            "passive_window_s": 600,
+            "expected_source": "1.01.005",
+            "adapter_instance_id": knx_instance.id,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["expected_source"] == "1.1.5" and "group_address" not in resp.json()
+    assert await non_internal_group_addresses(get_db(), binding_ids=set()) == []
+    knx_instance.diag.on_frame_in(_frame("1.1.5", address))
+
+    listed = (await client.get(url, headers=auth_headers)).json()
+    mine = next(item for item in listed if item["group_address"] == address)
+    assert mine["name"] == "Aussentemperatur" and mine["datapoints"] == [{"id": datapoint_id, "name": "DP Aussentemperatur"}]
+    assert mine["monitoring"]["method"] == "ga_passive" and mine["last_source"] == "1.1.5"
+    # Asked for explicitly: monitored or not.
+    picked = (await client.get(f"{url}?ga={address}&ga=31/6/250", headers=auth_headers)).json()
+    assert [item["group_address"] for item in picked] == sorted([address, "31/6/250"])
+    assert picked[0]["monitoring"]["method"] == "none"
+    assert (await client.get(f"{url}?ga=99/99/999", headers=auth_headers)).status_code == 422
+
+    check = await client.post(f"{url}/check", headers=auth_headers, json={"group_address": address})
+    assert check.status_code == 200, check.text
+    assert check.json()["outcome"]["method"] == "ga_passive" and check.json()["check"]["state"] == "reachable"
+    assert (await client.post(f"{url}/check", headers=auth_headers, json={"group_address": "nope"})).status_code == 422
+    await asyncio.sleep(0.05)
+    events = (await client.get(f"/api/v1/knx/health/events?group_address={address}", headers=auth_headers)).json()
+    assert [e["kind"] for e in events] == ["ga_state_changed"]
+
+    bad = await client.put(f"{url}/monitoring", headers=auth_headers, json={"group_address": address, "adapter_instance_id": str(uuid.uuid4())})
+    assert bad.status_code == 422
+    assert (await client.put(f"{url}/monitoring", headers=auth_headers, json={"group_address": address, "method": "pa_check"})).status_code == 422
+    # Switched off: the overview forgets it.
+    assert (await client.put(f"{url}/monitoring", headers=auth_headers, json={"group_address": address})).status_code == 200
+    assert all(item["group_address"] != address for item in (await client.get(url, headers=auth_headers)).json())
+
+
 async def test_check_now_and_events(client, auth_headers, knx_instance):
     pa = _unique_pa()
     await _seed_device(pa)
     knx_instance.diag.rate_limiter._last = None
     knx_instance.xknx.management.responses[:] = [[pa], []]
-    resp = await client.post(f"/api/v1/knx/health/devices/{pa}/check", headers=auth_headers, json={"method": "pa_check"})
+    resp = await client.post(f"/api/v1/knx/health/devices/{pa}/check", headers=auth_headers)
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["outcome"]["code"] == "ok" and body["check"]["state"] == "reachable"

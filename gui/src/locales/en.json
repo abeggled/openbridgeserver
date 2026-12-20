@@ -4200,11 +4200,19 @@
       "blocked": "Check blocked",
       "unsupported": "Check not possible"
     },
+    "gaState": {
+      "unknown": "Not checked",
+      "reachable": "Delivers values",
+      "suspect": "Suspect",
+      "unreachable": "Delivers no values",
+      "blocked": "Check blocked",
+      "unsupported": "Check not possible"
+    },
     "method": {
-      "none": "No active monitoring",
+      "none": "No monitoring",
       "pa_check": "Check physical address",
-      "ga_read": "Read group address actively",
-      "ga_passive": "Watch group address passively"
+      "ga_read": "Read actively (GroupValueRead)",
+      "ga_passive": "Watch passively"
     },
     "cause": {
       "ok": "Response received.",
@@ -4213,23 +4221,25 @@
       "invalidAddress": "Invalid physical address.",
       "busy": "Another check of this address is running.",
       "sendFailed": "The telegram could not be sent: {error}",
-      "unexpectedResponder": "Only other devices responded ({responders}) — no success for this device.",
+      "unexpectedResponder": "Answers only from other devices ({responders}) — not from the expected sender.",
       "dataSecure": "Data Secure telegrams on the address — the response cannot be evaluated.",
-      "notSeenInWindow": "No telegram from the device on the group address within {window_s} s.",
+      "notSeenInWindow": "No matching telegram on the group address within {window_s} s.",
       "maintenance": "Maintenance mode active — no check.",
       "adapterDisconnected": "KNX connection down — no check.",
       "rateLimited": "Rate limit — please try again in {retry_after_s} s.",
-      "noInstance": "No unique KNX adapter instance for this device — please choose one in the monitoring settings.",
-      "methodNone": "No check method selected.",
-      "noGroupAddress": "This method needs a group address.",
+      "noInstance": "No unique KNX adapter instance — please choose one in the monitoring.",
       "internalError": "Internal error during the check: {error}",
-      "requestFailed": "The check could not be requested."
+      "requestFailed": "The check could not be requested.",
+      "windowNotElapsed": "Not a full window observed yet — a finding is possible in {remaining_s} s."
     },
     "events": {
       "device_state_changed": "Check state: {current}",
       "device_unreachable": "Device unreachable ({failures} failures in a row)",
       "device_recovered": "Device reachable again",
       "address_conflict": "Possible address conflict ({responses} responses)",
+      "ga_state_changed": "Group address check state: {current}",
+      "ga_unreachable": "Group address delivers no values ({failures} failures in a row)",
+      "ga_recovered": "Group address delivers values again",
       "bus_repeat_ratio_high": "Repeat ratio above threshold ({percent} %)",
       "bus_repeat_ratio_normal": "Repeat ratio back to normal ({percent} %)",
       "bus_confirmation_errors_high": "Frequent confirmation errors ({errors} errors, {timeouts} timeouts)",
@@ -4294,14 +4304,19 @@
       "checkNow": "Check now",
       "events": "Recent diagnostic events",
       "noEvents": "No diagnostic events.",
-      "unavailable": "Device health is not available."
+      "unavailable": "Device health is not available.",
+      "gaHint": "Group addresses are monitored at a datapoint's KNX binding, not here: any device may answer on a group address."
     },
     "form": {
       "title": "Monitoring",
-      "enabled": "Periodic monitoring active",
+      "enabled": "Monitoring switched on",
+      "enabledDevice": "Check the physical address regularly",
       "method": "Method",
-      "groupAddress": "Group address",
       "passiveWindow": "Expected window (s)",
+      "passiveWindowHint": "A telegram has to come within this time. A telegram reports “Delivers values” at once; the watch is evaluated once per window.",
+      "expectedSource": "Expected sender (optional)",
+      "expectedSourceHint": "Leave empty: every device that answers or sends counts.",
+      "expectedSourcePlaceholder": "any device, e.g. 1.1.5",
       "interval": "Interval (s)",
       "timeout": "Timeout (s)",
       "failThreshold": "Alarm after failures",
@@ -4310,8 +4325,9 @@
       "staleAfterDefault": "Adapter instance default",
       "instance": "Adapter instance",
       "instanceAuto": "Automatic",
-      "busLoadHint": "Active methods send telegrams; passive watching puts no load on the bus.",
-      "saveError": "Monitoring could not be saved."
+      "busLoadHint": "Every PA check sends a telegram; the passive observation puts no load on the bus.",
+      "saveError": "Monitoring could not be saved.",
+      "remove": "Remove monitoring"
     },
     "trend": {
       "logical": "Logical telegrams",
@@ -4388,6 +4404,21 @@
       "repeat_min_frames": "Minimum frames for the ratio",
       "confirmation_error_threshold": "Confirmation error threshold (5 min)",
       "saveError": "Settings could not be saved."
+    },
+    "ga": {
+      "title": "Monitored group addresses",
+      "notMonitored": "Not monitored",
+      "paused": "paused",
+      "monitor": "Monitor …",
+      "edit": "Edit monitoring",
+      "lastChecked": "Checked {time}",
+      "lastSeen": "Last telegram {time} from {source}",
+      "none": "No group address is monitored. Monitoring is set up at a datapoint's KNX binding.",
+      "address": "Group address",
+      "datapoints": "Datapoints",
+      "method": "Method",
+      "state": "State",
+      "busLoadHint": "Reading actively sends a telegram; a device with the read flag set answers. Watching passively puts no load on the bus."
     }
   }
 }

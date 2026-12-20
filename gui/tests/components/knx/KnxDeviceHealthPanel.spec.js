@@ -27,7 +27,7 @@ function health(overrides = {}) {
         frame_count: 4,
       },
     ],
-    monitoring: { method: 'ga_read', enabled: true, adapter_instance_id: null, interval_s: 3600, timeout_s: 3, fail_threshold: 3, recover_threshold: 2, group_address: '1/2/3', passive_window_s: null, stale_after_s: null },
+    monitoring: { method: 'pa_check', enabled: true, adapter_instance_id: null, interval_s: 3600, timeout_s: 3, fail_threshold: 3, recover_threshold: 2, stale_after_s: null },
     check: {
       state: 'unreachable',
       alarm_active: true,
@@ -36,7 +36,7 @@ function health(overrides = {}) {
       response_ms: null,
       consecutive_ok: 0,
       consecutive_fail: 3,
-      last_method: 'ga_read',
+      last_method: 'pa_check',
       last_error_code: 'noResponse',
       last_error_params: { timeout_s: 3 },
       next_check_at: null,
@@ -96,7 +96,7 @@ describe('KnxDeviceHealthPanel (#1474)', () => {
     const wrapper = await mountPanel()
     expect(wrapper.find('[data-testid="knx-health-last-telegram"]').text()).toContain('1.1.255')
     expect(wrapper.text()).toContain('12.5 ms')
-    expect(wrapper.text()).toContain('Keine aktive Überwachung')
+    expect(wrapper.text()).toContain('Keine Überwachung')
     expect(wrapper.text()).toContain('Keine Diagnoseereignisse.')
     expect(wrapper.find('[data-testid="knx-health-cause"]').exists()).toBe(false)
   })
@@ -129,19 +129,21 @@ describe('KnxDeviceHealthPanel (#1474)', () => {
   it('edits every monitoring field', async () => {
     const wrapper = await mountPanel()
     const form = wrapper.find('[data-testid="knx-health-monitoring-form"]')
-    await wrapper.find('[data-testid="knx-health-enabled"]').setValue(false)
     await wrapper.find('[data-testid="knx-health-interval"]').setValue('600')
+    await wrapper.find('[data-testid="knx-health-enabled"]').setValue(false)
+    // Off: no periodic check, so no interval; "check now" still uses timeout and thresholds.
+    expect(wrapper.find('[data-testid="knx-health-interval"]').exists()).toBe(false)
     const numbers = form.findAll('input[type="number"]')
-    await numbers[1].setValue('5')
-    await numbers[2].setValue('4')
-    await numbers[3].setValue('3')
-    await numbers[4].setValue('7200')
+    expect(numbers).toHaveLength(4)
+    await numbers[0].setValue('5')
+    await numbers[1].setValue('4')
+    await numbers[2].setValue('3')
+    await numbers[3].setValue('7200')
     await wrapper.find('[data-testid="knx-health-instance"]').setValue('inst-1')
-    await wrapper.find('[data-testid="knx-health-group-address"]').setValue('')
     await form.trigger('submit')
     await flushPromises()
     expect(knxHealthApi.setMonitoring).toHaveBeenLastCalledWith('1.1.5', expect.objectContaining({
-      enabled: false, interval_s: 600, timeout_s: 5, fail_threshold: 4, recover_threshold: 3, stale_after_s: 7200, adapter_instance_id: 'inst-1', group_address: null,
+      method: 'pa_check', enabled: false, interval_s: 600, timeout_s: 5, fail_threshold: 4, recover_threshold: 3, stale_after_s: 7200, adapter_instance_id: 'inst-1',
     }))
   })
 
@@ -195,30 +197,18 @@ describe('KnxDeviceHealthPanel (#1474)', () => {
     expect(wrapper.find('[data-testid="knx-health-check-result"]').text()).toBe('Die Prüfung konnte nicht angefordert werden.')
   })
 
-  it('saves a passive group watch with window and drops the window for other methods', async () => {
+  it('offers only the PA check and points group addresses to the datapoint binding', async () => {
     const wrapper = await mountPanel()
-    await wrapper.find('[data-testid="knx-health-method"]').setValue('ga_passive')
-    await wrapper.find('[data-testid="knx-health-group-address"]').setValue(' 1/515 ')
-    await wrapper.find('[data-testid="knx-health-passive-window"]').setValue('900')
+    // One method only: the switch is the whole choice, there is no method select.
+    expect(wrapper.find('[data-testid="knx-health-method"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="knx-health-monitoring-form"]').text()).toContain('Physikalische Adresse regelmäßig prüfen')
+    expect(wrapper.find('[data-testid="knx-health-ga-hint"]').text()).toContain('KNX-Binding eines Datenpunkts')
     await wrapper.find('[data-testid="knx-health-monitoring-form"]').trigger('submit')
     await flushPromises()
-    expect(knxHealthApi.setMonitoring).toHaveBeenLastCalledWith('1.1.5', expect.objectContaining({ method: 'ga_passive', group_address: '1/515', passive_window_s: 900, stale_after_s: null }))
+    const payload = knxHealthApi.setMonitoring.mock.calls.at(-1)[1]
+    expect(payload).toEqual(expect.objectContaining({ method: 'pa_check', stale_after_s: null }))
+    expect(payload).not.toHaveProperty('group_address')
     expect(wrapper.emitted('updated')).toBeTruthy()
-
-    await wrapper.find('[data-testid="knx-health-method"]').setValue('pa_check')
-    expect(wrapper.find('[data-testid="knx-health-group-address"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="knx-health-monitoring-form"]').trigger('submit')
-    await flushPromises()
-    expect(knxHealthApi.setMonitoring).toHaveBeenLastCalledWith('1.1.5', expect.objectContaining({ method: 'pa_check', group_address: null, passive_window_s: null }))
-  })
-
-  it('sends an empty group address as null and a missing window as null', async () => {
-    const wrapper = await mountPanel()
-    await wrapper.find('[data-testid="knx-health-group-address"]').setValue('  ')
-    await wrapper.find('[data-testid="knx-health-method"]').setValue('ga_passive')
-    await wrapper.find('[data-testid="knx-health-monitoring-form"]').trigger('submit')
-    await flushPromises()
-    expect(knxHealthApi.setMonitoring).toHaveBeenLastCalledWith('1.1.5', expect.objectContaining({ group_address: null, passive_window_s: null }))
   })
 
   it.each([

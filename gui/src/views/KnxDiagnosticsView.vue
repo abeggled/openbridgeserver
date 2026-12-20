@@ -3,14 +3,14 @@
     <div class="flex flex-wrap items-center gap-3">
       <div class="flex-1 min-w-64">
         <h2 class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ t('knxHealth.view.title') }}</h2>
-        <p class="text-sm text-slate-500 mt-0.5">{{ t('knxHealth.view.subtitle') }}</p>
+        <p class="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{{ t('knxHealth.view.subtitle') }}</p>
       </div>
       <button class="btn-secondary" data-testid="knx-diag-refresh" :disabled="loading" @click="refresh">{{ t('knxDevices.reload') }}</button>
     </div>
 
     <div v-if="error" class="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-600 dark:text-red-300" data-testid="knx-diag-error">{{ error }}</div>
 
-    <div v-if="!loading && !instances.length && !error" class="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-800" data-testid="knx-diag-empty">
+    <div v-if="!loading && !instances.length && !error" class="card p-6 text-sm text-slate-500 dark:text-slate-400" data-testid="knx-diag-empty">
       {{ t('knxHealth.view.noInstances') }}
     </div>
 
@@ -28,21 +28,21 @@
 
     <template v-if="selected">
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
-        <section class="card" data-testid="knx-diag-capabilities">
+        <section class="card p-4" data-testid="knx-diag-capabilities">
           <div class="flex items-center justify-between gap-2">
-            <h3 class="card-title">{{ t('knxHealth.view.capabilities') }}</h3>
+            <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.capabilities') }}</h3>
             <HelpButton help-id="knxdiagnostics-capabilities" />
           </div>
           <div class="mt-2 flex flex-wrap items-center gap-2 text-sm">
-            <span class="text-slate-500">{{ t('knxHealth.view.depth') }}</span>
+            <span class="text-slate-500 dark:text-slate-400">{{ t('knxHealth.view.depth') }}</span>
             <Badge variant="info" data-testid="knx-diag-depth">{{ t(depthKey(selected.diagnosis_depth)) }}</Badge>
-            <span class="text-slate-500">{{ t('knxHealth.view.connectionType') }}</span>
+            <span class="text-slate-500 dark:text-slate-400">{{ t('knxHealth.view.connectionType') }}</span>
             <span class="font-mono text-slate-700 dark:text-slate-200">{{ selected.connection_type }}</span>
-            <Badge :variant="selected.connected ? 'success' : 'muted'" size="xs">
+            <Badge :variant="selected.connected ? 'success' : 'default'" size="xs">
               {{ selected.connected ? t('knxHealth.view.connected') : selected.running ? t('knxHealth.view.disconnected') : t('knxHealth.view.notRunning') }}
             </Badge>
           </div>
-          <div v-if="selected.startup_gate_until" class="mt-2 text-xs text-slate-500" data-testid="knx-diag-startup-gate">
+          <div v-if="selected.startup_gate_until" class="mt-2 text-xs text-slate-500 dark:text-slate-400" data-testid="knx-diag-startup-gate">
             {{ t('knxHealth.view.startupGate', { time: fmtDateTime(selected.startup_gate_until) }) }}
           </div>
           <div v-if="selected.bus_state?.repeat_flag_implausible" class="mt-2 rounded bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300" data-testid="knx-diag-repeat-implausible">
@@ -58,15 +58,15 @@
               </tr>
             </tbody>
           </table>
-          <p class="mt-2 text-xs text-slate-500">{{ t('knxHealth.view.notLabVerified') }}</p>
-          <p class="mt-1 text-xs text-slate-500" data-testid="knx-diag-evidence">
+          <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">{{ t('knxHealth.view.notLabVerified') }}</p>
+          <p class="mt-1 text-xs text-slate-500 dark:text-slate-400" data-testid="knx-diag-evidence">
             {{ t('knxHealth.view.evidence', { frames: selected.evidence.frames ?? 0, repeated: selected.evidence.repeated_frames ?? 0, confirmations: selected.evidence.confirmations ?? 0 }) }}
           </p>
         </section>
 
-        <section class="card" data-testid="knx-diag-rates">
+        <section class="card p-4" data-testid="knx-diag-rates">
           <div class="flex items-center justify-between gap-2">
-            <h3 class="card-title">{{ t('knxHealth.view.rates') }}</h3>
+            <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.rates') }}</h3>
             <HelpButton help-id="knxdiagnostics-bus" />
           </div>
           <div class="mt-2 flex flex-wrap gap-2">
@@ -74,7 +74,7 @@
             <Badge v-if="selected.bus_state?.confirmation_errors_high" variant="warning" data-testid="knx-diag-alarm-confirmation">{{ t('knxHealth.view.alarmConfirmation') }}</Badge>
           </div>
           <table class="mt-2 w-full text-sm">
-            <thead class="text-xs text-slate-500">
+            <thead class="text-xs text-slate-500 dark:text-slate-400">
               <tr><th class="text-left font-normal" /><th class="text-right font-normal">{{ t('knxHealth.view.window1m') }}</th><th class="text-right font-normal">{{ t('knxHealth.view.window5m') }}</th></tr>
             </thead>
             <tbody>
@@ -85,17 +85,17 @@
               </tr>
             </tbody>
           </table>
-          <p class="mt-2 text-xs text-slate-500">{{ t('knxHealth.view.noBusLoad') }}</p>
-          <div class="mt-2 grid grid-cols-2 gap-2 text-xs text-slate-500">
+          <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">{{ t('knxHealth.view.noBusLoad') }}</p>
+          <div class="mt-2 grid grid-cols-2 gap-2 text-xs text-slate-500 dark:text-slate-400">
             <div data-testid="knx-diag-hops">{{ t('knxHealth.view.hopCounts') }}: <span class="font-mono">{{ distributionText(selected.summary_5m.hop_counts) }}</span></div>
             <div>{{ t('knxHealth.view.priorities') }}: <span class="font-mono">{{ distributionText(selected.summary_5m.priorities) }}</span></div>
           </div>
         </section>
       </div>
 
-      <section class="card" data-testid="knx-diag-trend-card">
+      <section class="card p-4" data-testid="knx-diag-trend-card">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h3 class="card-title">{{ t('knxHealth.view.trend') }}</h3>
+          <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.trend') }}</h3>
           <div class="flex items-center gap-2">
             <select v-model.number="historyMinutes" class="input" data-testid="knx-diag-history-range" @change="loadHistory">
               <option v-for="option in historyOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
@@ -106,16 +106,16 @@
         <KnxBusTrendChart class="mt-3" :buckets="history" />
       </section>
 
-      <section class="card" data-testid="knx-diag-talkers">
+      <section class="card p-4" data-testid="knx-diag-talkers">
         <div class="flex items-center justify-between gap-2">
-          <h3 class="card-title">{{ t('knxHealth.view.talkers') }}</h3>
+          <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.talkers') }}</h3>
           <HelpButton help-id="knxdiagnostics-talkers" />
         </div>
-        <p class="mt-1 text-xs text-slate-500">{{ t('knxHealth.view.senderNotCause') }}</p>
+        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ t('knxHealth.view.senderNotCause') }}</p>
         <div class="mt-3 grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div v-for="table in talkerTables" :key="table.key">
-            <div class="text-xs font-semibold text-slate-500">{{ t(`knxHealth.talkers.${table.key}`) }}</div>
-            <div v-if="!table.rows.length" class="mt-1 text-xs text-slate-400">{{ t('knxHealth.talkers.none') }}</div>
+            <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">{{ t(`knxHealth.talkers.${table.key}`) }}</div>
+            <div v-if="!table.rows.length" class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ t('knxHealth.talkers.none') }}</div>
             <table v-else class="mt-1 w-full text-xs" :data-testid="`knx-diag-talkers-${table.key}`">
               <tbody>
                 <tr v-for="row in table.rows" :key="`${row.source}>${row.destination}`" class="border-t border-slate-100 dark:border-slate-700">
@@ -128,44 +128,73 @@
         </div>
       </section>
 
+      <section class="card p-4" data-testid="knx-diag-group-addresses">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.ga.title') }}</h3>
+          <HelpButton help-id="knxdiagnostics-groupaddresses" />
+        </div>
+        <div v-if="!groupAddresses.length" class="mt-2 text-sm text-slate-500 dark:text-slate-400" data-testid="knx-diag-ga-empty">{{ t('knxHealth.ga.none') }}</div>
+        <ul v-else class="mt-2 flex flex-col">
+          <li
+            v-for="item in groupAddresses"
+            :key="item.group_address"
+            class="flex flex-col gap-1 border-t border-slate-100 py-2 dark:border-slate-700"
+            :data-testid="`knx-diag-ga-${item.group_address}`"
+          >
+            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm">
+              <span class="font-mono text-slate-800 dark:text-slate-100">{{ formatGa(item.group_address, knxProject.groupAddressStyle) }}</span>
+              <span v-if="item.name" class="text-slate-700 dark:text-slate-200">{{ item.name }}</span>
+              <RouterLink
+                v-for="datapoint in item.datapoints"
+                :key="datapoint.id"
+                :to="{ name: 'DataPointDetail', params: { id: datapoint.id } }"
+                class="text-xs text-blue-600 hover:underline dark:text-blue-300"
+                data-testid="knx-diag-ga-datapoint"
+              >{{ datapoint.name }}</RouterLink>
+            </div>
+            <KnxGroupAddressHealth :health="item" :instances="instances" @changed="loadGroupAddresses" />
+          </li>
+        </ul>
+      </section>
+
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
-        <section class="card" data-testid="knx-diag-unknown">
+        <section class="card p-4" data-testid="knx-diag-unknown">
           <div class="flex items-center justify-between gap-2">
-            <h3 class="card-title">{{ t('knxHealth.view.unknownSources') }}</h3>
+            <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.unknownSources') }}</h3>
             <HelpButton help-id="knxdiagnostics-unknown" />
           </div>
-          <div v-if="!unknownSources.length" class="mt-2 text-sm text-slate-500">{{ t('knxHealth.view.noUnknownSources') }}</div>
+          <div v-if="!unknownSources.length" class="mt-2 text-sm text-slate-500 dark:text-slate-400">{{ t('knxHealth.view.noUnknownSources') }}</div>
           <table v-else class="mt-2 w-full text-sm">
             <tbody>
               <tr v-for="source in unknownSources" :key="source.individual_address" class="border-t border-slate-100 dark:border-slate-700" :data-testid="`knx-diag-unknown-${source.individual_address}`">
                 <td class="py-1 font-mono">{{ source.individual_address }}</td>
-                <td class="py-1 text-xs text-slate-500">{{ fmtDateTime(source.last_seen_at) }}</td>
-                <td class="py-1 text-right text-xs font-mono text-slate-500">{{ source.observations[0]?.last_apci }}</td>
+                <td class="py-1 text-xs text-slate-500 dark:text-slate-400">{{ fmtDateTime(source.last_seen_at) }}</td>
+                <td class="py-1 text-right text-xs font-mono text-slate-500 dark:text-slate-400">{{ source.observations[0]?.last_apci }}</td>
               </tr>
             </tbody>
           </table>
         </section>
 
-        <section class="card" data-testid="knx-diag-events">
+        <section class="card p-4" data-testid="knx-diag-events">
           <div class="flex items-center justify-between gap-2">
-            <h3 class="card-title">{{ t('knxHealth.view.events') }}</h3>
+            <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.events') }}</h3>
             <HelpButton help-id="knxdiagnostics-events" />
           </div>
-          <div v-if="!events.length" class="mt-2 text-sm text-slate-500">{{ t('knxHealth.panel.noEvents') }}</div>
+          <div v-if="!events.length" class="mt-2 text-sm text-slate-500 dark:text-slate-400">{{ t('knxHealth.panel.noEvents') }}</div>
           <ul v-else class="mt-2 flex flex-col gap-1 text-xs">
             <li v-for="event in events" :key="event.id" class="flex flex-wrap items-center gap-2" data-testid="knx-diag-event">
-              <span class="text-slate-500">{{ fmtDateTime(event.ts) }}</span>
+              <span class="text-slate-500 dark:text-slate-400">{{ fmtDateTime(event.ts) }}</span>
               <Badge :variant="eventVariant(event.severity)" size="xs">{{ t(eventKey(event.kind), eventParams(event)) }}</Badge>
-              <span v-if="event.individual_address" class="font-mono text-slate-500">{{ event.individual_address }}</span>
-              <span v-if="event.group_address" class="font-mono text-slate-500">{{ formatGa(event.group_address, knxProject.groupAddressStyle) }}</span>
+              <span v-if="event.individual_address" class="font-mono text-slate-500 dark:text-slate-400">{{ event.individual_address }}</span>
+              <span v-if="event.group_address" class="font-mono text-slate-500 dark:text-slate-400">{{ formatGa(event.group_address, knxProject.groupAddressStyle) }}</span>
             </li>
           </ul>
         </section>
       </div>
 
-      <section class="card" data-testid="knx-diag-settings">
+      <section class="card p-4" data-testid="knx-diag-settings">
         <div class="flex items-center justify-between gap-2">
-          <h3 class="card-title">{{ t('knxHealth.view.settings') }}</h3>
+          <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ t('knxHealth.view.settings') }}</h3>
           <HelpButton help-id="knxdiagnostics-settings" />
         </div>
         <form class="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3" @submit.prevent="saveSettings">
@@ -173,7 +202,7 @@
             <input v-model="settingsForm.maintenance" type="checkbox" data-testid="knx-diag-maintenance" />
             {{ t('knxHealth.settings.maintenance') }}
           </label>
-          <label v-for="field in settingsFields" :key="field.key" class="text-xs text-slate-500">
+          <label v-for="field in settingsFields" :key="field.key" class="text-xs text-slate-500 dark:text-slate-400">
             {{ t(`knxHealth.settings.${field.key}`) }}
             <input v-model.number="settingsForm[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step || 1" class="input mt-1" :data-testid="`knx-diag-setting-${field.key}`" />
           </label>
@@ -192,6 +221,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { knxHealthApi } from '@/api/client'
 import KnxBusTrendChart from '@/components/knx/KnxBusTrendChart.vue'
+import KnxGroupAddressHealth from '@/components/knx/KnxGroupAddressHealth.vue'
 import Badge from '@/components/ui/Badge.vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
 import { useTz } from '@/composables/useTz'
@@ -205,6 +235,7 @@ import {
   eventKey,
   eventVariant,
   ratioPercent,
+  translatedEventParams,
 } from '@/utils/knxHealth'
 
 const REFRESH_MS = 10000
@@ -217,6 +248,7 @@ const selectedId = ref(null)
 const history = ref([])
 const historyMinutes = ref(60)
 const unknownSources = ref([])
+const groupAddresses = ref([])
 const events = ref([])
 const loading = ref(false)
 const error = ref('')
@@ -289,7 +321,7 @@ function distributionText(distribution) {
 }
 
 function eventParams(event) {
-  const params = { ...(event.params || {}) }
+  const params = translatedEventParams(event, t)
   if (params.ratio !== undefined) params.percent = ratioPercent(params.ratio)
   if (params.destination) params.destination = formatGa(params.destination, knxProject.groupAddressStyle)
   return params
@@ -318,10 +350,16 @@ async function loadHistory() {
   history.value = data.buckets ?? []
 }
 
+async function loadGroupAddresses() {
+  const { data } = await knxHealthApi.groupAddresses()
+  groupAddresses.value = data ?? []
+}
+
 async function loadSideData() {
   const [unknown, eventList] = await Promise.all([
     knxHealthApi.unknownSources(),
     knxHealthApi.events(selectedId.value ? { instance_id: selectedId.value, limit: 100 } : { limit: 100 }),
+    loadGroupAddresses(),
   ])
   unknownSources.value = unknown.data ?? []
   events.value = eventList.data ?? []
@@ -371,23 +409,3 @@ onBeforeUnmount(() => {
 })
 </script>
 
-<style scoped>
-.card {
-  border-radius: 0.5rem;
-  border: 1px solid rgb(226 232 240);
-  background: white;
-  padding: 1rem;
-}
-:global(.dark) .card {
-  border-color: rgb(51 65 85);
-  background: rgb(30 41 59);
-}
-.card-title {
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: rgb(51 65 85);
-}
-:global(.dark) .card-title {
-  color: rgb(226 232 240);
-}
-</style>

@@ -167,7 +167,11 @@ export const knxHealthApi = {
   listDevices:     ()               => api.get('/knx/health/devices'),
   getDevice:       (pa)             => api.get(`/knx/health/devices/${encodeURIComponent(pa)}`),
   setMonitoring:   (pa, data)       => api.put(`/knx/health/devices/${encodeURIComponent(pa)}/monitoring`, data),
-  check:           (pa, data = {})  => api.post(`/knx/health/devices/${encodeURIComponent(pa)}/check`, data, { timeout: 60_000 }),
+  check:           (pa)             => api.post(`/knx/health/devices/${encodeURIComponent(pa)}/check`, {}, { timeout: 60_000 }),
+  // Group addresses travel as `ga=…&ga=…` (FastAPI list query), never in the path: they contain slashes.
+  groupAddresses:  (gas = [])       => api.get('/knx/health/group-addresses', { params: { ga: gas }, paramsSerializer: { indexes: null } }),
+  setGaMonitoring: (data)           => api.put('/knx/health/group-addresses/monitoring', data),
+  checkGa:         (ga)             => api.post('/knx/health/group-addresses/check', { group_address: ga }, { timeout: 60_000 }),
   unknownSources:  ()               => api.get('/knx/health/unknown-sources'),
   instances:       ()               => api.get('/knx/health/instances'),
   history:         (id, minutes)    => api.get(`/knx/health/instances/${encodeURIComponent(id)}/history`, { params: { minutes } }),

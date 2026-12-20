@@ -132,9 +132,9 @@
                       {{ t(activeStateKey(healthByPa[device.pa].check?.state)) }}
                     </Badge>
                   </template>
-                  <span v-else class="text-slate-400">—</span>
+                  <span v-else class="text-slate-500 dark:text-slate-400">—</span>
                 </td>
-                <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ healthByPa[device.pa]?.last_seen_at ? fmtDateTime(healthByPa[device.pa].last_seen_at) : '—' }}</td>
+                <td class="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{{ healthByPa[device.pa]?.last_seen_at ? fmtDateTime(healthByPa[device.pa].last_seen_at) : '—' }}</td>
                 <td class="px-4 py-3 text-slate-600 dark:text-slate-300">{{ valueOrDash(device.manufacturer) }}</td>
                 <td class="px-4 py-3 font-mono text-slate-600 dark:text-slate-300">{{ valueOrDash(device.order_number) }}</td>
                 <td class="px-4 py-3 text-slate-600 dark:text-slate-300">

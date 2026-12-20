@@ -69,6 +69,9 @@ beforeEach(() => {
       ],
     }),
     setSettings: vi.fn().mockImplementation((id, data) => Promise.resolve({ data })),
+    groupAddresses: vi.fn().mockResolvedValue({ data: [gaHealth()] }),
+    setGaMonitoring: vi.fn().mockResolvedValue({ data: {} }),
+    checkGa: vi.fn(),
   }
   vi.doMock('@/api/client', () => ({ knxHealthApi, knxprojApi: { listGA: vi.fn().mockResolvedValue({ data: { items: [], group_address_style: 'ThreeLevel' } }) } }))
 })
@@ -78,11 +81,26 @@ afterEach(() => {
   vi.doUnmock('@/api/client')
 })
 
+function gaHealth(overrides = {}) {
+  return {
+    group_address: '1/2/3',
+    name: 'Aussentemperatur',
+    datapoints: [{ id: 'dp-1', name: 'Temperatur aussen' }],
+    monitoring: { method: 'ga_passive', enabled: true, adapter_instance_id: null, interval_s: 3600, timeout_s: 3, fail_threshold: 3, recover_threshold: 2, passive_window_s: 3600, expected_source: null },
+    check: { state: 'reachable', alarm_active: false, last_checked_at: null, last_error_code: null, last_error_params: {} },
+    last_seen_at: null,
+    last_source: null,
+    ...overrides,
+  }
+}
+
 async function mountView() {
   const pinia = createPinia()
   setActivePinia(pinia)
   const { default: View } = await import('@/views/KnxDiagnosticsView.vue')
-  const wrapper = mount(View, { global: { plugins: [pinia] } })
+  const wrapper = mount(View, {
+    global: { plugins: [pinia], stubs: { RouterLink: { props: ['to'], template: '<a :data-to="JSON.stringify(to)"><slot /></a>' } } },
+  })
   await flushPromises()
   return wrapper
 }
@@ -109,6 +127,24 @@ describe('KnxDiagnosticsView (#1474)', () => {
     expect(events[0].text()).toContain('2/1/14')
     expect(events[1].text()).toContain('KNX-Verbindung verloren')
     expect(wrapper.find('[data-testid="knx-diag-evidence"]').text()).toContain('100 Frames')
+  })
+
+  it('lists the monitored group addresses with their datapoints and reloads after a change', async () => {
+    const wrapper = await mountView()
+    expect(knxHealthApi.groupAddresses).toHaveBeenCalledWith()
+    const row = wrapper.find('[data-testid="knx-diag-ga-1/2/3"]')
+    expect(row.text()).toContain('1/2/3')
+    expect(row.text()).toContain('Aussentemperatur')
+    const link = row.find('[data-testid="knx-diag-ga-datapoint"]')
+    expect(link.text()).toBe('Temperatur aussen')
+    expect(JSON.parse(link.attributes('data-to'))).toEqual({ name: 'DataPointDetail', params: { id: 'dp-1' } })
+    expect(row.find('[data-testid="knx-ga-health-state"]').text()).toBe('Liefert Werte')
+    const calls = knxHealthApi.groupAddresses.mock.calls.length
+    knxHealthApi.groupAddresses.mockResolvedValue({ data: [gaHealth({ name: '', datapoints: [] })] })
+    row.findComponent({ name: 'KnxGroupAddressHealth' }).vm.$emit('changed', '1/2/3')
+    await flushPromises()
+    expect(knxHealthApi.groupAddresses.mock.calls.length).toBe(calls + 1)
+    expect(wrapper.find('[data-testid="knx-diag-ga-1/2/3"]').findAll('[data-testid="knx-diag-ga-datapoint"]')).toHaveLength(0)
   })
 
   it('switches instances and marks unavailable rates', async () => {
@@ -152,6 +188,7 @@ describe('KnxDiagnosticsView (#1474)', () => {
     knxHealthApi.instances.mockResolvedValue({ data: [] })
     knxHealthApi.unknownSources.mockResolvedValue({ data: [] })
     knxHealthApi.events.mockResolvedValue({ data: [] })
+    knxHealthApi.groupAddresses.mockResolvedValue({ data: [] })
     const wrapper = await mountView()
     expect(wrapper.find('[data-testid="knx-diag-empty"]').exists()).toBe(true)
     expect(knxHealthApi.history).not.toHaveBeenCalled()
@@ -162,6 +199,7 @@ describe('KnxDiagnosticsView (#1474)', () => {
     knxHealthApi.instances.mockResolvedValue({ data: null })
     knxHealthApi.unknownSources.mockResolvedValue({ data: null })
     knxHealthApi.events.mockResolvedValue({ data: null })
+    knxHealthApi.groupAddresses.mockResolvedValue({ data: null })
     const wrapper = await mountView()
     expect(wrapper.find('[data-testid="knx-diag-empty"]').exists()).toBe(true)
   })
@@ -170,7 +208,9 @@ describe('KnxDiagnosticsView (#1474)', () => {
     knxHealthApi.history.mockResolvedValue({ data: {} })
     knxHealthApi.unknownSources.mockResolvedValue({ data: [] })
     knxHealthApi.events.mockResolvedValue({ data: [] })
+    knxHealthApi.groupAddresses.mockResolvedValue({ data: [] })
     const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="knx-diag-ga-empty"]').text()).toContain('KNX-Binding eines Datenpunkts')
     expect(wrapper.find('[data-testid="knx-bus-trend-empty"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('Alle beobachteten Adressen sind im Projekt.')
   })

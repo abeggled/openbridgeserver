@@ -3,9 +3,9 @@
     <div class="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
       <span class="inline-flex items-center gap-1.5"><span class="legend-swatch" style="background: var(--series-1)" />{{ t('knxHealth.trend.logical') }}</span>
       <span class="inline-flex items-center gap-1.5"><span class="legend-swatch" style="background: var(--series-2)" />{{ t('knxHealth.trend.repeated') }}</span>
-      <span class="ml-auto text-slate-500">{{ t('knxHealth.trend.unit') }}</span>
+      <span class="ml-auto text-slate-500 dark:text-slate-400">{{ t('knxHealth.trend.unit') }}</span>
     </div>
-    <div v-if="!bars.length" class="py-8 text-center text-sm text-slate-500" data-testid="knx-bus-trend-empty">{{ t('knxHealth.trend.empty') }}</div>
+    <div v-if="!bars.length" class="py-8 text-center text-sm text-slate-500 dark:text-slate-400" data-testid="knx-bus-trend-empty">{{ t('knxHealth.trend.empty') }}</div>
     <div v-else class="relative mt-2" @mouseleave="hovered = null">
       <svg :viewBox="`0 0 ${WIDTH} ${HEIGHT}`" class="h-40 w-full" preserveAspectRatio="none" role="img" :aria-label="t('knxHealth.trend.aria')">
         <line :x1="0" :x2="WIDTH" :y1="PLOT_BOTTOM" :y2="PLOT_BOTTOM" class="axis" />
@@ -40,7 +40,7 @@
           />
         </g>
       </svg>
-      <div class="pointer-events-none absolute left-0 top-0 text-[10px] text-slate-500">{{ maxValue }}</div>
+      <div class="pointer-events-none absolute left-0 top-0 text-[10px] text-slate-500 dark:text-slate-400">{{ maxValue }}</div>
       <div
         v-if="hovered"
         class="pointer-events-none absolute top-2 z-10 rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 shadow dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
@@ -52,15 +52,15 @@
         <div>{{ t('knxHealth.trend.repeated') }}: {{ hovered.bucket.repeated_in }}</div>
         <div>{{ t('knxHealth.trend.own') }}: {{ hovered.bucket.frames_out }}</div>
       </div>
-      <div class="mt-1 flex justify-between text-[10px] text-slate-500">
+      <div class="mt-1 flex justify-between text-[10px] text-slate-500 dark:text-slate-400">
         <span>{{ fmtChartLabel(bars[0].bucket.bucket_start) }}</span>
         <span>{{ fmtChartLabel(bars[bars.length - 1].bucket.bucket_start) }}</span>
       </div>
     </div>
     <details v-if="bars.length" class="mt-2 text-xs text-slate-600 dark:text-slate-300">
-      <summary class="cursor-pointer text-slate-500">{{ t('knxHealth.trend.table') }}</summary>
+      <summary class="cursor-pointer text-slate-500 dark:text-slate-400">{{ t('knxHealth.trend.table') }}</summary>
       <table class="mt-1 w-full text-left" data-testid="knx-bus-trend-table">
-        <thead class="text-slate-500">
+        <thead class="text-slate-500 dark:text-slate-400">
           <tr>
             <th class="py-0.5">{{ t('knxHealth.trend.minute') }}</th>
             <th>{{ t('knxHealth.trend.logical') }}</th>
@@ -131,7 +131,7 @@ const bars = computed(() => {
   --series-2: #f47230;
   --axis: #cbd5e1;
 }
-:global(.dark) .viz-root {
+:global(.dark .viz-root) {
   --series-1: #338ced;
   --series-2: #e76624;
   --axis: #475569;

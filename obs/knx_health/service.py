@@ -7,8 +7,9 @@ instances stay completely separate. The service owns:
 
 * the passive observations (last seen per instance and physical address),
 * the bus aggregation and its threshold events,
-* the monitoring scheduler (rate limit, jitter, startup delay, no catch-up,
-  maintenance mode) and the manual "check now",
+* the monitoring scheduler of devices (PA check) and group addresses (read,
+  passive watch) — rate limit, jitter, startup delay, no catch-up, maintenance
+  mode — and the manual "check now",
 * persistence (batched every :data:`FLUSH_INTERVAL_S`) and retention.
 
 Nothing here publishes a ``DataValueEvent``: diagnostics never travel on the
@@ -34,7 +35,9 @@ from obs.knx_health.models import (
     ActiveState,
     CheckOutcome,
     CheckStateOut,
+    DeviceMonitoringConfig,
     DiagnosticEventOut,
+    GroupAddressMonitoringConfig,
     InstanceSettings,
     MonitoringConfig,
     MonitoringMethod,
@@ -43,8 +46,11 @@ from obs.knx_health.models import (
 )
 from obs.knx_health.monitoring import (
     ACTIVE_METHODS,
+    DEVICE,
+    GROUP_ADDRESS,
     CheckState,
     RateLimiter,
+    Target,
     apply_outcome,
     first_due_after_connect,
     next_due,
@@ -64,7 +70,7 @@ MAX_OBSERVED_SOURCES = 4096
 
 # Outcome codes that describe OBS' own situation rather than the device. A
 # manual check refused for one of them is returned but not folded into the state.
-_PRECHECK_CODES = frozenset({"maintenance", "adapterDisconnected", "rateLimited", "noInstance", "methodNone"})
+_PRECHECK_CODES = frozenset({"maintenance", "adapterDisconnected", "rateLimited", "noInstance"})
 
 
 class InstanceDiagnostics:
@@ -86,6 +92,9 @@ class InstanceDiagnostics:
         self.evidence: Counter = Counter()
         self.was_connected = False
         self.ready_at: datetime | None = None
+        # Since when the bus is observed without a gap (the last connect): a passive
+        # watch can only call a group address silent after one window from here.
+        self.observing_since: datetime | None = None
         self.rate_limiter = RateLimiter(service.settings_for(instance_id).max_checks_per_minute)
         self.check_lock = asyncio.Lock()
         self.diag_telegrams: dict[int, Any] = {}
@@ -189,11 +198,15 @@ class KnxHealthService:
         # PA → instance ids with an observation; keeps per-device lookups independent of the table size.
         self._instances_by_pa: dict[str, set[str]] = {}
         self._dirty_observations: set[tuple[str, str]] = set()
-        self._monitoring: dict[str, MonitoringConfig] = {}
-        self._check_states: dict[str, CheckState] = {}
-        self._dirty_states: set[str] = set()
-        self._watched_pairs: set[tuple[str, str]] = set()
-        self._pair_last_seen: dict[tuple[str, str], tuple[datetime, str]] = {}
+        self._monitoring: dict[Target, MonitoringConfig] = {}
+        self._check_states: dict[Target, CheckState] = {}
+        self._dirty_states: set[Target] = set()
+        # Passive watches: group address → last frame (time, instance, source); and
+        # (group address, expected source) → last frame of that source (time, instance).
+        self._watched_gas: set[str] = set()
+        self._watched_ga_sources: set[tuple[str, str]] = set()
+        self._ga_last_seen: dict[str, tuple[datetime, str, str]] = {}
+        self._ga_source_last_seen: dict[tuple[str, str], tuple[datetime, str]] = {}
         self._task: asyncio.Task | None = None
         self._check_tasks: set[asyncio.Task] = set()
         self._event_tasks: set[asyncio.Task] = set()
@@ -227,7 +240,7 @@ class KnxHealthService:
         for state in self._check_states.values():
             # Scheduling restarts after the startup delay; nothing is caught up.
             state.next_check_at = None
-        self._rebuild_watched_pairs()
+        self._rebuild_watched()
 
     async def stop(self) -> None:
         self._started = False
@@ -270,7 +283,9 @@ class KnxHealthService:
             dirty_obs, self._dirty_observations = self._dirty_observations, set()
             await store.upsert_observations(self._db, [self._observations[key] for key in dirty_obs if key in self._observations])
             dirty_states, self._dirty_states = self._dirty_states, set()
-            await store.save_check_states(self._db, {pa: self._check_states[pa] for pa in dirty_states if pa in self._check_states}, now)
+            await store.save_check_states(
+                self._db, {target: self._check_states[target] for target in dirty_states if target in self._check_states}, now
+            )
             for diag in list(self._instances.values()):
                 await store.insert_buckets(self._db, diag.instance_id, diag.aggregator.take_pending())
         except Exception:
@@ -319,13 +334,16 @@ class KnxHealthService:
         now = self.now()
         if connected:
             diag.ready_at = now + timedelta(seconds=diag.settings.startup_delay_s)
-            if not diag.was_connected and diag.evidence["connection_losses"]:
-                self._emit("connection_restored", "info", instance_id=instance_id)
+            if not diag.was_connected:
+                diag.observing_since = now
+                if diag.evidence["connection_losses"]:
+                    self._emit("connection_restored", "info", instance_id=instance_id)
             diag.was_connected = True
             self._reschedule_instance(diag)
         elif diag.was_connected:
             diag.was_connected = False
             diag.ready_at = None
+            diag.observing_since = None
             diag.aggregator.roll(now)
             diag.aggregator.count("connection_losses")
             diag.evidence["connection_losses"] += 1
@@ -342,7 +360,8 @@ class KnxHealthService:
             instance_ids.discard(instance_id)
             if not instance_ids:
                 self._instances_by_pa.pop(key[1], None)
-        self._pair_last_seen = {key: value for key, value in self._pair_last_seen.items() if value[1] != instance_id}
+        self._ga_last_seen = {key: value for key, value in self._ga_last_seen.items() if value[1] != instance_id}
+        self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if value[1] != instance_id}
 
     def forget_all(self) -> None:
         """Factory reset: drop every in-memory state (the tables were emptied by the caller)."""
@@ -355,7 +374,8 @@ class KnxHealthService:
         self._monitoring.clear()
         self._check_states.clear()
         self._dirty_states.clear()
-        self._rebuild_watched_pairs()
+        self._ga_last_seen.clear()
+        self._rebuild_watched()
 
     # ------------------------------------------------------------------
     # Passive observation
@@ -386,8 +406,31 @@ class KnxHealthService:
             frame_count=int(observation.get("frame_count") or 0) + 1,
         )
         self._dirty_observations.add(key)
-        if frame.destination_group is not None and (frame.source, frame.destination_group) in self._watched_pairs:
-            self._pair_last_seen[(frame.source, frame.destination_group)] = (now, diag.instance_id)
+        ga = frame.destination_group
+        if ga is not None:
+            # Every group address, watched or not (bounded: the 16-bit address space), so a
+            # new watch knows the last telegram at once and the overview can show it.
+            self._ga_last_seen[ga] = (now, diag.instance_id, frame.source)
+            if ga in self._watched_gas:
+                if (ga, frame.source) in self._watched_ga_sources:
+                    self._ga_source_last_seen[(ga, frame.source)] = (now, diag.instance_id)
+                self._wake_passive(ga, frame.source, now)
+
+    def _wake_passive(self, group_address: str, source: str, now: datetime) -> None:
+        """A telegram on a watched address settles a watch that is not yet known good at once.
+
+        Without this, a watch that failed would stay failed until its next
+        evaluation, a whole window later, although the address is alive again.
+        """
+        target = (GROUP_ADDRESS, group_address)
+        config = self._monitoring[target]
+        expected = getattr(config, "expected_source", None)
+        if not config.active or (expected and expected != source):
+            return
+        state = self._check_states.setdefault(target, CheckState())
+        if state.state is not ActiveState.REACHABLE:
+            state.next_check_at = now
+            self._dirty_states.add(target)
 
     def observations_for(self, individual_address: str) -> list[ObservationOut]:
         result = []
@@ -417,8 +460,8 @@ class KnxHealthService:
         return set(self._instances_by_pa)
 
     def stale_after_s(self, individual_address: str) -> int:
-        config = self._monitoring.get(individual_address)
-        if config is not None and config.stale_after_s:
+        config = self._monitoring.get((DEVICE, individual_address))
+        if isinstance(config, DeviceMonitoringConfig) and config.stale_after_s:
             return int(config.stale_after_s)
         observations = self.observations_for(individual_address)
         instance_id = (config.adapter_instance_id if config else None) or (observations[0].adapter_instance_id if observations else None)
@@ -430,11 +473,24 @@ class KnxHealthService:
     # Monitoring configuration and state
     # ------------------------------------------------------------------
 
-    def monitoring_for(self, individual_address: str) -> MonitoringConfig:
-        return self._monitoring.get(individual_address) or MonitoringConfig()
+    def monitoring_for(self, individual_address: str) -> DeviceMonitoringConfig:
+        config = self._monitoring.get((DEVICE, individual_address))
+        return config if isinstance(config, DeviceMonitoringConfig) else DeviceMonitoringConfig()
 
-    def check_state_out(self, individual_address: str) -> CheckStateOut:
-        state = self._check_states.get(individual_address)
+    def ga_monitoring_for(self, group_address: str) -> GroupAddressMonitoringConfig:
+        config = self._monitoring.get((GROUP_ADDRESS, group_address))
+        return config if isinstance(config, GroupAddressMonitoringConfig) else GroupAddressMonitoringConfig()
+
+    def monitored_group_addresses(self) -> list[str]:
+        return sorted(address for kind, address in self._monitoring if kind == GROUP_ADDRESS)
+
+    def ga_last_seen(self, group_address: str) -> tuple[str, str] | None:
+        """Last frame seen on a group address since OBS started: (ISO time, source)."""
+        seen = self._ga_last_seen.get(group_address)
+        return (seen[0].isoformat(), seen[2]) if seen is not None else None
+
+    def check_state_out(self, target: Target) -> CheckStateOut:
+        state = self._check_states.get(target)
         if state is None:
             return CheckStateOut()
         return CheckStateOut(
@@ -451,20 +507,48 @@ class KnxHealthService:
             next_check_at=state.next_check_at.isoformat() if state.next_check_at else None,
         )
 
-    async def set_monitoring(self, individual_address: str, config: MonitoringConfig) -> MonitoringConfig:
-        previous = self._monitoring.get(individual_address)
-        await store.save_monitoring(self._db, individual_address, config, self.now())
-        self._monitoring[individual_address] = config
-        state = self._check_states.get(individual_address)
-        if previous is None or previous.method is not config.method or previous.group_address != config.group_address:
-            # A new method or target starts a fresh series; the old one described something else.
-            state = self._check_states[individual_address] = CheckState()
-        elif state is None:
-            state = self._check_states[individual_address] = CheckState()
-        state.next_check_at = None
-        self._dirty_states.add(individual_address)
-        self._rebuild_watched_pairs()
+    async def set_monitoring(self, individual_address: str, config: DeviceMonitoringConfig) -> DeviceMonitoringConfig:
+        await store.save_device_monitoring(self._db, individual_address, config, self.now())
+        self._remember(
+            (DEVICE, individual_address),
+            config,
+            lambda previous: previous.method is not config.method,
+        )
         return config
+
+    async def set_ga_monitoring(self, group_address: str, config: GroupAddressMonitoringConfig) -> GroupAddressMonitoringConfig:
+        target = (GROUP_ADDRESS, group_address)
+        if not config.enabled and config.method is MonitoringMethod.NONE:
+            # Switched off completely: nothing left to show in the overview.
+            await store.delete_ga_monitoring(self._db, group_address)
+            self._monitoring.pop(target, None)
+            self._check_states.pop(target, None)
+            self._dirty_states.discard(target)
+            self._rebuild_watched()
+            return config
+        await store.save_ga_monitoring(self._db, group_address, config, self.now())
+        self._remember(
+            target,
+            config,
+            # Another method, expectation or window asks another question: its old answer would mislead.
+            lambda previous: (
+                previous.method is not config.method
+                or getattr(previous, "expected_source", None) != config.expected_source
+                or getattr(previous, "passive_window_s", None) != config.passive_window_s
+            ),
+        )
+        return config
+
+    def _remember(self, target: Target, config: MonitoringConfig, starts_new_series: Callable[[MonitoringConfig], bool]) -> None:
+        previous = self._monitoring.get(target)
+        self._monitoring[target] = config
+        state = self._check_states.get(target)
+        if state is None or previous is None or starts_new_series(previous):
+            # A new method or expectation starts a fresh series; the old one described something else.
+            state = self._check_states[target] = CheckState()
+        state.next_check_at = None
+        self._dirty_states.add(target)
+        self._rebuild_watched()
 
     async def set_instance_settings(self, instance_id: str, settings: InstanceSettings) -> InstanceSettings:
         previous = self.settings_for(instance_id)
@@ -480,36 +564,45 @@ class KnxHealthService:
                 self._reschedule_instance(diag)
         return settings
 
-    def _rebuild_watched_pairs(self) -> None:
-        self._watched_pairs = {
-            (pa, config.group_address)
-            for pa, config in self._monitoring.items()
-            if config.method is MonitoringMethod.GA_PASSIVE and config.group_address
-        }
-        self._pair_last_seen = {key: value for key, value in self._pair_last_seen.items() if key in self._watched_pairs}
+    def _rebuild_watched(self) -> None:
+        passive = [
+            (address, config)
+            for (kind, address), config in self._monitoring.items()
+            if kind == GROUP_ADDRESS and isinstance(config, GroupAddressMonitoringConfig) and config.method is MonitoringMethod.GA_PASSIVE
+        ]
+        self._watched_gas = {address for address, _ in passive}
+        self._watched_ga_sources = {(address, config.expected_source) for address, config in passive if config.expected_source}
+        self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if key in self._watched_ga_sources}
 
-    def resolve_instance(self, individual_address: str, config: MonitoringConfig) -> InstanceDiagnostics | None:
-        """Instance a device is checked through: configured, else where it was seen last, else the only one."""
+    def resolve_instance(self, target: Target, config: MonitoringConfig) -> InstanceDiagnostics | None:
+        """Instance a target is checked through.
+
+        Configured instance, else where the device (or the expected sender of a
+        group address) was seen last, else the only running one.
+        """
         if config.adapter_instance_id:
             diag = self._instances.get(config.adapter_instance_id)
             return diag if diag is not None and diag.running else None
-        for observation in self.observations_for(individual_address):
-            diag = self._instances.get(observation.adapter_instance_id)
-            if diag is not None and diag.running:
-                return diag
+        kind, address = target
+        source = address if kind == DEVICE else getattr(config, "expected_source", None)
+        if source:
+            for observation in self.observations_for(source):
+                diag = self._instances.get(observation.adapter_instance_id)
+                if diag is not None and diag.running:
+                    return diag
         running = [diag for diag in self._instances.values() if diag.running]
         return running[0] if len(running) == 1 else None
 
     def _reschedule_instance(self, diag: InstanceDiagnostics) -> None:
         ready_at = diag.ready_at or self.now()
-        for pa, config in self._monitoring.items():
-            if not config.enabled or config.method is MonitoringMethod.NONE:
+        for target, config in self._monitoring.items():
+            if not config.active:
                 continue
-            if self.resolve_instance(pa, config) is not diag:
+            if self.resolve_instance(target, config) is not diag:
                 continue
-            state = self._check_states.setdefault(pa, CheckState())
-            state.next_check_at = first_due_after_connect(ready_at, config, self._rng)
-            self._dirty_states.add(pa)
+            state = self._check_states.setdefault(target, CheckState())
+            state.next_check_at = first_due_after_connect(ready_at, config, self._rng, observing_since=diag.observing_since)
+            self._dirty_states.add(target)
 
     # ------------------------------------------------------------------
     # Scheduler
@@ -517,74 +610,86 @@ class KnxHealthService:
 
     def schedule_checks(self, now: datetime) -> None:
         """Start every due check the rate limit allows. Runs once per tick."""
-        due: list[tuple[datetime, str, MonitoringConfig, InstanceDiagnostics]] = []
-        for pa, config in self._monitoring.items():
-            if not config.enabled or config.method is MonitoringMethod.NONE:
+        due: list[tuple[datetime, Target, MonitoringConfig, InstanceDiagnostics]] = []
+        for target, config in self._monitoring.items():
+            if not config.active:
                 continue
-            diag = self.resolve_instance(pa, config)
+            diag = self.resolve_instance(target, config)
             if diag is None or diag.settings.maintenance or diag.ready_at is None or not diag.bus_connected():
                 continue
-            state = self._check_states.setdefault(pa, CheckState())
+            state = self._check_states.setdefault(target, CheckState())
             if state.next_check_at is None:
-                state.next_check_at = first_due_after_connect(max(diag.ready_at, now), config, self._rng)
-                self._dirty_states.add(pa)
+                state.next_check_at = first_due_after_connect(max(diag.ready_at, now), config, self._rng, observing_since=diag.observing_since)
+                self._dirty_states.add(target)
                 continue
             if now < diag.ready_at or now < state.next_check_at:
                 continue
-            due.append((state.next_check_at, pa, config, diag))
+            due.append((state.next_check_at, target, config, diag))
         due.sort(key=lambda item: (item[0], item[1]))
-        for _, pa, config, diag in due:
+        for _, target, config, diag in due:
             if config.method is MonitoringMethod.GA_PASSIVE:
-                self._apply(pa, config, self._passive_outcome(pa, config, diag, now), now)
+                self._apply(target, config, self._passive_outcome(target[1], config, diag, now), now, diag.instance_id)
                 continue
             if diag.check_lock.locked() or not diag.rate_limiter.allows(now):
                 continue
             diag.rate_limiter.note(now)
-            task = asyncio.ensure_future(self._run_scheduled(pa, config, diag))
+            task = asyncio.ensure_future(self._run_scheduled(target, config, diag))
             self._check_tasks.add(task)
             task.add_done_callback(self._check_tasks.discard)
 
-    async def _run_scheduled(self, pa: str, config: MonitoringConfig, diag: InstanceDiagnostics) -> None:
+    async def _run_scheduled(self, target: Target, config: MonitoringConfig, diag: InstanceDiagnostics) -> None:
         try:
-            outcome = await self._execute(pa, config.method, config, diag)
+            outcome = await self._execute(target, config.method, config, diag)
         except Exception as exc:
-            logger.exception("KNX diagnostics: check of %s failed", pa)
+            logger.exception("KNX diagnostics: check of %s %s failed", *target)
             outcome = CheckOutcome(kind=OutcomeKind.BLOCKED, method=config.method, code="internalError", params={"error": str(exc)})
-        self._apply(pa, config, outcome, self.now())
+        self._apply(target, config, outcome, self.now(), diag.instance_id)
 
-    def _passive_outcome(self, pa: str, config: MonitoringConfig, diag: InstanceDiagnostics, now: datetime) -> CheckOutcome:
-        seen = self._pair_last_seen.get((pa, config.group_address or ""))
+    def _passive_outcome(self, group_address: str, config: MonitoringConfig, diag: InstanceDiagnostics, now: datetime) -> CheckOutcome:
+        expected = getattr(config, "expected_source", None)
+        # Both tables hold (time, instance, ...): with an expectation only that sender counts.
+        seen: tuple[Any, ...] | None = self._ga_source_last_seen.get((group_address, expected)) if expected else self._ga_last_seen.get(group_address)
         last_seen = seen[0] if seen is not None and (not config.adapter_instance_id or seen[1] == diag.instance_id) else None
-        return ga_passive_outcome(last_seen, int(config.passive_window_s or 0), now, config.group_address or "")
-
-    def _apply(self, pa: str, config: MonitoringConfig, outcome: CheckOutcome, now: datetime) -> None:
-        state = self._check_states.setdefault(pa, CheckState())
-        transition = apply_outcome(state, outcome, config, now)
-        if config.enabled and config.method is not MonitoringMethod.NONE:
-            state.next_check_at = next_due(now, config, self._rng)
-        self._dirty_states.add(pa)
-        if outcome.code == "addressConflict":
-            self._emit(
-                "address_conflict",
-                "warning",
-                individual_address=pa,
-                params={"responses": len(outcome.responders)},
+        window_s = int(getattr(config, "passive_window_s", None) or 0)
+        observed_s = (now - diag.observing_since).total_seconds() if diag.observing_since is not None else 0.0
+        if last_seen is None and observed_s < window_s:
+            # Silence is only a finding after one full window of observation.
+            return CheckOutcome(
+                kind=OutcomeKind.BLOCKED,
+                method=MonitoringMethod.GA_PASSIVE,
+                code="windowNotElapsed",
+                params={"group_address": group_address, "window_s": window_s, "remaining_s": round(window_s - observed_s)},
             )
+        return ga_passive_outcome(last_seen, window_s, now, group_address)
+
+    def _apply(self, target: Target, config: MonitoringConfig, outcome: CheckOutcome, now: datetime, instance_id: str | None = None) -> None:
+        """Fold an outcome into the target's state; events name the instance the check ran through."""
+        kind, address = target
+        state = self._check_states.setdefault(target, CheckState())
+        transition = apply_outcome(state, outcome, config, now)
+        if config.active:
+            state.next_check_at = next_due(now, config, self._rng)
+        self._dirty_states.add(target)
+        # Device events carry the physical address, group address events the group address.
+        prefix = "device" if kind == DEVICE else "ga"
+        where: dict[str, Any] = {"individual_address": address} if kind == DEVICE else {"group_address": address}
+        where["instance_id"] = instance_id
+        if outcome.code == "addressConflict":
+            self._emit("address_conflict", "warning", **where, params={"responses": len(outcome.responders)})
         if transition.alarm_raised:
             self._emit(
-                "device_unreachable",
+                f"{prefix}_unreachable",
                 "error",
-                individual_address=pa,
-                group_address=config.group_address if outcome.method is not MonitoringMethod.PA_CHECK else None,
+                **where,
                 params={"method": outcome.method.value, "cause": outcome.code, "failures": state.consecutive_fail},
             )
         elif transition.alarm_cleared:
-            self._emit("device_recovered", "info", individual_address=pa, params={"method": outcome.method.value})
+            self._emit(f"{prefix}_recovered", "info", **where, params={"method": outcome.method.value})
         elif transition.changed:
             self._emit(
-                "device_state_changed",
+                f"{prefix}_state_changed",
                 "warning" if transition.current in (ActiveState.SUSPECT, ActiveState.BLOCKED, ActiveState.UNSUPPORTED) else "info",
-                individual_address=pa,
+                **where,
                 params={"previous": transition.previous.value, "current": transition.current.value, "cause": outcome.code},
             )
 
@@ -592,18 +697,20 @@ class KnxHealthService:
     # Checks
     # ------------------------------------------------------------------
 
-    async def check_now(self, individual_address: str, method: MonitoringMethod | None = None) -> tuple[CheckOutcome, CheckStateOut]:
-        """Manual "check now". Refusals for OBS' own situation are returned without touching the state."""
+    async def check_now(self, individual_address: str) -> tuple[CheckOutcome, CheckStateOut]:
+        """Manual PA check of a device, whatever its scheduled monitoring is."""
         config = self.monitoring_for(individual_address)
-        chosen = method or (config.method if config.method is not MonitoringMethod.NONE else MonitoringMethod.PA_CHECK)
-        if chosen is MonitoringMethod.NONE:
-            return CheckOutcome(kind=OutcomeKind.UNSUPPORTED, method=chosen, code="methodNone"), self.check_state_out(individual_address)
-        if chosen in (MonitoringMethod.GA_READ, MonitoringMethod.GA_PASSIVE) and not config.group_address:
-            return (
-                CheckOutcome(kind=OutcomeKind.UNSUPPORTED, method=chosen, code="noGroupAddress"),
-                self.check_state_out(individual_address),
-            )
-        diag = self.resolve_instance(individual_address, config)
+        return await self._check_target((DEVICE, individual_address), config, MonitoringMethod.PA_CHECK)
+
+    async def check_ga_now(self, group_address: str) -> tuple[CheckOutcome, CheckStateOut]:
+        """Manual check of a group address: its configured method, a read by default."""
+        config = self.ga_monitoring_for(group_address)
+        method = config.method if config.method is not MonitoringMethod.NONE else MonitoringMethod.GA_READ
+        return await self._check_target((GROUP_ADDRESS, group_address), config, method)
+
+    async def _check_target(self, target: Target, config: MonitoringConfig, method: MonitoringMethod) -> tuple[CheckOutcome, CheckStateOut]:
+        """Refusals for OBS' own situation are returned without touching the state."""
+        diag = self.resolve_instance(target, config)
         now = self.now()
         refusal: str | None = None
         params: dict[str, Any] = {}
@@ -613,40 +720,40 @@ class KnxHealthService:
             refusal = "maintenance"
         elif not diag.bus_connected():
             refusal = "adapterDisconnected"
-        elif chosen in ACTIVE_METHODS and (diag.check_lock.locked() or not diag.rate_limiter.allows(now)):
+        elif method in ACTIVE_METHODS and (diag.check_lock.locked() or not diag.rate_limiter.allows(now)):
             refusal = "rateLimited"
             params = {"retry_after_s": round(max(diag.rate_limiter.wait_s(now), 1.0), 1)}
         if refusal is not None:
-            return CheckOutcome(kind=OutcomeKind.BLOCKED, method=chosen, code=refusal, params=params), self.check_state_out(individual_address)
+            return CheckOutcome(kind=OutcomeKind.BLOCKED, method=method, code=refusal, params=params), self.check_state_out(target)
         assert diag is not None
-        if chosen is MonitoringMethod.GA_PASSIVE:
-            outcome = self._passive_outcome(individual_address, config, diag, now)
+        if method is MonitoringMethod.GA_PASSIVE:
+            outcome = self._passive_outcome(target[1], config, diag, now)
         else:
             diag.rate_limiter.note(now)
-            outcome = await self._execute(individual_address, chosen, config, diag)
+            outcome = await self._execute(target, method, config, diag)
         if outcome.code not in _PRECHECK_CODES:
-            self._apply(individual_address, config, outcome, self.now())
-        return outcome, self.check_state_out(individual_address)
+            self._apply(target, config, outcome, self.now(), diag.instance_id)
+        return outcome, self.check_state_out(target)
 
-    async def _execute(self, pa: str, method: MonitoringMethod, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
+    async def _execute(self, target: Target, method: MonitoringMethod, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
         async with diag.check_lock:
             if diag.xknx is None or not diag.bus_connected():
                 return CheckOutcome(kind=OutcomeKind.BLOCKED, method=method, code="adapterDisconnected")
+            address = target[1]
             if method is MonitoringMethod.PA_CHECK:
-                diag.diag_pa_pending.add(pa)
+                diag.diag_pa_pending.add(address)
                 try:
-                    return await pa_check(diag.xknx, pa, config.timeout_s)
+                    return await pa_check(diag.xknx, address, config.timeout_s)
                 finally:
-                    diag.diag_pa_pending.discard(pa)
-            return await self._ga_read(pa, config, diag)
+                    diag.diag_pa_pending.discard(address)
+            return await self._ga_read(address, config, diag)
 
-    async def _ga_read(self, pa: str, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
+    async def _ga_read(self, ga: str, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
         from xknx.telegram import GroupAddress, Telegram
         from xknx.telegram.apci import GroupValueRead
 
-        ga = config.group_address or ""
         loop = asyncio.get_running_loop()
-        waiter = GroupReadWaiter(ga, pa, loop.time())
+        waiter = GroupReadWaiter(ga, getattr(config, "expected_source", None), loop.time())
         diag.ga_waiters.setdefault(ga, []).append(waiter)
         diag.diag_read_until[ga] = time.monotonic() + config.timeout_s + DIAGNOSTIC_RESPONSE_GRACE_S
         telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())

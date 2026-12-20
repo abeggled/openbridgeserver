@@ -46,7 +46,7 @@ For the last minute and the last five minutes:
 - **Logical telegrams/s** — frames without repetitions.
 - **Repeated frames** and **repeat ratio** — only frames whose repeat flag says so. Two
   identical telegrams without that flag are two logical telegrams.
-- **OBS' own frames**, of which **check telegrams** of the device monitoring — listed apart.
+- **OBS' own frames**, of which **check telegrams** of the monitoring (PA checks and group reads) — listed apart.
 - **Confirmation errors**, **confirmation timeouts**, **parse/unsupported errors**,
   **undecryptable Data Secure telegrams** and **connection losses**.
 - Distribution of **hop count** and **priority**.
@@ -66,6 +66,14 @@ destination pairs with the most repetitions of the last five minutes. The source
 who **sent** a frame — not necessarily who caused the repetition (e.g. a receiver that does not
 acknowledge).
 
+## Monitored group addresses {#knxdiagnostics-groupaddresses}
+
+Every group address with monitoring set up, with its name from the ETS project, the
+datapoints whose KNX binding uses it, state, cause and last telegram. Setting up, changing and
+removing the monitoring and "Check now" work here as at the
+[datapoint](../datapoints/detail.md#datapoints-detail-bindings). The group address check is
+separate from the device health: it checks a function, not one particular device.
+
 ## Unknown addresses {#knxdiagnostics-unknown}
 
 Physical addresses that send on the bus but are not in the imported project. They are shown,
@@ -73,8 +81,8 @@ not created as devices.
 
 ## Diagnostic events {#knxdiagnostics-events}
 
-State changes of the device monitoring (unreachable, reachable again, possible address
-conflict), threshold changes of the bus health, connection loss and restoration, and switching
+State changes of the device and group address monitoring (device unreachable or group
+address delivers no values, all-clear, possible address conflict), threshold changes of the bus health, connection loss and restoration, and switching
 maintenance mode on and off. Events never flow into datapoints or the monitor.
 
 ## Settings {#knxdiagnostics-settings}
@@ -86,5 +94,7 @@ Per adapter instance:
 - **Max. active checks per minute** — global rate limit for PA checks and group reads of this
   instance.
 - **Startup delay** — after start and reconnect.
-- **"Silent" after** — default window of the passive observation.
+- **"Silent" after** — default window after which a device of the device list counts as
+  "Silent for a while"; can be overridden per device. The passive group address watch has its
+  own window.
 - **Thresholds** for the repeat ratio (with a minimum number of frames) and confirmation errors.

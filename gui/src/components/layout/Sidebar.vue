@@ -138,7 +138,7 @@ const navItems = computed(() => [
   { to: '/datapoints', label: t('nav.datapoints'), icon: '&#9636;' },
   { to: '/knx-devices', label: t('nav.knxDevices'), icon: '&#9783;' },
   // KNX bus diagnostics (#1474): its API is admin-only
-  ...(auth.isAdmin ? [{ to: '/knx-diagnostics', label: t('nav.knxDiagnostics'), icon: '&#9889;' }] : []),
+  ...(auth.isAdmin ? [{ to: '/knx-diagnostics', label: t('nav.knxDiagnostics'), icon: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" width="18" height="18" style="display:inline-block;vertical-align:middle"><path d="M7.5 5.5 6 3.5M12.5 5.5 14 3.5"/><path d="M7 7.5a3 3 0 0 1 6 0" fill="currentColor"/><rect x="6" y="7.5" width="8" height="9.5" rx="4" fill="currentColor"/><path d="M6 10H3.5M6 13H3M6.5 15.5 4 17.5M14 10h2.5M14 13h3M13.5 15.5l2.5 2"/></svg>' }] : []),
   { to: '/adapters',   label: t('nav.adapters'),   icon: '&#9741;' },
   { to: '/history',    label: t('nav.history'),    icon: '&#9685;' },
   { to: '/ringbuffer', label: t('nav.ringbuffer'), icon: '&#9706;' },

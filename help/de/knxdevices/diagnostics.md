@@ -46,7 +46,7 @@ Für die letzte Minute und die letzten fünf Minuten:
 - **Logische Telegramme/s** — Frames ohne Wiederholungen.
 - **Wiederholte Frames** und **Wiederholungsquote** — nur Frames, deren Wiederholungs-Bit das
   sagt. Zwei gleiche Telegramme ohne dieses Bit sind zwei logische Telegramme.
-- **OBS-eigene Frames**, davon **Prüftelegramme** der Geräteüberwachung — getrennt
+- **OBS-eigene Frames**, davon **Prüftelegramme** der Überwachung (PA-Prüfungen und GA-Lesen) — getrennt
   ausgewiesen.
 - **Bestätigungsfehler**, **Bestätigungs-Timeouts**, **Parse-/Unsupported-Fehler**, **nicht
   entschlüsselbare Data-Secure-Telegramme** und **Verbindungsabbrüche**.
@@ -67,6 +67,14 @@ Paare Quelle → Ziel mit den meisten Wiederholungen der letzten fünf Minuten. 
 zeigt, wer einen Frame **gesendet** hat — nicht zwingend, wer die Wiederholung verursacht
 (z. B. ein Empfänger, der nicht quittiert).
 
+## Überwachte Gruppenadressen {#knxdiagnostics-groupaddresses}
+
+Alle Gruppenadressen mit eingerichteter Überwachung, mit Name aus dem ETS-Projekt, den
+Datenpunkten, deren KNX-Binding sie verwendet, Zustand, Ursache und letztem Telegramm.
+Überwachung einrichten, ändern, entfernen und „Jetzt prüfen" funktionieren hier wie beim
+[Datenpunkt](../datapoints/detail.md#datapoints-detail-bindings). Die Gruppenadressen-Prüfung
+ist von der Gerätegesundheit getrennt: Sie prüft eine Funktion, kein bestimmtes Gerät.
+
 ## Unbekannte Adressen {#knxdiagnostics-unknown}
 
 Physikalische Adressen, die auf dem Bus senden, aber nicht im importierten Projekt sind. Sie
@@ -74,8 +82,8 @@ werden angezeigt, aber nicht als Geräte angelegt.
 
 ## Diagnoseereignisse {#knxdiagnostics-events}
 
-Zustandswechsel der Geräteüberwachung (nicht erreichbar, wieder erreichbar, möglicher
-Adresskonflikt), Schwellwertwechsel der Busgesundheit, Verbindungsverlust und
+Zustandswechsel der Geräte- und Gruppenadressen-Überwachung (Gerät nicht erreichbar bzw.
+Gruppenadresse liefert keine Werte, Entwarnung, möglicher Adresskonflikt), Schwellwertwechsel der Busgesundheit, Verbindungsverlust und
 -wiederherstellung sowie das Ein- und Ausschalten des Wartungsmodus. Ereignisse fließen nicht
 in Datenpunkte und den Monitor ein.
 
@@ -88,5 +96,7 @@ Pro Adapterinstanz:
 - **Max. aktive Prüfungen pro Minute** — globales Rate-Limit für PA-Prüfungen und
   GA-Lesen dieser Instanz.
 - **Anlaufwartezeit** — nach Start und Wiederverbinden.
-- **„Länger still“ nach** — Standardfenster der passiven Beobachtung.
+- **„Länger still“ nach** — Standardfenster, nach dem ein Gerät der Geräteliste als „Länger
+  still“ gilt; je Gerät überschreibbar. Die passive Gruppenadressen-Überwachung hat ihr
+  eigenes Fenster.
 - **Schwellen** für Wiederholungsquote (mit Mindestanzahl Frames) und Bestätigungsfehler.

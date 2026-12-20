@@ -3,21 +3,26 @@
 Device health follows the KNX device authorization of ``knxproj``: a non-admin
 principal sees exactly the devices the device list shows it. Everything that
 cannot be attributed to an authorized device — bus statistics, unknown source
-addresses, instance settings, instance-level events — is admin-only. Checks and
-configuration put telegrams on the bus or change the scheduler, so they are
-admin-only as well.
+addresses, group address monitoring, instance settings, instance-level events —
+is admin-only. Checks and configuration put telegrams on the bus or change the
+scheduler, so they are admin-only as well.
+
+Device health and group address health are separate: a device is checked by
+its physical address, a group address by a read or a passive watch — any
+device may answer or send on it.
 """
 
 from __future__ import annotations
 
-import re
+import json
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field, field_validator
 
 from obs.adapters import registry as adapter_registry
+from obs.adapters.knx.group_address import try_normalize_ga
 from obs.api.audit import contract_audit
 from obs.api.auth import Principal, get_admin_user, get_current_principal
 from obs.api.v1.knxproj import _authorized_knx_device_scope, _is_admin_principal, _knx_device_schema_ready, _principal_from_dependency
@@ -29,34 +34,44 @@ from obs.knx_health.models import (
     CapabilityCell,
     CheckOutcome,
     CheckStateOut,
+    DatapointRefOut,
     DeviceHealthOut,
     DeviceHealthPage,
+    DeviceMonitoringConfig,
     DiagnosticEventOut,
+    GroupAddressHealthOut,
+    GroupAddressMonitoringConfig,
+    GroupAddressMonitoringIn,
     InstanceDiagnosticsOut,
     InstanceSettings,
-    MonitoringConfig,
-    MonitoringMethod,
     UnknownSourceOut,
+    try_normalize_pa,
 )
-from obs.knx_health.monitoring import passive_state
+from obs.knx_health.monitoring import DEVICE, GROUP_ADDRESS, passive_state
 from obs.knx_health.service import KnxHealthService, try_get_knx_health
 from obs.knx_health.store import parse_ts
 
 router = APIRouter(tags=["knx-health"])
 
-_PA_RE = re.compile(r"^\s*(\d{1,2})\.(\d{1,2})\.(\d{1,3})\s*$")
 HISTORY_MAX_MINUTES = 7 * 24 * 60
+# Bound of the group addresses one overview request may ask for.
+MAX_GROUP_ADDRESSES_PER_REQUEST = 200
 
 
 def normalize_pa(value: str) -> str:
     """Physical address ``area.line.device`` without leading zeros; 422 for anything else."""
-    match = _PA_RE.match(value or "")
-    if match is None:
+    normalized = try_normalize_pa(value)
+    if normalized is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Ungültige physikalische Adresse")
-    area, line, device = (int(part) for part in match.groups())
-    if area > 15 or line > 15 or device > 255:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Ungültige physikalische Adresse")
-    return f"{area}.{line}.{device}"
+    return normalized
+
+
+def normalize_group_address(value: str) -> str:
+    """Entrance (#1296): every ETS notation → internal notation; 422 for anything else."""
+    normalized = try_normalize_ga(value)
+    if normalized is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Ungültige Gruppenadresse")
+    return normalized
 
 
 def _service() -> KnxHealthService:
@@ -90,7 +105,7 @@ def _device_health(service: KnxHealthService, pa: str, name: str, *, known: bool
         last_seen_at=last_seen,
         observations=observations,
         monitoring=service.monitoring_for(pa),
-        check=service.check_state_out(pa),
+        check=service.check_state_out((DEVICE, pa)),
     )
 
 
@@ -139,24 +154,20 @@ async def _knx_instance_ids(db: Database) -> dict[str, str]:
 
 @router.put(
     "/devices/{pa}/monitoring",
-    response_model=MonitoringConfig,
+    response_model=DeviceMonitoringConfig,
     dependencies=[Depends(contract_audit("PUT", "/api/v1/knx/health/devices/{pa}/monitoring"))],
 )
 async def set_device_monitoring(
     pa: str,
-    body: MonitoringConfig,
+    body: DeviceMonitoringConfig,
     _user: Any = Depends(get_admin_user),
     db: Database = Depends(get_db),
-) -> MonitoringConfig:
+) -> DeviceMonitoringConfig:
     service = _service()
     pa = normalize_pa(pa)
     if body.adapter_instance_id and body.adapter_instance_id not in await _knx_instance_ids(db):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unbekannte KNX-Adapterinstanz")
     return await service.set_monitoring(pa, body)
-
-
-class CheckRequest(BaseModel):
-    method: MonitoringMethod | None = None
 
 
 class CheckResponse(BaseModel):
@@ -171,11 +182,113 @@ class CheckResponse(BaseModel):
 )
 async def check_device_now(
     pa: str,
-    body: CheckRequest = Body(default_factory=CheckRequest),
     _user: Any = Depends(get_admin_user),
 ) -> CheckResponse:
     service = _service()
-    outcome, check = await service.check_now(normalize_pa(pa), body.method)
+    outcome, check = await service.check_now(normalize_pa(pa))
+    return CheckResponse(outcome=outcome, check=check)
+
+
+# ---------------------------------------------------------------------------
+# Group address health
+# ---------------------------------------------------------------------------
+
+
+async def _group_address_names(db: Database, addresses: list[str]) -> dict[str, str]:
+    if not addresses:
+        return {}
+    placeholders = ",".join("?" for _ in addresses)
+    rows = await db.fetchall(f"SELECT address, name FROM knx_group_addresses WHERE address IN ({placeholders})", tuple(addresses))
+    return {row["address"]: row["name"] or "" for row in rows}
+
+
+async def _group_address_datapoints(db: Database, addresses: set[str]) -> dict[str, list[DatapointRefOut]]:
+    """Datapoints whose KNX binding uses the group address as main or state address."""
+    rows = await db.fetchall(
+        """SELECT b.config, d.id, d.name FROM adapter_bindings b JOIN datapoints d ON d.id = b.datapoint_id
+           WHERE UPPER(b.adapter_type) = 'KNX' ORDER BY d.name"""
+    )
+    result: dict[str, list[DatapointRefOut]] = {}
+    for row in rows:
+        # json_valid(config) is a CHECK constraint of adapter_bindings.
+        config = json.loads(row["config"] or "{}")
+        for key in ("group_address", "state_group_address"):
+            # Stored internal already; tolerant like every other reader (#1296).
+            address = try_normalize_ga(config.get(key))
+            if address in addresses and all(ref.id != row["id"] for ref in result.get(address, [])):
+                result.setdefault(address, []).append(DatapointRefOut(id=row["id"], name=row["name"] or ""))
+    return result
+
+
+@router.get("/group-addresses", response_model=list[GroupAddressHealthOut])
+async def list_group_address_health(
+    ga: list[str] | None = Query(None, max_length=MAX_GROUP_ADDRESSES_PER_REQUEST),
+    _user: Any = Depends(get_admin_user),
+    db: Database = Depends(get_db),
+) -> list[GroupAddressHealthOut]:
+    """Monitored group addresses; with ``ga`` exactly those, monitored or not."""
+    service = _service()
+    addresses = sorted({normalize_group_address(value) for value in ga}) if ga else service.monitored_group_addresses()
+    names = await _group_address_names(db, addresses)
+    datapoints = await _group_address_datapoints(db, set(addresses))
+    result = []
+    for address in addresses:
+        seen = service.ga_last_seen(address)
+        result.append(
+            GroupAddressHealthOut(
+                group_address=address,
+                name=names.get(address, ""),
+                datapoints=datapoints.get(address, []),
+                monitoring=service.ga_monitoring_for(address),
+                check=service.check_state_out((GROUP_ADDRESS, address)),
+                last_seen_at=seen[0] if seen else None,
+                last_source=seen[1] if seen else None,
+            )
+        )
+    return result
+
+
+@router.put(
+    "/group-addresses/monitoring",
+    response_model=GroupAddressMonitoringConfig,
+    dependencies=[Depends(contract_audit("PUT", "/api/v1/knx/health/group-addresses/monitoring"))],
+)
+async def set_group_address_monitoring(
+    body: GroupAddressMonitoringIn,
+    _user: Any = Depends(get_admin_user),
+    db: Database = Depends(get_db),
+) -> GroupAddressMonitoringConfig:
+    """Method ``none`` and disabled removes the monitoring of the group address."""
+    service = _service()
+    if body.adapter_instance_id and body.adapter_instance_id not in await _knx_instance_ids(db):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unbekannte KNX-Adapterinstanz")
+    return await service.set_ga_monitoring(body.group_address, body.config())
+
+
+class GroupAddressCheckRequest(BaseModel):
+    group_address: str
+
+    # Entrance (#1296): every ETS notation → internal three-level notation.
+    @field_validator("group_address")
+    @classmethod
+    def _normalize_group_address(cls, value: str) -> str:
+        normalized = try_normalize_ga(value)
+        if normalized is None:
+            raise ValueError("group_address is no valid KNX group address")
+        return normalized
+
+
+@router.post(
+    "/group-addresses/check",
+    response_model=CheckResponse,
+    dependencies=[Depends(contract_audit("POST", "/api/v1/knx/health/group-addresses/check"))],
+)
+async def check_group_address_now(
+    body: GroupAddressCheckRequest,
+    _user: Any = Depends(get_admin_user),
+) -> CheckResponse:
+    service = _service()
+    outcome, check = await service.check_ga_now(body.group_address)
     return CheckResponse(outcome=outcome, check=check)
 
 
@@ -304,6 +417,7 @@ async def set_instance_settings(
 async def list_diagnostic_events(
     instance_id: str | None = Query(None),
     pa: str | None = Query(None),
+    group_address: str | None = Query(None, max_length=32),
     kind: str | None = Query(None, max_length=64),
     limit: int = Query(200, ge=1, le=1000),
     _user: Principal | str = Depends(get_current_principal),
@@ -313,7 +427,14 @@ async def list_diagnostic_events(
     principal = _principal_from_dependency(_user)
     addresses = {normalize_pa(pa)} if pa else None
     if _is_admin_principal(principal):
-        return await store.list_events(db, adapter_instance_id=instance_id, individual_addresses=addresses, kind=kind, limit=limit)
+        return await store.list_events(
+            db,
+            adapter_instance_id=instance_id,
+            individual_addresses=addresses,
+            group_address=normalize_group_address(group_address) if group_address else None,
+            kind=kind,
+            limit=limit,
+        )
     visible = set(await _visible_devices(db, principal))
     addresses = visible if addresses is None else addresses & visible
     return await store.list_events(

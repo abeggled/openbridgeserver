@@ -12,11 +12,16 @@ from obs.knx_health.capabilities import CAPABILITY_KEYS, CONNECTION_TYPES, capab
 from obs.knx_health.models import (
     ActiveState,
     CheckOutcome,
+    DeviceMonitoringConfig,
     DiagnosticEventOut,
+    GroupAddressHealthOut,
+    GroupAddressMonitoringConfig,
+    GroupAddressMonitoringIn,
     MonitoringConfig,
     MonitoringMethod,
     OutcomeKind,
     PassiveState,
+    try_normalize_pa,
 )
 from obs.knx_health.monitoring import (
     MAX_JITTER_S,
@@ -28,6 +33,7 @@ from obs.knx_health.monitoring import (
     jitter_s,
     next_due,
     passive_state,
+    period_s,
 )
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -39,36 +45,56 @@ NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 
 
 def test_monitoring_is_off_by_default():
-    config = MonitoringConfig()
-    assert config.method is MonitoringMethod.NONE
-    assert config.enabled is False
+    for config in (DeviceMonitoringConfig(), GroupAddressMonitoringConfig()):
+        assert config.method is MonitoringMethod.NONE and config.enabled is False and config.active is False
+    assert DeviceMonitoringConfig(method="pa_check", enabled=True).active is True
+
+
+@pytest.mark.parametrize("method", ["ga_read", "ga_passive"])
+def test_a_device_is_only_checked_by_its_physical_address(method):
+    with pytest.raises(ValidationError, match="none or pa_check"):
+        DeviceMonitoringConfig(method=method)
+
+
+def test_a_group_address_is_not_pa_checked():
+    with pytest.raises(ValidationError, match="none, ga_read or ga_passive"):
+        GroupAddressMonitoringConfig(method="pa_check")
 
 
 @pytest.mark.parametrize("notation", ["1/2/3", "1/515", "2563", " 1/2/3 "])
 def test_group_address_is_normalized_from_every_notation(notation):
-    config = MonitoringConfig(method="ga_read", group_address=notation)
-    assert config.group_address == "1/2/3"
-
-
-def test_empty_group_address_means_none():
-    assert MonitoringConfig(group_address="  ").group_address is None
+    body = GroupAddressMonitoringIn(group_address=notation, method="ga_read", expected_source="1.01.005")
+    assert body.group_address == "1/2/3"
+    config = body.config()
+    assert isinstance(config, GroupAddressMonitoringConfig) and config.expected_source == "1.1.5"
+    assert "group_address" not in config.model_dump()
 
 
 def test_invalid_group_address_is_rejected():
     with pytest.raises(ValidationError):
-        MonitoringConfig(method="ga_read", group_address="99/99/999")
+        GroupAddressMonitoringIn(group_address="99/99/999")
 
 
-@pytest.mark.parametrize("method", ["ga_read", "ga_passive"])
-def test_group_methods_require_a_group_address(method):
-    with pytest.raises(ValidationError, match="group_address is required"):
-        MonitoringConfig(method=method, passive_window_s=600)
+@pytest.mark.parametrize("value,expected", [("  ", None), (None, None), ("15.15.255", "15.15.255")])
+def test_expected_source(value, expected):
+    assert GroupAddressMonitoringConfig(expected_source=value).expected_source == expected
+
+
+@pytest.mark.parametrize("value", ["1.1", "16.1.1", "1.1.256", "abc"])
+def test_invalid_expected_source_is_rejected(value):
+    with pytest.raises(ValidationError, match="expected_source"):
+        GroupAddressMonitoringConfig(expected_source=value)
+    assert try_normalize_pa(value) is None
 
 
 def test_passive_group_method_requires_a_window():
     with pytest.raises(ValidationError, match="passive_window_s"):
-        MonitoringConfig(method="ga_passive", group_address="1/2/3")
-    assert MonitoringConfig(method="ga_passive", group_address="1/2/3", passive_window_s=600).passive_window_s == 600
+        GroupAddressMonitoringConfig(method="ga_passive")
+    assert GroupAddressMonitoringConfig(method="ga_passive", passive_window_s=600).passive_window_s == 600
+
+
+def test_group_address_health_out_hands_out_the_internal_notation():
+    assert GroupAddressHealthOut(group_address="2563").group_address == "1/2/3"
 
 
 @pytest.mark.parametrize("field,value", [("interval_s", 10), ("timeout_s", 0.1), ("fail_threshold", 0), ("recover_threshold", 99)])
@@ -213,9 +239,23 @@ def test_first_due_after_connect_is_staggered_after_the_startup_delay():
 
 
 def test_first_passive_evaluation_waits_a_full_window():
-    config = MonitoringConfig(method="ga_passive", group_address="1/2/3", passive_window_s=900, interval_s=600)
+    config = GroupAddressMonitoringConfig(method="ga_passive", passive_window_s=900, interval_s=600)
     due = first_due_after_connect(NOW, config, random.Random(4))
     assert NOW + timedelta(seconds=900) <= due <= NOW + timedelta(seconds=900 + STARTUP_SPREAD_S)
+    # Observed long enough already (a new watch on a running bus): no extra wait.
+    due = first_due_after_connect(NOW, config, random.Random(4), observing_since=NOW - timedelta(hours=1))
+    assert NOW <= due <= NOW + timedelta(seconds=STARTUP_SPREAD_S)
+    # Observed for a part of the window: the rest of it.
+    due = first_due_after_connect(NOW, config, random.Random(4), observing_since=NOW - timedelta(seconds=300))
+    assert NOW + timedelta(seconds=600) <= due <= NOW + timedelta(seconds=600 + STARTUP_SPREAD_S)
+
+
+def test_a_passive_watch_is_evaluated_once_per_window():
+    passive = GroupAddressMonitoringConfig(method="ga_passive", passive_window_s=900, interval_s=60)
+    assert period_s(passive) == 900
+    assert NOW + timedelta(seconds=900) <= next_due(NOW, passive, random.Random(2)) <= NOW + timedelta(seconds=990)
+    assert period_s(GroupAddressMonitoringConfig(method="ga_read", interval_s=120)) == 120
+    assert period_s(GroupAddressMonitoringConfig.model_construct(method=MonitoringMethod.GA_PASSIVE, passive_window_s=None, interval_s=60)) == 60
 
 
 def test_rate_limiter_spacing():

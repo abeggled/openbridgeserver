@@ -6,12 +6,13 @@ no datapoint values and never travel over the EventBus value path.
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from obs.adapters.knx.group_address import try_normalize_ga
+from obs.adapters.knx.group_address import normalize_ga, try_normalize_ga
 
 # ---------------------------------------------------------------------------
 # States
@@ -68,8 +69,25 @@ PASSIVE_WINDOW_MIN_S = 60
 PASSIVE_WINDOW_MAX_S = 7 * 86400
 
 
+_PA_RE = re.compile(r"^\s*(\d{1,2})\.(\d{1,2})\.(\d{1,3})\s*$")
+
+
+def try_normalize_pa(value: Any) -> str | None:
+    """Physical address ``area.line.device`` without leading zeros, or None if invalid."""
+    match = _PA_RE.match(str(value or ""))
+    if match is None:
+        return None
+    area, line, device = (int(part) for part in match.groups())
+    if area > 15 or line > 15 or device > 255:
+        return None
+    return f"{area}.{line}.{device}"
+
+
 class MonitoringConfig(BaseModel):
-    """Per-device monitoring configuration. Off by default (#1474: no extra bus load after an update)."""
+    """Settings every active monitoring shares: scheduling, timeout and hysteresis.
+
+    Off by default (#1474: no extra bus load after an update).
+    """
 
     method: MonitoringMethod = MonitoringMethod.NONE
     enabled: bool = False
@@ -78,28 +96,79 @@ class MonitoringConfig(BaseModel):
     timeout_s: float = Field(default=3.0, ge=TIMEOUT_MIN_S, le=TIMEOUT_MAX_S)
     fail_threshold: int = Field(default=3, ge=1, le=THRESHOLD_MAX)
     recover_threshold: int = Field(default=2, ge=1, le=THRESHOLD_MAX)
-    group_address: str | None = None
-    passive_window_s: int | None = Field(default=None, ge=PASSIVE_WINDOW_MIN_S, le=PASSIVE_WINDOW_MAX_S)
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and self.method is not MonitoringMethod.NONE
+
+
+DEVICE_METHODS = frozenset({MonitoringMethod.NONE, MonitoringMethod.PA_CHECK})
+GROUP_ADDRESS_METHODS = frozenset({MonitoringMethod.NONE, MonitoringMethod.GA_READ, MonitoringMethod.GA_PASSIVE})
+
+
+class DeviceMonitoringConfig(MonitoringConfig):
+    """Monitoring of a device, keyed by its physical address: only the PA check addresses a device."""
+
     stale_after_s: int | None = Field(default=None, ge=PASSIVE_WINDOW_MIN_S, le=PASSIVE_WINDOW_MAX_S)
+
+    @field_validator("method")
+    @classmethod
+    def _device_method(cls, value: MonitoringMethod) -> MonitoringMethod:
+        if value not in DEVICE_METHODS:
+            raise ValueError("a device is monitored with the method none or pa_check")
+        return value
+
+
+class GroupAddressMonitoringConfig(MonitoringConfig):
+    """Monitoring of a group address: does the function still answer or send?
+
+    Any device may answer a read or send on a group address, so a sender is no
+    target here but an optional expectation (``expected_source``).
+    """
+
+    passive_window_s: int | None = Field(default=None, ge=PASSIVE_WINDOW_MIN_S, le=PASSIVE_WINDOW_MAX_S)
+    expected_source: str | None = None
+
+    @field_validator("method")
+    @classmethod
+    def _group_address_method(cls, value: MonitoringMethod) -> MonitoringMethod:
+        if value not in GROUP_ADDRESS_METHODS:
+            raise ValueError("a group address is monitored with the method none, ga_read or ga_passive")
+        return value
+
+    @field_validator("expected_source")
+    @classmethod
+    def _normalize_expected_source(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        normalized = try_normalize_pa(value)
+        if normalized is None:
+            raise ValueError("expected_source is no valid physical address")
+        return normalized
+
+    @model_validator(mode="after")
+    def _check_method_requirements(self) -> GroupAddressMonitoringConfig:
+        if self.method is MonitoringMethod.GA_PASSIVE and self.passive_window_s is None:
+            raise ValueError("passive_window_s is required for the method ga_passive")
+        return self
+
+
+class GroupAddressMonitoringIn(GroupAddressMonitoringConfig):
+    """Request body: the monitored group address travels in the body (it contains slashes)."""
+
+    group_address: str
 
     # Entrance (#1296): every ETS notation → internal three-level notation.
     @field_validator("group_address")
     @classmethod
-    def _normalize_group_address(cls, value: str | None) -> str | None:
-        if value is None or not str(value).strip():
-            return None
+    def _normalize_group_address(cls, value: str) -> str:
         normalized = try_normalize_ga(value)
         if normalized is None:
             raise ValueError("group_address is no valid KNX group address")
         return normalized
 
-    @model_validator(mode="after")
-    def _check_method_requirements(self) -> MonitoringConfig:
-        if self.method in (MonitoringMethod.GA_READ, MonitoringMethod.GA_PASSIVE) and not self.group_address:
-            raise ValueError("group_address is required for the methods ga_read and ga_passive")
-        if self.method is MonitoringMethod.GA_PASSIVE and self.passive_window_s is None:
-            raise ValueError("passive_window_s is required for the method ga_passive")
-        return self
+    def config(self) -> GroupAddressMonitoringConfig:
+        return GroupAddressMonitoringConfig.model_validate(self.model_dump(exclude={"group_address"}))
 
 
 class InstanceSettings(BaseModel):
@@ -178,13 +247,34 @@ class DeviceHealthOut(BaseModel):
     stale_after_s: int
     last_seen_at: str | None = None
     observations: list[ObservationOut] = Field(default_factory=list)
-    monitoring: MonitoringConfig = Field(default_factory=MonitoringConfig)
+    monitoring: DeviceMonitoringConfig = Field(default_factory=DeviceMonitoringConfig)
     check: CheckStateOut = Field(default_factory=CheckStateOut)
 
 
 class DeviceHealthPage(BaseModel):
     items: list[DeviceHealthOut]
     unknown_sources: int = 0
+
+
+class DatapointRefOut(BaseModel):
+    id: str
+    name: str
+
+
+class GroupAddressHealthOut(BaseModel):
+    group_address: str
+    name: str = ""
+    datapoints: list[DatapointRefOut] = Field(default_factory=list)
+    monitoring: GroupAddressMonitoringConfig = Field(default_factory=GroupAddressMonitoringConfig)
+    check: CheckStateOut = Field(default_factory=CheckStateOut)
+    last_seen_at: str | None = None
+    last_source: str | None = None
+
+    # Entrance (#1296): every reader hands out the internal notation.
+    @field_validator("group_address")
+    @classmethod
+    def _normalize_group_address(cls, value: str) -> str:
+        return normalize_ga(value)
 
 
 class UnknownSourceOut(BaseModel):

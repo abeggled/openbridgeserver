@@ -1,7 +1,7 @@
 """Persistence of the KNX health and bus diagnostics (#1474).
 
 Everything here is bounded: observations are one row per (instance, PA),
-monitoring and check state one row per PA, bus statistics are minute
+monitoring and check state one row per monitored PA or group address, bus statistics are minute
 aggregates kept for :data:`BUS_STATS_RETENTION_DAYS`, diagnostic events at most
 :data:`EVENT_RETENTION_DAYS` days and :data:`EVENT_MAX_ROWS` rows. No raw frame
 is ever stored.
@@ -14,16 +14,19 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
+from obs.adapters.knx.group_address import normalize_ga
 from obs.knx_health.bus_stats import Bucket, top_talkers
 from obs.knx_health.models import (
     ActiveState,
     BusBucketOut,
+    DeviceMonitoringConfig,
     DiagnosticEventOut,
+    GroupAddressMonitoringConfig,
     InstanceSettings,
     MonitoringConfig,
     MonitoringMethod,
 )
-from obs.knx_health.monitoring import CheckState
+from obs.knx_health.monitoring import DEVICE, GROUP_ADDRESS, CheckState, Target
 
 logger = logging.getLogger(__name__)
 
@@ -92,60 +95,90 @@ async def upsert_observations(db: Any, observations: list[dict[str, Any]]) -> No
 # ---------------------------------------------------------------------------
 
 
-def _config_from_row(row: Any) -> MonitoringConfig:
-    return MonitoringConfig.model_construct(
-        method=MonitoringMethod(row["method"]),
-        enabled=bool(row["enabled"]),
-        adapter_instance_id=row["adapter_instance_id"],
-        interval_s=int(row["interval_s"]),
-        timeout_s=float(row["timeout_s"]),
-        fail_threshold=int(row["fail_threshold"]),
-        recover_threshold=int(row["recover_threshold"]),
-        group_address=row["group_address"],
-        passive_window_s=row["passive_window_s"],
-        stale_after_s=row["stale_after_s"],
+_STATE_TABLES = {DEVICE: ("knx_device_check_state", "individual_address"), GROUP_ADDRESS: ("knx_ga_check_state", "group_address")}
+
+
+def _shared_fields(row: Any) -> dict[str, Any]:
+    return {
+        "method": MonitoringMethod(row["method"]),
+        "enabled": bool(row["enabled"]),
+        "adapter_instance_id": row["adapter_instance_id"],
+        "interval_s": int(row["interval_s"]),
+        "timeout_s": float(row["timeout_s"]),
+        "fail_threshold": int(row["fail_threshold"]),
+        "recover_threshold": int(row["recover_threshold"]),
+    }
+
+
+async def load_monitoring(db: Any) -> dict[Target, MonitoringConfig]:
+    result: dict[Target, MonitoringConfig] = {}
+    for row in await db.fetchall("SELECT * FROM knx_device_monitoring"):
+        result[(DEVICE, row["individual_address"])] = DeviceMonitoringConfig.model_construct(
+            **_shared_fields(row), stale_after_s=row["stale_after_s"]
+        )
+    for row in await db.fetchall("SELECT * FROM knx_ga_monitoring"):
+        result[(GROUP_ADDRESS, normalize_ga(row["group_address"]))] = GroupAddressMonitoringConfig.model_construct(
+            **_shared_fields(row), passive_window_s=row["passive_window_s"], expected_source=row["expected_source"]
+        )
+    return result
+
+
+def _shared_values(config: MonitoringConfig) -> tuple[Any, ...]:
+    return (
+        config.adapter_instance_id,
+        config.method.value,
+        int(config.enabled),
+        config.interval_s,
+        config.timeout_s,
+        config.fail_threshold,
+        config.recover_threshold,
     )
 
 
-async def load_monitoring(db: Any) -> dict[str, MonitoringConfig]:
-    rows = await db.fetchall("SELECT * FROM knx_device_monitoring")
-    return {row["individual_address"]: _config_from_row(row) for row in rows}
-
-
-async def save_monitoring(db: Any, individual_address: str, config: MonitoringConfig, now: datetime) -> None:
-    async with db.transaction():
-        await db.execute(
-            """INSERT INTO knx_device_monitoring (
-                   individual_address, adapter_instance_id, method, enabled, interval_s, timeout_s,
-                   fail_threshold, recover_threshold, group_address, passive_window_s, stale_after_s, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (individual_address) DO UPDATE SET
-                   adapter_instance_id = excluded.adapter_instance_id,
+_SHARED_UPDATE = """adapter_instance_id = excluded.adapter_instance_id,
                    method = excluded.method,
                    enabled = excluded.enabled,
                    interval_s = excluded.interval_s,
                    timeout_s = excluded.timeout_s,
                    fail_threshold = excluded.fail_threshold,
                    recover_threshold = excluded.recover_threshold,
-                   group_address = excluded.group_address,
-                   passive_window_s = excluded.passive_window_s,
+                   updated_at = excluded.updated_at"""
+
+
+async def save_device_monitoring(db: Any, individual_address: str, config: DeviceMonitoringConfig, now: datetime) -> None:
+    async with db.transaction():
+        await db.execute(
+            f"""INSERT INTO knx_device_monitoring (
+                   individual_address, adapter_instance_id, method, enabled, interval_s, timeout_s,
+                   fail_threshold, recover_threshold, stale_after_s, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (individual_address) DO UPDATE SET
                    stale_after_s = excluded.stale_after_s,
-                   updated_at = excluded.updated_at""",
-            (
-                individual_address,
-                config.adapter_instance_id,
-                config.method.value,
-                int(config.enabled),
-                config.interval_s,
-                config.timeout_s,
-                config.fail_threshold,
-                config.recover_threshold,
-                config.group_address,
-                config.passive_window_s,
-                config.stale_after_s,
-                now.isoformat(),
-            ),
+                   {_SHARED_UPDATE}""",
+            (individual_address, *_shared_values(config), config.stale_after_s, now.isoformat()),
         )
+
+
+async def save_ga_monitoring(db: Any, group_address: str, config: GroupAddressMonitoringConfig, now: datetime) -> None:
+    async with db.transaction():
+        await db.execute(
+            f"""INSERT INTO knx_ga_monitoring (
+                   group_address, adapter_instance_id, method, enabled, interval_s, timeout_s,
+                   fail_threshold, recover_threshold, passive_window_s, expected_source, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (group_address) DO UPDATE SET
+                   passive_window_s = excluded.passive_window_s,
+                   expected_source = excluded.expected_source,
+                   {_SHARED_UPDATE}""",
+            (group_address, *_shared_values(config), config.passive_window_s, config.expected_source, now.isoformat()),
+        )
+
+
+async def delete_ga_monitoring(db: Any, group_address: str) -> None:
+    """A group address without monitoring keeps no rows: the overview lists monitored addresses only."""
+    async with db.transaction():
+        await db.execute("DELETE FROM knx_ga_monitoring WHERE group_address = ?", (group_address,))
+        await db.execute("DELETE FROM knx_ga_check_state WHERE group_address = ?", (group_address,))
 
 
 def _state_from_row(row: Any) -> CheckState:
@@ -164,36 +197,22 @@ def _state_from_row(row: Any) -> CheckState:
     )
 
 
-async def load_check_states(db: Any) -> dict[str, CheckState]:
-    rows = await db.fetchall("SELECT * FROM knx_device_check_state")
-    return {row["individual_address"]: _state_from_row(row) for row in rows}
+async def load_check_states(db: Any) -> dict[Target, CheckState]:
+    result: dict[Target, CheckState] = {}
+    for kind, (table, key) in _STATE_TABLES.items():
+        for row in await db.fetchall(f"SELECT * FROM {table}"):
+            result[(kind, row[key])] = _state_from_row(row)
+    return result
 
 
-async def save_check_states(db: Any, states: dict[str, CheckState], now: datetime) -> None:
+async def save_check_states(db: Any, states: dict[Target, CheckState], now: datetime) -> None:
     if not states:
         return
     async with db.transaction():
-        await db.executemany(
-            """INSERT INTO knx_device_check_state (
-                   individual_address, state, alarm_active, last_checked_at, last_success_at, response_ms,
-                   consecutive_ok, consecutive_fail, last_method, last_error_code, last_error_params, next_check_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (individual_address) DO UPDATE SET
-                   state = excluded.state,
-                   alarm_active = excluded.alarm_active,
-                   last_checked_at = excluded.last_checked_at,
-                   last_success_at = excluded.last_success_at,
-                   response_ms = excluded.response_ms,
-                   consecutive_ok = excluded.consecutive_ok,
-                   consecutive_fail = excluded.consecutive_fail,
-                   last_method = excluded.last_method,
-                   last_error_code = excluded.last_error_code,
-                   last_error_params = excluded.last_error_params,
-                   next_check_at = excluded.next_check_at,
-                   updated_at = excluded.updated_at""",
-            [
+        for kind, (table, key) in _STATE_TABLES.items():
+            rows = [
                 (
-                    pa,
+                    address,
                     state.state.value,
                     int(state.alarm_active),
                     _iso(state.last_checked_at),
@@ -207,9 +226,31 @@ async def save_check_states(db: Any, states: dict[str, CheckState], now: datetim
                     _iso(state.next_check_at),
                     now.isoformat(),
                 )
-                for pa, state in states.items()
-            ],
-        )
+                for (target_kind, address), state in states.items()
+                if target_kind == kind
+            ]
+            if not rows:
+                continue
+            await db.executemany(
+                f"""INSERT INTO {table} (
+                       {key}, state, alarm_active, last_checked_at, last_success_at, response_ms,
+                       consecutive_ok, consecutive_fail, last_method, last_error_code, last_error_params, next_check_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT ({key}) DO UPDATE SET
+                       state = excluded.state,
+                       alarm_active = excluded.alarm_active,
+                       last_checked_at = excluded.last_checked_at,
+                       last_success_at = excluded.last_success_at,
+                       response_ms = excluded.response_ms,
+                       consecutive_ok = excluded.consecutive_ok,
+                       consecutive_fail = excluded.consecutive_fail,
+                       last_method = excluded.last_method,
+                       last_error_code = excluded.last_error_code,
+                       last_error_params = excluded.last_error_params,
+                       next_check_at = excluded.next_check_at,
+                       updated_at = excluded.updated_at""",
+                rows,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +377,7 @@ async def list_events(
     adapter_instance_id: str | None = None,
     individual_addresses: set[str] | None = None,
     include_instance_events: bool = True,
+    group_address: str | None = None,
     kind: str | None = None,
     limit: int = 200,
 ) -> list[DiagnosticEventOut]:
@@ -348,9 +390,13 @@ async def list_events(
         placeholders = ",".join("?" for _ in individual_addresses)
         clause = f"individual_address IN ({placeholders})" if individual_addresses else "0"
         if include_instance_events:
-            clause = f"({clause} OR individual_address IS NULL)"
+            # Instance events (connection, bus) name neither a device nor a group address.
+            clause = f"({clause} OR (individual_address IS NULL AND group_address IS NULL))"
         where.append(clause)
         params.extend(sorted(individual_addresses))
+    if group_address:
+        where.append("group_address = ?")
+        params.append(group_address)
     if kind:
         where.append("kind = ?")
         params.append(kind)

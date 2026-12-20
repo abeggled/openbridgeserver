@@ -7,8 +7,8 @@
  * form (member, bracket, method or function call, concatenation, template
  * literal), unless it sits inside the arguments of an allowed call:
  *   - formatGa(...)                 the formatter;
- *   - knxGaLabel(...), knxGaContext(...)  lookups by address that return a name
- *     or a context object, not the address.
+ *   - knxGaLabel(...), knxGaContext(...), knxGaHealth(...)  lookups by address
+ *     that return a name, a context or a health object, not the address.
  * Group address fields are the API's names: `address`, `group_address`,
  * `state_group_address`, `ga_address`, `ga_addresses`, `group_addresses`, plus
  * the alias of a v-for over a list of them (also destructured).
@@ -34,7 +34,7 @@ const SOURCES = import.meta.glob('../../src/**/*.vue', { query: '?raw', import: 
 const GA_TOKENS = /(?<![\w$])(ga_address|group_address|state_group_address|ga_addresses|group_addresses)(?![\w$])|\.\s*address(?![\w$])/
 const GA_LIST = /(?<![\w$])(ga_addresses|group_addresses)(?![\w$])/
 const GA_FIELD_NAMES = ['address', 'group_address', 'state_group_address', 'ga_address']
-const ALLOWED_CALLS = ['formatGa', 'knxGaLabel', 'knxGaContext']
+const ALLOWED_CALLS = ['formatGa', 'knxGaLabel', 'knxGaContext', 'knxGaHealth']
 const SKIPPED_DIRECTIVES = new Set(['on', 'model', 'if', 'else-if', 'show', 'slot', 'for'])
 const SKIPPED_BINDS = new Set(['key', 'ref', 'class', 'style'])
 

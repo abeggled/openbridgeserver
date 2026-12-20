@@ -1,4 +1,4 @@
-"""Active device monitoring: hysteresis and scheduling rules (#1474, KNX-HEALTH-03).
+"""Active monitoring of devices and group addresses: hysteresis and scheduling rules (#1474, KNX-HEALTH-03).
 
 Pure functions, so every state transition and scheduling rule is testable
 without a bus. The service owns the loop and the bus access.
@@ -12,6 +12,11 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from obs.knx_health.models import ActiveState, CheckOutcome, MonitoringConfig, MonitoringMethod, OutcomeKind, PassiveState
+
+# A monitored target: ("pa", physical address) or ("ga", group address in internal notation).
+Target = tuple[str, str]
+DEVICE = "pa"
+GROUP_ADDRESS = "ga"
 
 # Methods that put a telegram on the bus and therefore count against the rate limit.
 ACTIVE_METHODS = frozenset({MonitoringMethod.PA_CHECK, MonitoringMethod.GA_READ})
@@ -106,26 +111,43 @@ def jitter_s(interval_s: int, rng: random.Random | None = None) -> float:
     return (rng or random).uniform(0.0, upper)
 
 
+def period_s(config: MonitoringConfig) -> int:
+    """Seconds between two evaluations.
+
+    A passive watch sends nothing, so it needs no own period: its window is the
+    period — each evaluation asks whether a telegram came within one window.
+    """
+    window_s = getattr(config, "passive_window_s", None)
+    if config.method is MonitoringMethod.GA_PASSIVE and window_s:
+        return int(window_s)
+    return config.interval_s
+
+
 def next_due(now: datetime, config: MonitoringConfig, rng: random.Random | None = None) -> datetime:
     """Next check after one ran at ``now``.
 
     Always counted from now, never from the missed due time: an overdue check
     runs once and does not cause a catch-up burst.
     """
-    return now + timedelta(seconds=config.interval_s + jitter_s(config.interval_s, rng))
+    period = period_s(config)
+    return now + timedelta(seconds=period + jitter_s(period, rng))
 
 
-def first_due_after_connect(ready_at: datetime, config: MonitoringConfig, rng: random.Random | None = None) -> datetime:
-    """First check after a (re)connect: after the startup delay, staggered.
+def first_due_after_connect(
+    ready_at: datetime, config: MonitoringConfig, rng: random.Random | None = None, *, observing_since: datetime | None = None
+) -> datetime:
+    """First check after a (re)connect or a new configuration: after the startup delay, staggered.
 
-    A passive watch first needs a full window of observation after the
-    connect, otherwise it would fail on a device that simply had no chance to
-    send yet.
+    A passive watch first needs a full window of observation since the bus is
+    observed (``observing_since``, the connect), otherwise it would fail on a
+    group address that simply had no chance to be sent on yet. A telegram on
+    the address wakes it earlier (``KnxHealthService.observe``).
     """
-    spread = min(float(config.interval_s), STARTUP_SPREAD_S)
+    spread = min(float(period_s(config)), STARTUP_SPREAD_S)
     offset = (rng or random).uniform(0.0, spread)
-    if config.method is MonitoringMethod.GA_PASSIVE and config.passive_window_s:
-        return ready_at + timedelta(seconds=config.passive_window_s + offset)
+    window_s = getattr(config, "passive_window_s", None)
+    if config.method is MonitoringMethod.GA_PASSIVE and window_s:
+        return max(ready_at, (observing_since or ready_at) + timedelta(seconds=window_s)) + timedelta(seconds=offset)
     return ready_at + timedelta(seconds=offset)
 
 

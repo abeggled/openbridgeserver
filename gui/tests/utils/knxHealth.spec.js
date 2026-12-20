@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   activeStateKey,
+  gaStateKey,
+  translatedEventParams,
   activeStateVariant,
   availabilityKey,
   availabilityVariant,
@@ -20,14 +22,14 @@ describe('knxHealth utils (#1474)', () => {
     expect(passiveStateKey('stale')).toBe('knxHealth.passive.stale')
     expect(passiveStateKey('bogus')).toBe('knxHealth.passive.unknown')
     expect(passiveStateVariant('seen')).toBe('success')
-    expect(passiveStateVariant('bogus')).toBe('muted')
+    expect(passiveStateVariant('bogus')).toBe('default')
   })
 
   it('maps active states and falls back to unknown', () => {
     expect(activeStateKey('unreachable')).toBe('knxHealth.active.unreachable')
     expect(activeStateKey(undefined)).toBe('knxHealth.active.unknown')
     expect(activeStateVariant('unreachable')).toBe('danger')
-    expect(activeStateVariant('bogus')).toBe('muted')
+    expect(activeStateVariant('bogus')).toBe('default')
   })
 
   it('builds keys for methods, causes, events, capabilities and depth', () => {
@@ -48,7 +50,7 @@ describe('knxHealth utils (#1474)', () => {
     expect(eventVariant('info')).toBe('info')
     expect(availabilityVariant('available')).toBe('success')
     expect(availabilityVariant('interface_dependent')).toBe('info')
-    expect(availabilityVariant('bogus')).toBe('muted')
+    expect(availabilityVariant('bogus')).toBe('default')
   })
 
   it('formats ratios as percent', () => {
@@ -56,5 +58,21 @@ describe('knxHealth utils (#1474)', () => {
     expect(ratioPercent(null)).toBeNull()
     expect(ratioPercent(undefined)).toBeNull()
     expect(ratioPercent('x')).toBeNull()
+  })
+
+  it('words group address states apart from device states', () => {
+    expect(gaStateKey('reachable')).toBe('knxHealth.gaState.reachable')
+    expect(gaStateKey('bogus')).toBe('knxHealth.gaState.unknown')
+  })
+
+  it('translates the states of state change events with the wording of their target', () => {
+    const t = (key) => `<${key}>`
+    expect(translatedEventParams({ kind: 'ga_state_changed', params: { previous: 'unknown', current: 'reachable', cause: 'ok' } }, t)).toEqual({
+      previous: '<knxHealth.gaState.unknown>',
+      current: '<knxHealth.gaState.reachable>',
+      cause: 'ok',
+    })
+    expect(translatedEventParams({ kind: 'device_state_changed', params: { current: 'suspect' } }, t)).toEqual({ current: '<knxHealth.active.suspect>' })
+    expect(translatedEventParams({ kind: undefined, params: null }, t)).toEqual({})
   })
 })

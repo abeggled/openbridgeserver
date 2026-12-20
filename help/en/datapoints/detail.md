@@ -38,6 +38,25 @@ device(s) known to send or receive on them, and their communication objects, whe
 context is available. "Add binding" opens the binding form for a new adapter connection;
 each existing binding can be edited or deleted from here.
 
+Admins additionally see the **health** of every group address of a KNX binding (#1474) and
+can have it monitored:
+
+- *Watch passively* — sends nothing; expects a telegram on the group address within the
+  window. The gentlest option for functions that send cyclically (temperatures, meters). A
+  telegram reports "Delivers values" at once; the watch is evaluated once per window, there is
+  no own interval. "Delivers no values" needs one full observed window — after a start or a
+  reconnect "Check now" tells how long that still takes.
+- *Read actively* — sends a `GroupValueRead`; a device with the read flag set answers. The
+  response updates the value but neither propagates nor triggers logic.
+- *Expected sender* (optional) — empty counts every device; with an address only that device
+  counts: a passive watch ignores telegrams of others, and for an active read an answer from
+  other devices only counts as a failure. Changing the method, window or expected sender
+  starts the evaluation afresh.
+
+Failures in a row raise an alarm after the configured threshold; the all-clear needs the
+configured number of successes. "Check now" runs the configured method right away, without
+monitoring a read. All monitored group addresses are listed in **KNX diagnostics**.
+
 ## Logic bindings {#datapoints-detail-logic}
 
 Every Logic graph node that reads from or writes to this data point, with a link that opens

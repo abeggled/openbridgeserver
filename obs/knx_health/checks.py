@@ -84,7 +84,7 @@ def _responder(telegram: Any, started: float, clock: Any) -> Responder:
 class GroupReadWaiter:
     """Collects ``GroupValueResponse`` sources for one diagnostic group read."""
 
-    def __init__(self, group_address: str, expected_source: str, started: float) -> None:
+    def __init__(self, group_address: str, expected_source: str | None, started: float) -> None:
         self.group_address = group_address
         self.expected_source = expected_source
         self.started = started
@@ -97,13 +97,17 @@ class GroupReadWaiter:
         if any(responder.individual_address == source for responder in self.responders):
             return
         self.responders.append(Responder(individual_address=source, response_ms=round((now - self.started) * 1000, 1)))
-        if source == self.expected_source:
+        # Without an expectation the first answer of any device settles the check.
+        if self.expected_source is None or source == self.expected_source:
             self.expected_seen.set()
 
 
 def ga_read_outcome(waiter: GroupReadWaiter, timeout_s: float) -> CheckOutcome:
     method = MonitoringMethod.GA_READ
-    expected = next((r for r in waiter.responders if r.individual_address == waiter.expected_source), None)
+    expected = next(
+        (r for r in waiter.responders if waiter.expected_source is None or r.individual_address == waiter.expected_source),
+        None,
+    )
     params = {"group_address": waiter.group_address}
     if expected is not None:
         return CheckOutcome(
