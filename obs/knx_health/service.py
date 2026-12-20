@@ -1,0 +1,772 @@
+"""KNX health and bus diagnostics service (#1474).
+
+One singleton (``init_knx_health`` / ``get_knx_health``) next to the adapters.
+Every KNX adapter instance attaches on connect; its :class:`InstanceDiagnostics`
+is the sink of the cEMI observer and keeps the instance's counters, so several
+instances stay completely separate. The service owns:
+
+* the passive observations (last seen per instance and physical address),
+* the bus aggregation and its threshold events,
+* the monitoring scheduler (rate limit, jitter, startup delay, no catch-up,
+  maintenance mode) and the manual "check now",
+* persistence (batched every :data:`FLUSH_INTERVAL_S`) and retention.
+
+Nothing here publishes a ``DataValueEvent``: diagnostics never travel on the
+value path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from collections import Counter
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from obs.knx_health import store
+from obs.knx_health.bus_stats import BusAggregator, ThresholdState, evaluate_thresholds
+from obs.knx_health.capabilities import capability_matrix
+from obs.knx_health.checks import GroupReadWaiter, ga_passive_outcome, ga_read_outcome, pa_check
+from obs.knx_health.models import (
+    ActiveState,
+    CheckOutcome,
+    CheckStateOut,
+    DiagnosticEventOut,
+    InstanceSettings,
+    MonitoringConfig,
+    MonitoringMethod,
+    ObservationOut,
+    OutcomeKind,
+)
+from obs.knx_health.monitoring import (
+    ACTIVE_METHODS,
+    CheckState,
+    RateLimiter,
+    apply_outcome,
+    first_due_after_connect,
+    next_due,
+)
+from obs.knx_health.observer import FrameInfo, install_observer
+
+logger = logging.getLogger(__name__)
+
+TICK_S = 1.0
+FLUSH_INTERVAL_S = 30.0
+PRUNE_INTERVAL_S = 3600.0
+# A GroupValueResponse on a group address read by a check stays marked as a
+# diagnostic response this long after the check's timeout (adapter dispatch is async).
+DIAGNOSTIC_RESPONSE_GRACE_S = 2.0
+# Bound of the passive observation table held in memory per instance.
+MAX_OBSERVED_SOURCES = 4096
+
+# Outcome codes that describe OBS' own situation rather than the device. A
+# manual check refused for one of them is returned but not folded into the state.
+_PRECHECK_CODES = frozenset({"maintenance", "adapterDisconnected", "rateLimited", "noInstance", "methodNone"})
+
+
+class InstanceDiagnostics:
+    """Diagnostics of one KNX adapter instance; the cEMI observer reports here."""
+
+    def __init__(self, service: KnxHealthService, instance_id: str, name: str, connection_type: str, now: datetime) -> None:
+        self.service = service
+        self.instance_id = instance_id
+        self.name = name
+        self.connection_type = connection_type
+        self.adapter: Any = None
+        self.xknx: Any = None
+        self.running = False
+        self.observer_installed = False
+        # Sources observed through this instance, for the bound of the observation table.
+        self.observed_sources = 0
+        self.aggregator = BusAggregator(now)
+        self.thresholds = ThresholdState()
+        self.evidence: Counter = Counter()
+        self.was_connected = False
+        self.ready_at: datetime | None = None
+        self.rate_limiter = RateLimiter(service.settings_for(instance_id).max_checks_per_minute)
+        self.check_lock = asyncio.Lock()
+        self.diag_telegrams: dict[int, Any] = {}
+        self.diag_pa_pending: set[str] = set()
+        self.ga_waiters: dict[str, list[GroupReadWaiter]] = {}
+        self.diag_read_until: dict[str, float] = {}
+
+    # -- state ---------------------------------------------------------------
+
+    @property
+    def settings(self) -> InstanceSettings:
+        return self.service.settings_for(self.instance_id)
+
+    def bus_connected(self) -> bool:
+        adapter = self.adapter
+        if adapter is None or not self.running:
+            return False
+        try:
+            return bool(adapter._bus_connected())
+        except Exception:  # noqa: BLE001 -- a half torn-down adapter simply counts as not connected
+            return False
+
+    # -- FrameSink -------------------------------------------------------------
+
+    def on_frame_in(self, frame: FrameInfo) -> None:
+        now = self.service.now()
+        self.aggregator.roll(now)
+        destination = frame.destination_group or frame.destination_individual or "broadcast"
+        self.aggregator.record_frame(frame.source, destination, repeated=frame.repeated, hop_count=frame.hop_count, priority=frame.priority)
+        self.evidence["frames"] += 1
+        if frame.repeated:
+            self.evidence["repeated_frames"] += 1
+        self.service.observe(self, frame, now)
+        if frame.destination_group is not None:
+            waiters = self.ga_waiters.get(frame.destination_group)
+            if waiters:
+                loop_now = asyncio.get_running_loop().time()
+                for waiter in waiters:
+                    if frame.data_secure and frame.apci == "SecureAPDU":
+                        waiter.secure_seen = True
+                    elif frame.apci == "GroupValueResponse":
+                        waiter.offer(frame.source, loop_now)
+
+    def on_confirmation(self, error: bool) -> None:
+        self.aggregator.roll(self.service.now())
+        self.aggregator.count("confirmations")
+        self.evidence["confirmations"] += 1
+        if error:
+            self.aggregator.count("confirmation_errors")
+            self.evidence["confirmation_errors"] += 1
+
+    def on_parse_error(self, unsupported: bool) -> None:
+        self.aggregator.roll(self.service.now())
+        self.aggregator.count("unsupported_frames" if unsupported else "parse_errors")
+
+    def on_secure_undecodable(self, source: str | None) -> None:
+        self.aggregator.roll(self.service.now())
+        self.aggregator.count("secure_undecodable")
+
+    def on_frame_out(self, diagnostic: bool) -> None:
+        self.aggregator.roll(self.service.now())
+        self.aggregator.count("frames_out")
+        if diagnostic:
+            self.aggregator.count("diagnostic_out")
+
+    def on_send_failure(self, timeout: bool) -> None:
+        self.aggregator.roll(self.service.now())
+        self.aggregator.count("confirmation_timeouts" if timeout else "send_errors")
+
+    def is_diagnostic_outgoing(self, telegram: Any) -> bool:
+        if self.diag_telegrams.pop(id(telegram), None) is telegram:
+            return True
+        destination = getattr(telegram, "destination_address", None)
+        return destination is not None and type(destination).__name__ == "IndividualAddress" and str(destination) in self.diag_pa_pending
+
+    # -- diagnostic responses --------------------------------------------------
+
+    def diagnostic_response_window(self, group_address: str) -> bool:
+        """True while a GroupValueResponse on ``group_address`` answers a check of OBS (#1474).
+
+        The adapter then publishes the value without write propagation and
+        without action triggers, so an active check never starts normal logic.
+        """
+        until = self.diag_read_until.get(group_address)
+        if until is None:
+            return False
+        if time.monotonic() <= until:
+            return True
+        self.diag_read_until.pop(group_address, None)
+        return False
+
+
+class KnxHealthService:
+    def __init__(self, db: Any, *, now: Callable[[], datetime] | None = None, rng: random.Random | None = None) -> None:
+        self._db = db
+        self._now = now or (lambda: datetime.now(UTC))
+        self._rng = rng or random.Random()
+        self._instances: dict[str, InstanceDiagnostics] = {}
+        self._settings: dict[str, InstanceSettings] = {}
+        self._observations: dict[tuple[str, str], dict[str, Any]] = {}
+        # PA → instance ids with an observation; keeps per-device lookups independent of the table size.
+        self._instances_by_pa: dict[str, set[str]] = {}
+        self._dirty_observations: set[tuple[str, str]] = set()
+        self._monitoring: dict[str, MonitoringConfig] = {}
+        self._check_states: dict[str, CheckState] = {}
+        self._dirty_states: set[str] = set()
+        self._watched_pairs: set[tuple[str, str]] = set()
+        self._pair_last_seen: dict[tuple[str, str], tuple[datetime, str]] = {}
+        self._task: asyncio.Task | None = None
+        self._check_tasks: set[asyncio.Task] = set()
+        self._event_tasks: set[asyncio.Task] = set()
+        self._last_flush = 0.0
+        self._last_prune = 0.0
+        self._started = False
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def now(self) -> datetime:
+        return self._now()
+
+    async def start(self) -> None:
+        await self.load()
+        self._started = True
+        if self._task is None or self._task.done():
+            self._task = asyncio.ensure_future(self._loop())
+
+    async def load(self) -> None:
+        self._settings = await store.load_instance_settings(self._db)
+        for row in await store.load_observations(self._db):
+            key = (row["adapter_instance_id"], row["individual_address"])
+            row["last_data_secure"] = bool(row["last_data_secure"])
+            row["last_repeated"] = bool(row["last_repeated"])
+            self._observations[key] = row
+            self._instances_by_pa.setdefault(key[1], set()).add(key[0])
+        self._monitoring = await store.load_monitoring(self._db)
+        self._check_states = await store.load_check_states(self._db)
+        for state in self._check_states.values():
+            # Scheduling restarts after the startup delay; nothing is caught up.
+            state.next_check_at = None
+        self._rebuild_watched_pairs()
+
+    async def stop(self) -> None:
+        self._started = False
+        tasks = [task for task in (self._task, *self._check_tasks, *self._event_tasks) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._task = None
+        await self.flush()
+
+    async def _loop(self) -> None:
+        while True:
+            await asyncio.sleep(TICK_S)
+            try:
+                await self.tick()
+            except Exception:
+                logger.exception("KNX diagnostics tick failed")
+
+    async def tick(self) -> None:
+        now = self.now()
+        for diag in list(self._instances.values()):
+            if diag.aggregator.roll(now):
+                self._evaluate_bus(diag, now)
+        self.schedule_checks(now)
+        monotonic = time.monotonic()
+        if monotonic - self._last_flush >= FLUSH_INTERVAL_S:
+            self._last_flush = monotonic
+            await self.flush()
+        if monotonic - self._last_prune >= PRUNE_INTERVAL_S:
+            self._last_prune = monotonic
+            try:
+                await store.prune(self._db, now)
+            except Exception:
+                logger.exception("KNX diagnostics: retention pruning failed")
+
+    async def flush(self) -> None:
+        """Persist dirty observations, check states and closed bus buckets."""
+        now = self.now()
+        try:
+            dirty_obs, self._dirty_observations = self._dirty_observations, set()
+            await store.upsert_observations(self._db, [self._observations[key] for key in dirty_obs if key in self._observations])
+            dirty_states, self._dirty_states = self._dirty_states, set()
+            await store.save_check_states(self._db, {pa: self._check_states[pa] for pa in dirty_states if pa in self._check_states}, now)
+            for diag in list(self._instances.values()):
+                await store.insert_buckets(self._db, diag.instance_id, diag.aggregator.take_pending())
+        except Exception:
+            logger.exception("KNX diagnostics: persisting failed")
+
+    # ------------------------------------------------------------------
+    # Adapter hooks
+    # ------------------------------------------------------------------
+
+    def settings_for(self, instance_id: str) -> InstanceSettings:
+        return self._settings.get(instance_id) or InstanceSettings()
+
+    def instance(self, instance_id: str) -> InstanceDiagnostics | None:
+        return self._instances.get(instance_id)
+
+    def attach(self, adapter: Any, xknx: Any, connection_type: str) -> InstanceDiagnostics:
+        """Attach a freshly created xknx instance of ``adapter``; installs the cEMI observer."""
+        instance_id = str(adapter._instance_id)
+        diag = self._instances.get(instance_id)
+        if diag is None:
+            diag = InstanceDiagnostics(self, instance_id, adapter._instance_name, connection_type, self.now())
+            self._instances[instance_id] = diag
+            diag.observed_sources = sum(1 for observed_instance, _ in self._observations if observed_instance == instance_id)
+        diag.name = adapter._instance_name
+        diag.connection_type = connection_type
+        diag.adapter = adapter
+        diag.xknx = xknx
+        diag.running = True
+        diag.observer_installed = install_observer(xknx, diag)
+        return diag
+
+    def detach(self, instance_id: str) -> None:
+        diag = self._instances.get(instance_id)
+        if diag is None:
+            return
+        diag.running = False
+        diag.xknx = None
+        diag.ready_at = None
+        diag.was_connected = False
+
+    def on_connection_state(self, instance_id: str, connected: bool) -> None:
+        """Connection state of an instance's bus connection (tunnel up/down, connect done/failed)."""
+        diag = self._instances.get(instance_id)
+        if diag is None:
+            return
+        now = self.now()
+        if connected:
+            diag.ready_at = now + timedelta(seconds=diag.settings.startup_delay_s)
+            if not diag.was_connected and diag.evidence["connection_losses"]:
+                self._emit("connection_restored", "info", instance_id=instance_id)
+            diag.was_connected = True
+            self._reschedule_instance(diag)
+        elif diag.was_connected:
+            diag.was_connected = False
+            diag.ready_at = None
+            diag.aggregator.roll(now)
+            diag.aggregator.count("connection_losses")
+            diag.evidence["connection_losses"] += 1
+            self._emit("connection_lost", "warning", instance_id=instance_id)
+
+    def forget_instance(self, instance_id: str) -> None:
+        """Drop the in-memory state of a deleted adapter instance."""
+        self._instances.pop(instance_id, None)
+        self._settings.pop(instance_id, None)
+        for key in [key for key in self._observations if key[0] == instance_id]:
+            self._observations.pop(key, None)
+            self._dirty_observations.discard(key)
+            instance_ids = self._instances_by_pa.get(key[1], set())
+            instance_ids.discard(instance_id)
+            if not instance_ids:
+                self._instances_by_pa.pop(key[1], None)
+        self._pair_last_seen = {key: value for key, value in self._pair_last_seen.items() if value[1] != instance_id}
+
+    def forget_all(self) -> None:
+        """Factory reset: drop every in-memory state (the tables were emptied by the caller)."""
+        for instance_id in list(self._instances):
+            self.forget_instance(instance_id)
+        self._settings.clear()
+        self._observations.clear()
+        self._instances_by_pa.clear()
+        self._dirty_observations.clear()
+        self._monitoring.clear()
+        self._check_states.clear()
+        self._dirty_states.clear()
+        self._rebuild_watched_pairs()
+
+    # ------------------------------------------------------------------
+    # Passive observation
+    # ------------------------------------------------------------------
+
+    def observe(self, diag: InstanceDiagnostics, frame: FrameInfo, now: datetime) -> None:
+        key = (diag.instance_id, frame.source)
+        observation = self._observations.get(key)
+        ts = now.isoformat()
+        if observation is None:
+            if diag.observed_sources >= MAX_OBSERVED_SOURCES:
+                return
+            diag.observed_sources += 1
+            self._instances_by_pa.setdefault(frame.source, set()).add(diag.instance_id)
+            observation = self._observations[key] = {
+                "adapter_instance_id": diag.instance_id,
+                "individual_address": frame.source,
+                "first_seen_at": ts,
+                "frame_count": 0,
+            }
+        observation.update(
+            last_seen_at=ts,
+            last_group_address=frame.destination_group,
+            last_destination_individual=frame.destination_individual,
+            last_apci=frame.apci,
+            last_data_secure=frame.data_secure,
+            last_repeated=frame.repeated,
+            frame_count=int(observation.get("frame_count") or 0) + 1,
+        )
+        self._dirty_observations.add(key)
+        if frame.destination_group is not None and (frame.source, frame.destination_group) in self._watched_pairs:
+            self._pair_last_seen[(frame.source, frame.destination_group)] = (now, diag.instance_id)
+
+    def observations_for(self, individual_address: str) -> list[ObservationOut]:
+        result = []
+        for instance_id in self._instances_by_pa.get(individual_address, ()):
+            pa = individual_address
+            row = self._observations[(instance_id, pa)]
+            diag = self._instances.get(instance_id)
+            result.append(
+                ObservationOut(
+                    adapter_instance_id=instance_id,
+                    adapter_instance_name=diag.name if diag else None,
+                    individual_address=pa,
+                    first_seen_at=row["first_seen_at"],
+                    last_seen_at=row["last_seen_at"],
+                    last_group_address=row.get("last_group_address"),
+                    last_destination_individual=row.get("last_destination_individual"),
+                    last_apci=row.get("last_apci") or "",
+                    last_data_secure=bool(row.get("last_data_secure")),
+                    last_repeated=bool(row.get("last_repeated")),
+                    frame_count=int(row.get("frame_count") or 0),
+                )
+            )
+        result.sort(key=lambda item: item.last_seen_at, reverse=True)
+        return result
+
+    def observed_addresses(self) -> set[str]:
+        return set(self._instances_by_pa)
+
+    def stale_after_s(self, individual_address: str) -> int:
+        config = self._monitoring.get(individual_address)
+        if config is not None and config.stale_after_s:
+            return int(config.stale_after_s)
+        observations = self.observations_for(individual_address)
+        instance_id = (config.adapter_instance_id if config else None) or (observations[0].adapter_instance_id if observations else None)
+        if instance_id is None and len(self._instances) == 1:
+            instance_id = next(iter(self._instances))
+        return self.settings_for(instance_id).passive_stale_after_s if instance_id else InstanceSettings().passive_stale_after_s
+
+    # ------------------------------------------------------------------
+    # Monitoring configuration and state
+    # ------------------------------------------------------------------
+
+    def monitoring_for(self, individual_address: str) -> MonitoringConfig:
+        return self._monitoring.get(individual_address) or MonitoringConfig()
+
+    def check_state_out(self, individual_address: str) -> CheckStateOut:
+        state = self._check_states.get(individual_address)
+        if state is None:
+            return CheckStateOut()
+        return CheckStateOut(
+            state=state.state,
+            alarm_active=state.alarm_active,
+            last_checked_at=state.last_checked_at.isoformat() if state.last_checked_at else None,
+            last_success_at=state.last_success_at.isoformat() if state.last_success_at else None,
+            response_ms=state.response_ms,
+            consecutive_ok=state.consecutive_ok,
+            consecutive_fail=state.consecutive_fail,
+            last_method=state.last_method,
+            last_error_code=state.last_error_code,
+            last_error_params=state.last_error_params,
+            next_check_at=state.next_check_at.isoformat() if state.next_check_at else None,
+        )
+
+    async def set_monitoring(self, individual_address: str, config: MonitoringConfig) -> MonitoringConfig:
+        previous = self._monitoring.get(individual_address)
+        await store.save_monitoring(self._db, individual_address, config, self.now())
+        self._monitoring[individual_address] = config
+        state = self._check_states.get(individual_address)
+        if previous is None or previous.method is not config.method or previous.group_address != config.group_address:
+            # A new method or target starts a fresh series; the old one described something else.
+            state = self._check_states[individual_address] = CheckState()
+        elif state is None:
+            state = self._check_states[individual_address] = CheckState()
+        state.next_check_at = None
+        self._dirty_states.add(individual_address)
+        self._rebuild_watched_pairs()
+        return config
+
+    async def set_instance_settings(self, instance_id: str, settings: InstanceSettings) -> InstanceSettings:
+        previous = self.settings_for(instance_id)
+        await store.save_instance_settings(self._db, instance_id, settings, self.now())
+        self._settings[instance_id] = settings
+        diag = self._instances.get(instance_id)
+        if diag is not None:
+            diag.rate_limiter.max_per_minute = settings.max_checks_per_minute
+        if previous.maintenance != settings.maintenance:
+            self._emit("maintenance_on" if settings.maintenance else "maintenance_off", "info", instance_id=instance_id)
+            if not settings.maintenance and diag is not None:
+                # Leaving maintenance: no burst of everything that was due meanwhile.
+                self._reschedule_instance(diag)
+        return settings
+
+    def _rebuild_watched_pairs(self) -> None:
+        self._watched_pairs = {
+            (pa, config.group_address)
+            for pa, config in self._monitoring.items()
+            if config.method is MonitoringMethod.GA_PASSIVE and config.group_address
+        }
+        self._pair_last_seen = {key: value for key, value in self._pair_last_seen.items() if key in self._watched_pairs}
+
+    def resolve_instance(self, individual_address: str, config: MonitoringConfig) -> InstanceDiagnostics | None:
+        """Instance a device is checked through: configured, else where it was seen last, else the only one."""
+        if config.adapter_instance_id:
+            diag = self._instances.get(config.adapter_instance_id)
+            return diag if diag is not None and diag.running else None
+        for observation in self.observations_for(individual_address):
+            diag = self._instances.get(observation.adapter_instance_id)
+            if diag is not None and diag.running:
+                return diag
+        running = [diag for diag in self._instances.values() if diag.running]
+        return running[0] if len(running) == 1 else None
+
+    def _reschedule_instance(self, diag: InstanceDiagnostics) -> None:
+        ready_at = diag.ready_at or self.now()
+        for pa, config in self._monitoring.items():
+            if not config.enabled or config.method is MonitoringMethod.NONE:
+                continue
+            if self.resolve_instance(pa, config) is not diag:
+                continue
+            state = self._check_states.setdefault(pa, CheckState())
+            state.next_check_at = first_due_after_connect(ready_at, config, self._rng)
+            self._dirty_states.add(pa)
+
+    # ------------------------------------------------------------------
+    # Scheduler
+    # ------------------------------------------------------------------
+
+    def schedule_checks(self, now: datetime) -> None:
+        """Start every due check the rate limit allows. Runs once per tick."""
+        due: list[tuple[datetime, str, MonitoringConfig, InstanceDiagnostics]] = []
+        for pa, config in self._monitoring.items():
+            if not config.enabled or config.method is MonitoringMethod.NONE:
+                continue
+            diag = self.resolve_instance(pa, config)
+            if diag is None or diag.settings.maintenance or diag.ready_at is None or not diag.bus_connected():
+                continue
+            state = self._check_states.setdefault(pa, CheckState())
+            if state.next_check_at is None:
+                state.next_check_at = first_due_after_connect(max(diag.ready_at, now), config, self._rng)
+                self._dirty_states.add(pa)
+                continue
+            if now < diag.ready_at or now < state.next_check_at:
+                continue
+            due.append((state.next_check_at, pa, config, diag))
+        due.sort(key=lambda item: (item[0], item[1]))
+        for _, pa, config, diag in due:
+            if config.method is MonitoringMethod.GA_PASSIVE:
+                self._apply(pa, config, self._passive_outcome(pa, config, diag, now), now)
+                continue
+            if diag.check_lock.locked() or not diag.rate_limiter.allows(now):
+                continue
+            diag.rate_limiter.note(now)
+            task = asyncio.ensure_future(self._run_scheduled(pa, config, diag))
+            self._check_tasks.add(task)
+            task.add_done_callback(self._check_tasks.discard)
+
+    async def _run_scheduled(self, pa: str, config: MonitoringConfig, diag: InstanceDiagnostics) -> None:
+        try:
+            outcome = await self._execute(pa, config.method, config, diag)
+        except Exception as exc:
+            logger.exception("KNX diagnostics: check of %s failed", pa)
+            outcome = CheckOutcome(kind=OutcomeKind.BLOCKED, method=config.method, code="internalError", params={"error": str(exc)})
+        self._apply(pa, config, outcome, self.now())
+
+    def _passive_outcome(self, pa: str, config: MonitoringConfig, diag: InstanceDiagnostics, now: datetime) -> CheckOutcome:
+        seen = self._pair_last_seen.get((pa, config.group_address or ""))
+        last_seen = seen[0] if seen is not None and (not config.adapter_instance_id or seen[1] == diag.instance_id) else None
+        return ga_passive_outcome(last_seen, int(config.passive_window_s or 0), now, config.group_address or "")
+
+    def _apply(self, pa: str, config: MonitoringConfig, outcome: CheckOutcome, now: datetime) -> None:
+        state = self._check_states.setdefault(pa, CheckState())
+        transition = apply_outcome(state, outcome, config, now)
+        if config.enabled and config.method is not MonitoringMethod.NONE:
+            state.next_check_at = next_due(now, config, self._rng)
+        self._dirty_states.add(pa)
+        if outcome.code == "addressConflict":
+            self._emit(
+                "address_conflict",
+                "warning",
+                individual_address=pa,
+                params={"responses": len(outcome.responders)},
+            )
+        if transition.alarm_raised:
+            self._emit(
+                "device_unreachable",
+                "error",
+                individual_address=pa,
+                group_address=config.group_address if outcome.method is not MonitoringMethod.PA_CHECK else None,
+                params={"method": outcome.method.value, "cause": outcome.code, "failures": state.consecutive_fail},
+            )
+        elif transition.alarm_cleared:
+            self._emit("device_recovered", "info", individual_address=pa, params={"method": outcome.method.value})
+        elif transition.changed:
+            self._emit(
+                "device_state_changed",
+                "warning" if transition.current in (ActiveState.SUSPECT, ActiveState.BLOCKED, ActiveState.UNSUPPORTED) else "info",
+                individual_address=pa,
+                params={"previous": transition.previous.value, "current": transition.current.value, "cause": outcome.code},
+            )
+
+    # ------------------------------------------------------------------
+    # Checks
+    # ------------------------------------------------------------------
+
+    async def check_now(self, individual_address: str, method: MonitoringMethod | None = None) -> tuple[CheckOutcome, CheckStateOut]:
+        """Manual "check now". Refusals for OBS' own situation are returned without touching the state."""
+        config = self.monitoring_for(individual_address)
+        chosen = method or (config.method if config.method is not MonitoringMethod.NONE else MonitoringMethod.PA_CHECK)
+        if chosen is MonitoringMethod.NONE:
+            return CheckOutcome(kind=OutcomeKind.UNSUPPORTED, method=chosen, code="methodNone"), self.check_state_out(individual_address)
+        if chosen in (MonitoringMethod.GA_READ, MonitoringMethod.GA_PASSIVE) and not config.group_address:
+            return (
+                CheckOutcome(kind=OutcomeKind.UNSUPPORTED, method=chosen, code="noGroupAddress"),
+                self.check_state_out(individual_address),
+            )
+        diag = self.resolve_instance(individual_address, config)
+        now = self.now()
+        refusal: str | None = None
+        params: dict[str, Any] = {}
+        if diag is None:
+            refusal = "noInstance"
+        elif diag.settings.maintenance:
+            refusal = "maintenance"
+        elif not diag.bus_connected():
+            refusal = "adapterDisconnected"
+        elif chosen in ACTIVE_METHODS and (diag.check_lock.locked() or not diag.rate_limiter.allows(now)):
+            refusal = "rateLimited"
+            params = {"retry_after_s": round(max(diag.rate_limiter.wait_s(now), 1.0), 1)}
+        if refusal is not None:
+            return CheckOutcome(kind=OutcomeKind.BLOCKED, method=chosen, code=refusal, params=params), self.check_state_out(individual_address)
+        assert diag is not None
+        if chosen is MonitoringMethod.GA_PASSIVE:
+            outcome = self._passive_outcome(individual_address, config, diag, now)
+        else:
+            diag.rate_limiter.note(now)
+            outcome = await self._execute(individual_address, chosen, config, diag)
+        if outcome.code not in _PRECHECK_CODES:
+            self._apply(individual_address, config, outcome, self.now())
+        return outcome, self.check_state_out(individual_address)
+
+    async def _execute(self, pa: str, method: MonitoringMethod, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
+        async with diag.check_lock:
+            if diag.xknx is None or not diag.bus_connected():
+                return CheckOutcome(kind=OutcomeKind.BLOCKED, method=method, code="adapterDisconnected")
+            if method is MonitoringMethod.PA_CHECK:
+                diag.diag_pa_pending.add(pa)
+                try:
+                    return await pa_check(diag.xknx, pa, config.timeout_s)
+                finally:
+                    diag.diag_pa_pending.discard(pa)
+            return await self._ga_read(pa, config, diag)
+
+    async def _ga_read(self, pa: str, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
+        from xknx.telegram import GroupAddress, Telegram
+        from xknx.telegram.apci import GroupValueRead
+
+        ga = config.group_address or ""
+        loop = asyncio.get_running_loop()
+        waiter = GroupReadWaiter(ga, pa, loop.time())
+        diag.ga_waiters.setdefault(ga, []).append(waiter)
+        diag.diag_read_until[ga] = time.monotonic() + config.timeout_s + DIAGNOSTIC_RESPONSE_GRACE_S
+        telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
+        diag.diag_telegrams[id(telegram)] = telegram
+        try:
+            await diag.xknx.telegrams.put(telegram)
+            try:
+                await asyncio.wait_for(waiter.expected_seen.wait(), timeout=config.timeout_s)
+            except TimeoutError:
+                pass
+        finally:
+            remaining = [other for other in diag.ga_waiters.get(ga, []) if other is not waiter]
+            if remaining:
+                diag.ga_waiters[ga] = remaining
+            else:
+                diag.ga_waiters.pop(ga, None)
+            if diag.diag_telegrams.get(id(telegram)) is telegram:
+                diag.diag_telegrams.pop(id(telegram), None)
+        return ga_read_outcome(waiter, config.timeout_s)
+
+    # ------------------------------------------------------------------
+    # Bus thresholds and events
+    # ------------------------------------------------------------------
+
+    def _evaluate_bus(self, diag: InstanceDiagnostics, now: datetime) -> None:
+        settings = diag.settings
+        summary = diag.aggregator.summary(now, 5)
+        for kind, severity, params in evaluate_thresholds(
+            summary,
+            diag.thresholds,
+            repeat_ratio_threshold=settings.repeat_ratio_threshold,
+            repeat_min_frames=settings.repeat_min_frames,
+            confirmation_error_threshold=settings.confirmation_error_threshold,
+        ):
+            destination = params.get("destination")
+            self._emit(
+                kind,
+                severity,
+                instance_id=diag.instance_id,
+                individual_address=params.get("source"),
+                group_address=destination if destination and "/" in str(destination) else None,
+                params=params,
+            )
+
+    def _emit(
+        self,
+        kind: str,
+        severity: str,
+        *,
+        instance_id: str | None = None,
+        individual_address: str | None = None,
+        group_address: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        event = DiagnosticEventOut(
+            id=0,
+            ts=self.now().isoformat(),
+            adapter_instance_id=instance_id,
+            kind=kind,
+            severity=severity,  # type: ignore[arg-type]
+            individual_address=individual_address,
+            group_address=group_address,
+            code=kind,
+            params=params or {},
+        )
+        log = logger.warning if severity != "info" else logger.info
+        log("KNX diagnostics event %s instance=%s pa=%s ga=%s %s", kind, instance_id, individual_address, group_address, params or {})
+        task = asyncio.ensure_future(self._store_event(event))
+        self._event_tasks.add(task)
+        task.add_done_callback(self._event_tasks.discard)
+
+    async def _store_event(self, event: DiagnosticEventOut) -> None:
+        try:
+            await store.insert_event(self._db, event)
+        except Exception:
+            logger.exception("KNX diagnostics: storing event %s failed", event.kind)
+
+    # ------------------------------------------------------------------
+    # Read models
+    # ------------------------------------------------------------------
+
+    def instances(self) -> list[InstanceDiagnostics]:
+        return list(self._instances.values())
+
+    def capabilities_for(self, diag: InstanceDiagnostics) -> dict:
+        return capability_matrix(diag.connection_type)
+
+
+_service: KnxHealthService | None = None
+
+
+def init_knx_health(db: Any) -> KnxHealthService:
+    global _service
+    _service = KnxHealthService(db)
+    return _service
+
+
+def get_knx_health() -> KnxHealthService:
+    if _service is None:
+        raise RuntimeError("KNX health service not initialized")
+    return _service
+
+
+def try_get_knx_health() -> KnxHealthService | None:
+    return _service
+
+
+def forget_knx_health_instance(instance_id: str) -> None:
+    """Drop the in-memory diagnostics of a deleted adapter instance, if the service runs."""
+    if _service is not None:
+        _service.forget_instance(instance_id)
+
+
+def forget_all_knx_health() -> None:
+    """Factory reset: drop every in-memory diagnostics state, if the service runs."""
+    if _service is not None:
+        _service.forget_all()
+
+
+def reset_knx_health() -> None:
+    """Test helper: forget the singleton."""
+    global _service
+    _service = None

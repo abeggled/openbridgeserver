@@ -57,6 +57,7 @@ from obs.adapters.knx.dpt_registry import DPTRegistry
 from obs.adapters.knx.group_address import normalize_ga, try_normalize_ga
 from obs.adapters.registry import register
 from obs.core.event_bus import DataValueEvent
+from obs.knx_health.service import try_get_knx_health
 
 TUNNEL_OVERLOAD_DETAIL = "KNX-Tunnel-Slot wahrscheinlich von anderem Client belegt — Gateway-Pool überlastet."
 ECHO_SUPPRESSION_WINDOW_S = 2.0
@@ -248,6 +249,8 @@ class KnxAdapter(AdapterBase):
         # Adapter card (#1296): the last connection status and the invalid-GA hint, combined on publish.
         self._connection_status: tuple[bool, str, str, str | None, dict[str, Any]] = (False, "", "ok", None, {})
         self._invalid_ga_report: tuple[str, dict[str, Any]] | None = None
+        # KNX health diagnostics of this instance (#1474); None without the service
+        self._health_diag: Any = None
 
     @staticmethod
     def _now() -> datetime:
@@ -423,6 +426,8 @@ class KnxAdapter(AdapterBase):
             self._on_telegram_transmitted,
             match_for_outgoing=True,
         )
+        # Before start(): the cEMI observer replaces the handler xknx starts with (#1474)
+        self._attach_health(cfg.connection_type)
 
         try:
             await self._xknx.start()
@@ -447,6 +452,7 @@ class KnxAdapter(AdapterBase):
                     cfg.port,
                     cfg.connection_type,
                 )
+            self._report_health_connection(True)
             # Rebuild sniffer on the new xknx instance
             await self._on_bindings_reloaded()
         except Exception as exc:
@@ -454,6 +460,7 @@ class KnxAdapter(AdapterBase):
             await self._publish_status(False, detail, severity="error")
             logger.exception("KNX connect failed")
             self._sync_read_pollers({})
+            self._report_health_connection(False)
 
     async def _reconnect_loop(self) -> None:
         """Background task: reconnect every 30 s when not connected."""
@@ -471,6 +478,36 @@ class KnxAdapter(AdapterBase):
             await asyncio.sleep(ECHO_SUPPRESSION_WINDOW_S)
             self._prune_recent_writes()
             self._prune_local_read_responses()
+
+    # ------------------------------------------------------------------
+    # KNX health diagnostics — issue #1474
+    # ------------------------------------------------------------------
+
+    def _attach_health(self, connection_type: str) -> None:
+        """Hand the new xknx instance to the diagnostics service, which installs its cEMI observer."""
+        service = try_get_knx_health()
+        self._health_diag = service.attach(self, self._xknx, connection_type) if service is not None else None
+
+    def _report_health_connection(self, connected: bool) -> None:
+        service = try_get_knx_health()
+        if service is not None:
+            service.on_connection_state(str(self._instance_id), connected)
+
+    def _detach_health(self) -> None:
+        service = try_get_knx_health()
+        if service is not None:
+            # A deliberate stop is no connection loss: detach without an event.
+            service.detach(str(self._instance_id))
+        self._health_diag = None
+
+    def _is_diagnostic_response(self, telegram: Any, ga: str) -> bool:
+        """True for a GroupValueResponse answering an active check of OBS (#1474).
+
+        Its value is still taken over, but it neither propagates to other
+        bindings nor triggers actions: a check must not start normal logic.
+        """
+        diag = self._health_diag
+        return diag is not None and isinstance(telegram.payload, GroupValueResponse) and diag.diagnostic_response_window(ga)
 
     # ------------------------------------------------------------------
     # Periodic GroupValueRead — issue #1402
@@ -603,9 +640,11 @@ class KnxAdapter(AdapterBase):
             return
         if state == XknxConnectionState.DISCONNECTED:
             asyncio.ensure_future(self._record_disconnect())
+            self._report_health_connection(False)
         elif state == XknxConnectionState.CONNECTED:
             asyncio.ensure_future(self._record_reconnect())
             self._restart_read_pollers()
+            self._report_health_connection(True)
         # CONNECTING is a transient state — ignored.
 
     async def disconnect(self) -> None:
@@ -625,6 +664,7 @@ class KnxAdapter(AdapterBase):
                 pass
         self._echo_cleanup_task = None
         await asyncio.gather(*self._sync_read_pollers({}), return_exceptions=True)
+        self._detach_health()
         if self._xknx:
             try:
                 await self._xknx.stop()
@@ -934,6 +974,7 @@ class KnxAdapter(AdapterBase):
                 else set()
             )
             consumed_confirmation_datapoints: set[str] = set()
+            diagnostic_response = not is_outgoing and self._is_diagnostic_response(telegram, ga)
             events: list[DataValueEvent] = []
             for binding, dpt in entries:
                 datapoint_id = str(binding.datapoint_id)
@@ -1050,8 +1091,8 @@ class KnxAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
-                        suppress_write_propagation=is_outbound_confirmation,
-                        suppress_action_triggers=suppress_action_triggers,
+                        suppress_write_propagation=is_outbound_confirmation or diagnostic_response,
+                        suppress_action_triggers=suppress_action_triggers or diagnostic_response,
                     ),
                 )
             if is_outgoing:

@@ -1382,6 +1382,125 @@ async def _migration_v50(conn: aiosqlite.Connection) -> None:
     await conn.executescript(_MIGRATION_V41_DATETIME_SETTINGS)
 
 
+_MIGRATION_V57_KNX_HEALTH = """
+CREATE TABLE IF NOT EXISTS knx_device_observations (
+    adapter_instance_id          TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    individual_address           TEXT NOT NULL,
+    first_seen_at                TEXT NOT NULL,
+    last_seen_at                 TEXT NOT NULL,
+    last_group_address           TEXT,
+    last_destination_individual  TEXT,
+    last_apci                    TEXT NOT NULL DEFAULT '',
+    last_data_secure             INTEGER NOT NULL DEFAULT 0,
+    last_repeated                INTEGER NOT NULL DEFAULT 0,
+    frame_count                  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (adapter_instance_id, individual_address)
+);
+CREATE INDEX IF NOT EXISTS idx_knx_device_observations_pa ON knx_device_observations(individual_address);
+
+CREATE TABLE IF NOT EXISTS knx_device_monitoring (
+    individual_address   TEXT PRIMARY KEY,
+    adapter_instance_id  TEXT REFERENCES adapter_instances(id) ON DELETE SET NULL,
+    method               TEXT NOT NULL DEFAULT 'none' CHECK (method IN ('none', 'pa_check', 'ga_read', 'ga_passive')),
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    interval_s           INTEGER NOT NULL DEFAULT 3600,
+    timeout_s            REAL NOT NULL DEFAULT 3,
+    fail_threshold       INTEGER NOT NULL DEFAULT 3,
+    recover_threshold    INTEGER NOT NULL DEFAULT 2,
+    group_address        TEXT,
+    passive_window_s     INTEGER,
+    stale_after_s        INTEGER,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knx_device_check_state (
+    individual_address  TEXT PRIMARY KEY,
+    state               TEXT NOT NULL DEFAULT 'unknown',
+    alarm_active        INTEGER NOT NULL DEFAULT 0,
+    last_checked_at     TEXT,
+    last_success_at     TEXT,
+    response_ms         REAL,
+    consecutive_ok      INTEGER NOT NULL DEFAULT 0,
+    consecutive_fail    INTEGER NOT NULL DEFAULT 0,
+    last_method         TEXT,
+    last_error_code     TEXT,
+    last_error_params   TEXT NOT NULL DEFAULT '{}',
+    next_check_at       TEXT,
+    updated_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knx_health_instance_settings (
+    adapter_instance_id  TEXT PRIMARY KEY REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    settings             TEXT NOT NULL DEFAULT '{}',
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knx_bus_stats (
+    adapter_instance_id    TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    bucket_start           TEXT NOT NULL,
+    frames_in              INTEGER NOT NULL DEFAULT 0,
+    repeated_in            INTEGER NOT NULL DEFAULT 0,
+    frames_out             INTEGER NOT NULL DEFAULT 0,
+    diagnostic_out         INTEGER NOT NULL DEFAULT 0,
+    confirmations          INTEGER NOT NULL DEFAULT 0,
+    confirmation_errors    INTEGER NOT NULL DEFAULT 0,
+    confirmation_timeouts  INTEGER NOT NULL DEFAULT 0,
+    send_errors            INTEGER NOT NULL DEFAULT 0,
+    parse_errors           INTEGER NOT NULL DEFAULT 0,
+    unsupported_frames     INTEGER NOT NULL DEFAULT 0,
+    secure_undecodable     INTEGER NOT NULL DEFAULT 0,
+    connection_losses      INTEGER NOT NULL DEFAULT 0,
+    top_sources            TEXT NOT NULL DEFAULT '[]',
+    top_repeat_pairs       TEXT NOT NULL DEFAULT '[]',
+    hop_counts             TEXT NOT NULL DEFAULT '{}',
+    priorities             TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (adapter_instance_id, bucket_start)
+);
+
+CREATE TABLE IF NOT EXISTS knx_diagnostic_events (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts                   TEXT NOT NULL,
+    adapter_instance_id  TEXT,
+    kind                 TEXT NOT NULL,
+    severity             TEXT NOT NULL DEFAULT 'info',
+    individual_address   TEXT,
+    group_address        TEXT,
+    code                 TEXT NOT NULL,
+    params               TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_knx_diagnostic_events_ts ON knx_diagnostic_events(ts);
+CREATE INDEX IF NOT EXISTS idx_knx_diagnostic_events_pa ON knx_diagnostic_events(individual_address, ts);
+"""
+
+# Group address columns of the KNX health tables (#1474); same trigger rule as V56 (#1296).
+_KNX_HEALTH_GA_COLUMNS = (
+    ("knx_device_observations", "last_group_address"),
+    ("knx_device_monitoring", "group_address"),
+    ("knx_diagnostic_events", "group_address"),
+)
+
+
+async def _migration_v57_knx_health(conn: aiosqlite.Connection) -> None:
+    """KNX device health and bus diagnostics (#1474).
+
+    Live states live in their own tables and never overwrite the imported
+    device model; monitoring is keyed by physical address so it survives a
+    re-import. Group address columns get the internal-notation triggers of V56;
+    NULL (no address) passes them.
+    """
+    from obs.adapters.knx.group_address import sql_is_internal_ga
+
+    await conn.executescript(_MIGRATION_V57_KNX_HEALTH)
+    for table, column in _KNX_HEALTH_GA_COLUMNS:
+        for event in ("INSERT", f"UPDATE OF {column}"):
+            name = f"trg_{table}_{column}_internal_{event.split()[0].lower()}"
+            await conn.execute(
+                f"""CREATE TRIGGER IF NOT EXISTS {name} BEFORE {event} ON {table}
+                    WHEN NOT {sql_is_internal_ga("NEW." + column)}
+                    BEGIN SELECT RAISE(ABORT, '{table}.{column}: Gruppenadresse nicht in interner Schreibweise (#1296)'); END"""
+            )
+
+
 # List of (version, sql_or_callable) tuples — append new migrations here
 MIGRATIONS: list[tuple[int, str | Callable]] = [
     (1, _MIGRATION_V1),
@@ -1442,6 +1561,7 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (54, _migration_v54_hierarchy_tree_root_nodes),
     (55, _migration_v55_knx_group_address_style),
     (56, _migration_v56_knx_internal_group_addresses),
+    (57, _migration_v57_knx_health),
 ]
 
 

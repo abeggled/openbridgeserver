@@ -188,6 +188,7 @@ async def app(mosquitto_port):
     # teardown and cause a noisy ERROR report for every other test.
     _reset_targets = [
         ("obs.update.service", "reset_update_service"),
+        ("obs.knx_health.service", "reset_knx_health"),
         ("obs.api.v1.websocket", "reset_ws_manager"),
         ("obs.core.write_router", "reset_write_router"),
         ("obs.core.mqtt_client", "reset_mqtt_client"),

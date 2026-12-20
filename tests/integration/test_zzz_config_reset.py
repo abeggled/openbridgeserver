@@ -270,3 +270,19 @@ async def test_factory_reset_leaves_db_empty(client, auth_headers):
 
     ga_resp = await client.get("/api/v1/knxproj/group-addresses", headers=auth_headers)
     assert ga_resp.json()["total"] == 0
+
+
+async def test_factory_reset_clears_knx_health(client, auth_headers):
+    """Monitoring, check states and diagnostic events go, in the tables and in memory (#1474)."""
+    from obs.db.database import get_db
+    from obs.knx_health.service import get_knx_health
+
+    resp = await client.put("/api/v1/knx/health/devices/1.1.99/monitoring", json={"method": "pa_check"}, headers=auth_headers)
+    assert resp.status_code == 200
+    await client.delete("/api/v1/config/reset", headers=auth_headers)
+
+    db = get_db()
+    for table in ("knx_device_monitoring", "knx_device_check_state", "knx_diagnostic_events", "knx_device_observations"):
+        row = await db.fetchone(f"SELECT COUNT(*) AS n FROM {table}")
+        assert row["n"] == 0, table
+    assert get_knx_health().monitoring_for("1.1.99").method == "none"

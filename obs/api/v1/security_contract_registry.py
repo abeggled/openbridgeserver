@@ -562,6 +562,11 @@ ROUTE_SECURITY_CONTRACTS: Final[dict[RouteSignature, RouteSecurityContract]] = {
     ("DELETE", "/api/v1/knxproj/group-addresses"): _user(
         "knx_group_addresses", "knx.group_addresses.cleared", details=("resource_count", "payload_sha256")
     ),
+    ("PUT", "/api/v1/knx/health/devices/{pa}/monitoring"): _admin("knx_device_monitoring", "knx.device.monitoring_updated"),
+    ("POST", "/api/v1/knx/health/devices/{pa}/check"): _admin(
+        "knx_device", "knx.device.checked", result=True, audit_effect=AuditEffect.EXTERNAL_MUTATION
+    ),
+    ("PUT", "/api/v1/knx/health/instances/{instance_id}/settings"): _admin("knx_health_settings", "knx.health.settings_updated"),
     ("POST", "/api/v1/knx/keyfile"): _admin("knx_keyfile", "knx.keyfile.uploaded", result=True, audit_effect=AuditEffect.EXTERNAL_MUTATION),
     ("DELETE", "/api/v1/knx/keyfile/{file_id}"): _admin(
         "knx_keyfile", "knx.keyfile.deleted", result=True, audit_effect=AuditEffect.EXTERNAL_MUTATION

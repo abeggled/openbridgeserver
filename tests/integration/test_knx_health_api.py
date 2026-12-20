@@ -1,0 +1,229 @@
+"""KNX health and bus diagnostics API against the real app (#1474, KNX-BUS-03).
+
+The KNX instance is created disabled; a fake adapter with a fake xknx is
+attached to the real diagnostics service, so frames and checks run through the
+same code paths as on a bus.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import uuid
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+
+from obs.db.database import get_db
+from obs.knx_health.observer import FrameInfo
+from obs.knx_health.service import get_knx_health
+from tests.knx_group_address_invariant import non_internal_group_addresses
+
+pytestmark = pytest.mark.integration
+
+
+class FakeChannel:
+    def __init__(self, responses):
+        self.responses = responses
+
+    async def send(self, payload):
+        return None
+
+    async def receive(self, expected, timeout):
+        for source in self.responses.pop(0) if self.responses else []:
+            yield SimpleNamespace(source_address=source)
+
+
+class FakeManagement:
+    def __init__(self):
+        self.responses: list[list[str]] = []
+
+    @asynccontextmanager
+    async def connectionless(self, address):
+        yield FakeChannel(self.responses)
+
+
+def _unique_pa() -> str:
+    return f"{random.randint(1, 15)}.{random.randint(1, 15)}.{random.randint(1, 250)}"
+
+
+def _frame(source: str, ga: str = "1/2/3", *, repeated: bool = False) -> FrameInfo:
+    return FrameInfo(
+        source=source,
+        destination_group=ga,
+        destination_individual=None,
+        broadcast=False,
+        apci="GroupValueWrite",
+        repeated=repeated,
+        hop_count=6,
+        priority="low",
+        data_secure=False,
+    )
+
+
+async def _seed_device(pa: str) -> None:
+    db = get_db()
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        """INSERT INTO knx_devices (id, individual_address, name, description, product_name, product_refid, hardware2program_refid, imported_at)
+           VALUES (?, ?, ?, '', 'Acme', 'ORD', 'APP', ?)""",
+        (str(uuid.uuid4()), pa, f"Device {pa}", now),
+    )
+    await db.commit()
+
+
+@pytest_asyncio.fixture
+async def knx_instance(client, auth_headers):
+    resp = await client.post(
+        "/api/v1/adapters/instances",
+        headers=auth_headers,
+        json={"adapter_type": "KNX", "name": f"KnxHealth-{uuid.uuid4().hex[:8]}", "config": {}, "enabled": False},
+    )
+    assert resp.status_code in (200, 201), resp.text
+    instance_id = resp.json()["id"]
+    adapter = SimpleNamespace(_instance_id=uuid.UUID(instance_id), _instance_name="KNX health test", connected=True)
+    adapter._bus_connected = lambda: adapter.connected
+    xknx = SimpleNamespace(cemi_handler=None, management=FakeManagement(), telegrams=asyncio.Queue())
+    service = get_knx_health()
+    diag = service.attach(adapter, xknx, "tunneling")
+    yield SimpleNamespace(id=instance_id, diag=diag, adapter=adapter, xknx=xknx, service=service)
+    service.forget_instance(instance_id)
+
+
+async def test_device_health_passive_state_and_unknown_sources(client, auth_headers, knx_instance):
+    known, unknown = _unique_pa(), "15.15.251"
+    await _seed_device(known)
+    knx_instance.diag.on_frame_in(_frame(known, "1/2/3"))
+    knx_instance.diag.on_frame_in(_frame(unknown, "1/2/4", repeated=True))
+
+    resp = await client.get("/api/v1/knx/health/devices", headers=auth_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    item = next(i for i in body["items"] if i["individual_address"] == known)
+    assert item["passive_state"] == "seen" and item["known"] is True
+    assert item["observations"][0]["last_group_address"] == "1/2/3"
+    assert item["monitoring"]["method"] == "none" and item["check"]["state"] == "unknown"
+    assert body["unknown_sources"] >= 1
+
+    unknown_list = (await client.get("/api/v1/knx/health/unknown-sources", headers=auth_headers)).json()
+    assert unknown in {entry["individual_address"] for entry in unknown_list}
+
+    detail = (await client.get(f"/api/v1/knx/health/devices/{known}", headers=auth_headers)).json()
+    assert detail["name"] == f"Device {known}" and detail["events"] == []
+    unknown_detail = await client.get(f"/api/v1/knx/health/devices/{unknown}", headers=auth_headers)
+    assert unknown_detail.status_code == 200 and unknown_detail.json()["known"] is False
+
+    assert (await client.get("/api/v1/knx/health/devices/0.0.250", headers=auth_headers)).status_code == 404
+    for bad in ("abc", "16.1.1", "1.16.1", "1.1.256"):
+        assert (await client.get(f"/api/v1/knx/health/devices/{bad}", headers=auth_headers)).status_code == 422
+
+
+async def test_monitoring_configuration(client, auth_headers, knx_instance):
+    pa = _unique_pa()
+    url = f"/api/v1/knx/health/devices/{pa}/monitoring"
+    resp = await client.put(
+        url,
+        headers=auth_headers,
+        json={"method": "ga_read", "enabled": True, "group_address": "1/515", "adapter_instance_id": knx_instance.id},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["group_address"] == "1/2/3"
+    assert await non_internal_group_addresses(get_db(), binding_ids=set()) == []
+
+    assert (await client.put(url, headers=auth_headers, json={"method": "ga_read"})).status_code == 422
+    unknown_instance = await client.put(url, headers=auth_headers, json={"method": "pa_check", "adapter_instance_id": str(uuid.uuid4())})
+    assert unknown_instance.status_code == 422
+    # Reset so the scheduler of the shared session leaves the device alone.
+    assert (await client.put(url, headers=auth_headers, json={})).status_code == 200
+
+
+async def test_check_now_and_events(client, auth_headers, knx_instance):
+    pa = _unique_pa()
+    await _seed_device(pa)
+    knx_instance.diag.rate_limiter._last = None
+    knx_instance.xknx.management.responses[:] = [[pa], []]
+    resp = await client.post(f"/api/v1/knx/health/devices/{pa}/check", headers=auth_headers, json={"method": "pa_check"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["outcome"]["code"] == "ok" and body["check"]["state"] == "reachable"
+
+    # Rate limit: a second check right away is refused without touching the state.
+    again = (await client.post(f"/api/v1/knx/health/devices/{pa}/check", headers=auth_headers)).json()
+    assert again["outcome"]["code"] == "rateLimited"
+
+    await asyncio.sleep(0.05)
+    events = (await client.get(f"/api/v1/knx/health/events?pa={pa}", headers=auth_headers)).json()
+    assert [e["kind"] for e in events] == ["device_state_changed"]
+    detail = (await client.get(f"/api/v1/knx/health/devices/{pa}", headers=auth_headers)).json()
+    assert detail["events"][0]["params"]["current"] == "reachable"
+    filtered = await client.get(f"/api/v1/knx/health/events?instance_id={knx_instance.id}&kind=device_state_changed&limit=5", headers=auth_headers)
+    assert filtered.status_code == 200
+
+
+async def test_instances_history_and_settings(client, auth_headers, knx_instance):
+    knx_instance.diag.on_frame_in(_frame("1.1.1"))
+    instances = (await client.get("/api/v1/knx/health/instances", headers=auth_headers)).json()
+    mine = next(i for i in instances if i["adapter_instance_id"] == knx_instance.id)
+    assert mine["observer_installed"] is True and mine["diagnosis_depth"] == "cemi"
+    assert mine["capabilities"]["confirmations"]["availability"] == "available"
+    assert mine["capabilities"]["bus_load_percent"]["availability"] == "unavailable"
+    assert mine["summary_1m"]["frames_in"] >= 1
+    assert mine["bus_state"]["repeat_flag_implausible"] is False
+
+    history = await client.get(f"/api/v1/knx/health/instances/{knx_instance.id}/history?minutes=30", headers=auth_headers)
+    assert history.status_code == 200 and history.json()["buckets"][-1]["frames_in"] >= 1
+    assert (await client.get(f"/api/v1/knx/health/instances/{uuid.uuid4()}/history", headers=auth_headers)).status_code == 404
+    assert (await client.get(f"/api/v1/knx/health/instances/{knx_instance.id}/history?minutes=0", headers=auth_headers)).status_code == 422
+
+    settings_url = f"/api/v1/knx/health/instances/{knx_instance.id}/settings"
+    resp = await client.put(settings_url, headers=auth_headers, json={"maintenance": True, "max_checks_per_minute": 3})
+    assert resp.status_code == 200 and resp.json()["maintenance"] is True
+    check = (await client.post("/api/v1/knx/health/devices/1.1.1/check", headers=auth_headers)).json()
+    assert check["outcome"]["code"] == "maintenance"
+    assert (await client.put(settings_url, headers=auth_headers, json={})).status_code == 200
+    assert (await client.put(f"/api/v1/knx/health/instances/{uuid.uuid4()}/settings", headers=auth_headers, json={})).status_code == 404
+    assert (await client.put(settings_url, headers=auth_headers, json={"max_checks_per_minute": 0})).status_code == 422
+
+
+async def test_instance_without_diagnostics_and_capability_matrix(client, auth_headers):
+    resp = await client.post(
+        "/api/v1/adapters/instances",
+        headers=auth_headers,
+        json={"adapter_type": "KNX", "name": f"KnxIdle-{uuid.uuid4().hex[:8]}", "config": {"connection_type": "routing"}, "enabled": False},
+    )
+    instance_id = resp.json()["id"]
+    instances = (await client.get("/api/v1/knx/health/instances", headers=auth_headers)).json()
+    idle = next(i for i in instances if i["adapter_instance_id"] == instance_id)
+    assert idle["running"] is False and idle["diagnosis_depth"] == "telegram"
+    history = await client.get(f"/api/v1/knx/health/instances/{instance_id}/history", headers=auth_headers)
+    assert history.status_code == 200 and history.json()["buckets"] == []
+    matrix = (await client.get("/api/v1/knx/health/capabilities", headers=auth_headers)).json()
+    assert matrix["routing"]["confirmations"]["availability"] == "unavailable"
+    assert (await client.delete(f"/api/v1/adapters/instances/{instance_id}", headers=auth_headers)).status_code in (200, 204)
+
+
+async def test_deleting_an_instance_forgets_its_diagnostics(client, auth_headers):
+    resp = await client.post(
+        "/api/v1/adapters/instances",
+        headers=auth_headers,
+        json={"adapter_type": "KNX", "name": f"KnxGone-{uuid.uuid4().hex[:8]}", "config": {}, "enabled": False},
+    )
+    instance_id = resp.json()["id"]
+    adapter = SimpleNamespace(_instance_id=uuid.UUID(instance_id), _instance_name="gone", _bus_connected=lambda: True)
+    service = get_knx_health()
+    diag = service.attach(adapter, SimpleNamespace(cemi_handler=None), "tunneling")
+    diag.on_frame_in(_frame("15.15.252"))
+    assert (await client.delete(f"/api/v1/adapters/instances/{instance_id}", headers=auth_headers)).status_code in (200, 204)
+    assert service.instance(instance_id) is None
+    assert "15.15.252" not in service.observed_addresses()
+
+
+async def test_service_unavailable(client, auth_headers, monkeypatch):
+    from obs.api.v1 import knx_health as api
+
+    monkeypatch.setattr(api, "try_get_knx_health", lambda: None)
+    resp = await client.get("/api/v1/knx/health/devices", headers=auth_headers)
+    assert resp.status_code == 503
