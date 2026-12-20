@@ -149,5 +149,5 @@ async def test_a_regular_read_ends_the_diagnostic_marking_of_its_address(mock_bu
     await adapter._send_group_value_read("1/2/3")  # without diagnostics nothing to coordinate
     adapter._health_diag = MagicMock()
     await adapter._send_group_value_read("1/2/3")
-    adapter._health_diag.regular_read_sent.assert_called_once_with("1/2/3")
+    adapter._health_diag.regular_read_queued.assert_called_once_with("1/2/3")
     assert adapter._xknx.telegrams.put.await_count == 2

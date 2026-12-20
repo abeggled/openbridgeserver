@@ -291,6 +291,9 @@ async def test_service_unavailable(client, auth_headers, monkeypatch):
     assert resp.status_code == 503
 
 
+# Both restore tests run on the session loop, where the lifespan started the service task:
+# on a loop of their own, stopping that task fails and the service is left half stopped.
+@pytest.mark.asyncio(loop_scope="session")
 async def test_sqlite_restore_reloads_the_knx_monitoring(client, auth_headers):
     from obs.logic.manager import get_logic_manager
 
@@ -321,3 +324,32 @@ async def test_sqlite_restore_reloads_the_knx_monitoring(client, auth_headers):
         await client.put(route + "/monitoring", headers=auth_headers, json={"group_address": ga})
         get_logic_manager()._app_config.clear()
         get_logic_manager()._app_config.update(app_config)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_a_failed_restore_resumes_the_knx_diagnostics(client, auth_headers):
+    from obs.adapters import registry as adapter_registry
+    from obs.core.event_bus import get_event_bus
+    from obs.logic.manager import get_logic_manager
+
+    service = get_knx_health()
+    assert service._task is not None and not service._task.done()
+    app_config = dict(get_logic_manager()._app_config)
+    try:
+        result = await client.post(
+            "/api/v1/config/import/db",
+            headers=auth_headers,
+            files={"file": ("damaged.sqlite", b"SQLite format 3\x00" + b"x" * 1024, "application/octet-stream")},
+        )
+        assert result.status_code == 500, result.text
+        status = await client.get("/api/v1/knx/health/group-addresses", headers=auth_headers)
+        assert status.status_code == 200, status.text
+        assert service._task is not None and not service._task.done()
+    finally:
+        if service._task is None or service._task.done():
+            await service.start()
+        # A failed restore leaves the logic engine and the adapters stopped; later tests need them.
+        await get_logic_manager().start()
+        get_logic_manager()._app_config.clear()
+        get_logic_manager()._app_config.update(app_config)
+        await adapter_registry.start_all(get_event_bus(), get_db())

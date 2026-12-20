@@ -97,8 +97,9 @@ Methods:
   `xknx.management.connectionless()` (DMP_Connect_RCl pattern, KNX 03.05.02 §3.2.2). Responses
   are collected 0.5 s past the first; more than one is reported as a possible address conflict
   (`address_conflict` event). xknx hands a repeated frame on like any other, so with the cEMI
-  observer only responses whose repeat flag says they are no repetition count
-  (`discount_repeated_responses`): one device whose response was repeated is no conflict.
+  observer only responses whose repeat flag says they are no repetition and that are addressed
+  to the instance's own physical address count (`discount_repeated_responses`): one device whose
+  response was repeated, or that answered another client's read, is no conflict.
   Without the observer every response counts. A management error is `blocked`, never a device
   failure.
 - **`ga_read`** (group address) — a `GroupValueRead` marked as diagnostic. Without an expected
@@ -107,8 +108,11 @@ Methods:
   the address makes the check `blocked` (`dataSecure`). While the check runs and for 2 s after it
   ended, responses on that address are published without write propagation and without action
   triggers (`KnxAdapter._is_diagnostic_response`), so a check never starts logic. A regular read
-  of OBS on the address (binding or periodic read) ends that marking at once
-  (`InstanceDiagnostics.regular_read_sent`): its response propagates and triggers as usual.
+  of OBS on the address (binding or periodic read) ends that marking once it is actually sent
+  (`InstanceDiagnostics.is_diagnostic_outgoing`), not when it is queued: a read still waiting in
+  the queue cannot have been answered, so the check's own response stays marked. The response to
+  the regular read propagates and triggers as usual. Without the cEMI observer the send is not
+  seen, so queueing ends the marking (`InstanceDiagnostics.regular_read_queued`).
 - **`ga_passive`** (group address) — no telegram: was a frame seen on the group address within
   the window — from any device, or from the expected sender if one is set? Only frames received
   through the instance the watch runs through count; a telegram on another instance neither
@@ -142,7 +146,8 @@ is still the one it started with; changed or removed meanwhile, the result is dr
 
 A SQLite restore (`POST /api/v1/config/import/db`) stops the service before the database is
 replaced and rebuilds every state from the restored database before the adapters restart
-(`suspend_knx_health` / `resume_knx_health`).
+(`suspend_knx_health` / `resume_knx_health`). A restore that fails after that stop starts the
+service again on the database that is back.
 
 ## Capability matrix (derived from xknx 4.1.1, not lab-verified)
 

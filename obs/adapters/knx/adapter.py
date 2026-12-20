@@ -576,7 +576,7 @@ class KnxAdapter(AdapterBase):
         telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
         if self._health_diag is not None:
             # Its response answers this read, not an active check (#1474): it propagates as usual.
-            self._health_diag.regular_read_sent(ga)
+            self._health_diag.regular_read_queued(ga)
         await self._xknx.telegrams.put(telegram)
 
     # ------------------------------------------------------------------

@@ -64,7 +64,7 @@ FLUSH_INTERVAL_S = 30.0
 PRUNE_INTERVAL_S = 3600.0
 # A GroupValueResponse on a group address read by a check stays marked as a
 # diagnostic response this long after the check ended (adapter dispatch is async),
-# unless OBS sends a regular read of the address meanwhile.
+# unless OBS sends a regular read of the address meanwhile (sent, not only queued).
 DIAGNOSTIC_RESPONSE_GRACE_S = 2.0
 # Bound of the passive observation table held in memory per instance.
 MAX_OBSERVED_SOURCES = 4096
@@ -131,7 +131,7 @@ class InstanceDiagnostics:
         if frame.repeated:
             self.evidence["repeated_frames"] += 1
         self.service.observe(self, frame, now)
-        if frame.apci == "DeviceDescriptorResponse" and not frame.repeated and frame.source in self.diag_pa_pending:
+        if frame.apci == "DeviceDescriptorResponse" and not frame.repeated and frame.source in self.diag_pa_pending and self._addressed_to_us(frame):
             self.pa_original_responses[frame.source] += 1
         if frame.destination_group is not None:
             waiters = self.ga_waiters.get(frame.destination_group)
@@ -142,6 +142,15 @@ class InstanceDiagnostics:
                         waiter.secure_seen = True
                     elif frame.apci == "GroupValueResponse":
                         waiter.offer(frame.source, loop_now)
+
+    def _addressed_to_us(self, frame: FrameInfo) -> bool:
+        """True for a frame addressed to the physical address of this instance.
+
+        A device answering another client's descriptor read is no second responder
+        of our PA check. Without a known own address every frame counts.
+        """
+        own = getattr(self.xknx, "current_address", None)
+        return own is None or frame.destination_individual == str(own)
 
     def on_confirmation(self, error: bool) -> None:
         self.aggregator.roll(self.service.now())
@@ -173,7 +182,14 @@ class InstanceDiagnostics:
         if self.diag_telegrams.pop(id(telegram), None) is telegram:
             return True
         destination = getattr(telegram, "destination_address", None)
-        return destination is not None and type(destination).__name__ == "IndividualAddress" and str(destination) in self.diag_pa_pending
+        if destination is None:
+            return False
+        if type(destination).__name__ == "GroupAddress":
+            if type(getattr(telegram, "payload", None)).__name__ == "GroupValueRead":
+                # A regular read of the address now goes on the bus: a response answers it too.
+                self.diag_read_until.pop(str(destination), None)
+            return False
+        return type(destination).__name__ == "IndividualAddress" and str(destination) in self.diag_pa_pending
 
     # -- diagnostic responses --------------------------------------------------
 
@@ -191,13 +207,17 @@ class InstanceDiagnostics:
         self.diag_read_until.pop(group_address, None)
         return False
 
-    def regular_read_sent(self, group_address: str) -> None:
-        """OBS itself asked for ``group_address`` (a binding or periodic read).
+    def regular_read_queued(self, group_address: str) -> None:
+        """OBS itself queued a read of ``group_address`` (a binding or periodic read).
 
-        From now on a response answers that read too, so it must propagate and
-        trigger as usual: the diagnostic marking of the address ends here.
+        A response answering that read must propagate and trigger as usual. With
+        the cEMI observer the diagnostic marking ends once the read is actually
+        sent (:meth:`is_diagnostic_outgoing`): a read still waiting in the queue
+        cannot have been answered yet. Without the observer the send is not
+        seen, so the marking ends here.
         """
-        self.diag_read_until.pop(group_address, None)
+        if not self.observer_installed:
+            self.diag_read_until.pop(group_address, None)
 
 
 class KnxHealthService:

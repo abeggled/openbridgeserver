@@ -705,6 +705,7 @@ async def import_db(
     audit_context = build_audit_context(request, _admin)
     db_disconnected = False
     operation_succeeded = False
+    knx_health_suspended = False
 
     # Hochgeladene Datei in temporäre Datei speichern
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
@@ -738,6 +739,7 @@ async def import_db(
             from obs.knx_health.service import suspend_knx_health
 
             await suspend_knx_health()
+            knx_health_suspended = True
         except Exception:
             logger.exception("KNX diagnostics stop before DB restore failed — continuing restore anyway")
 
@@ -770,6 +772,7 @@ async def import_db(
         try:
             from obs.knx_health.service import resume_knx_health
 
+            knx_health_suspended = False
             await resume_knx_health()
         except Exception:
             logger.exception("KNX diagnostics reload after DB restore failed")
@@ -818,6 +821,14 @@ async def import_db(
         if db_disconnected:
             await db.connect()
             db_disconnected = False
+        if knx_health_suspended:
+            # The restore failed: the diagnostics run on with the database that is back now.
+            try:
+                from obs.knx_health.service import resume_knx_health
+
+                await resume_knx_health()
+            except Exception:
+                logger.exception("KNX diagnostics restart after failed DB restore failed")
         writer = AuditLogWriter(db, audit_context)
         await writer.write_contract("POST", "/api/v1/config/import/db", resource_id="global", outcome=AuditOutcome.FAILED)
         raise
