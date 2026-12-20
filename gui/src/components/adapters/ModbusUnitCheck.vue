@@ -23,7 +23,10 @@
       </button>
       <div class="ml-auto"><HelpButton help-id="adapters-modbus-unit-check" /></div>
     </div>
-    <p class="hint">{{ $t('adapters.modbusTcp.unitIdHint') }}</p>
+    <p class="hint" data-testid="modbus-unit-hint">
+      {{ $t(config.tls ? 'adapters.modbusTcp.unitIdHintTls' : 'adapters.modbusTcp.unitIdHintPlain') }}
+      {{ $t('adapters.modbusTcp.scanHint') }}
+    </p>
 
     <div v-if="state" class="flex flex-col gap-2 text-sm text-slate-600 dark:text-slate-300" data-testid="modbus-unit-scan-result">
       <span>{{ $t(`adapters.modbusTcp.scanState.${state}`, { scanned, total: LAST_UNIT }) }}</span>

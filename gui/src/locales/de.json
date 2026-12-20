@@ -1617,7 +1617,9 @@
     "modbusTcp": {
       "tlsVerifyDisabledHint": "Die Verbindung ist verschlüsselt, die Identität des Servers wird jedoch nicht geprüft.",
       "unitIdLabel": "Unit-ID für den Test",
-      "unitIdHint": "Leer: Der Test fragt die Unit-IDs der aktiven Verknüpfungen ab. Die Suche liest die Unit-IDs 1–247 nacheinander, schreibt nichts und dauert bis zu etwa zwei Minuten.",
+      "unitIdHintTls": "Leer: Der Test fragt die Unit-IDs der aktiven Verknüpfungen ab.",
+      "unitIdHintPlain": "Leer: Ohne TLS prüft der Test nur den Verbindungsaufbau.",
+      "scanHint": "Die Suche liest die Unit-IDs 1–247 nacheinander, schreibt nichts und dauert bis zu etwa zwei Minuten.",
       "scanStart": "Unit-ID suchen",
       "scanCancel": "Suche abbrechen",
       "scanFound": "Gefundene Unit-IDs:",

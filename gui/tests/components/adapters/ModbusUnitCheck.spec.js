@@ -20,6 +20,16 @@ const el = (wrapper, id) => wrapper.find(`[data-testid="${id}"]`)
 beforeEach(() => { scanModbusUnits.mockReset() })
 
 describe('ModbusUnitCheck', () => {
+  it.each([
+    [true, 'fragt die Unit-IDs der aktiven Verknüpfungen ab', 'nur den Verbindungsaufbau'],
+    [false, 'nur den Verbindungsaufbau', 'aktiven Verknüpfungen'],
+  ])('describes an empty unit field for tls=%s', (tls, shown, hidden) => {
+    const text = el(mountCheck({ config: { ...CONFIG, tls } }), 'modbus-unit-hint').text()
+    expect(text).toContain(shown)
+    expect(text).not.toContain(hidden)
+    expect(text).toContain('Die Suche liest die Unit-IDs 1–247')
+  })
+
   it.each([['7', 7], ['', null], ['0', 1], ['300', 247]])('turns the typed unit ID %s into %s', async (typed, expected) => {
     const wrapper = mountCheck()
     await el(wrapper, 'modbus-unit-id').setValue(typed)
