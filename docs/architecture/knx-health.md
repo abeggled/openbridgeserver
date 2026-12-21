@@ -109,18 +109,21 @@ Methods:
   when its read is actually sent (`InstanceDiagnostics.is_diagnostic_outgoing`): a read still in
   the queue takes no response, and one that is not sent within the timeout, or whose send fails
   (`on_send_done`), ends the check `blocked` (`sendFailed`). From that send until 2 s after the
-  check ended the address is marked; a `GroupValueResponse` is classified against that marking
-  **on receipt** (`on_telegram_received`, before xknx hands the telegram on) and keeps that
-  classification until the adapter takes it (`is_diagnostic_response`). A diagnostic response is
-  published without write propagation and without action triggers
-  (`KnxAdapter._is_diagnostic_response`), so a check never starts logic. A regular read of OBS on
-  the address (binding or periodic read) ends the marking only once its send completed
-  (`on_send_done`); a failed poll leaves it in place. A response received while such a read is
-  still being sent is held undecided and settled by that send's outcome — diagnostic if it
-  failed, regular if it went out — so a failed poll releases no diagnostic response. Should the
-  adapter take it before the send ended, it is treated as diagnostic. Without the observer
-  neither send nor receipt is seen: the marking starts when the check's read is queued, ends when
-  a regular read is queued (`regular_read_queued`), and the adapter asks the time window.
+  check ended the address is marked. A KNX response does not say which read it answers, so
+  diagnostic and regular reads of one address never overlap: a regular read of OBS (binding or
+  periodic read) requested while a check of the address is queued or marked is held back and
+  sent once the marking ended — several requests meanwhile become one read
+  (`InstanceDiagnostics.regular_read_delay`, `KnxAdapter._deferred_group_value_read`); a check
+  waits with its read until no regular read of the address is queued and the last one sent was
+  answered or 2 s old (`regular_settle_delay`), and reports `busy` if that takes longer than its
+  timeout. A `GroupValueResponse` is therefore classified **on receipt**
+  (`on_telegram_received`, before xknx hands the telegram on): within the marking it answers the
+  check, otherwise a regular read. The classification stays with the telegram until the adapter
+  takes it (`is_diagnostic_response`). A diagnostic response is published without write
+  propagation and without action triggers (`KnxAdapter._is_diagnostic_response`), so a check
+  never starts logic. Without the observer neither send nor receipt is seen: the marking starts
+  when the check's read is queued, a queued regular read counts as sent, and the adapter asks
+  the time window.
 - **`ga_passive`** (group address) — no telegram: was a frame seen on the group address within
   the window — from any device, or from the expected sender if one is set? Only frames received
   through the instance the watch runs through count; a telegram on another instance neither

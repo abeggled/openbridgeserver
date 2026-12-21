@@ -139,6 +139,8 @@ class KnxAdapterConfig(BaseModel):
 # Adapter-Statuscode (i18n adapters.statusDetail.*) für Bindungen mit ungültigen GAs (#1296)
 INVALID_GROUP_ADDRESSES_CODE = "knxInvalidGroupAddresses"
 _SEVERITY_RANK = {"ok": 0, "warning": 1, "error": 2}
+# How often a read held back by a diagnostic check asks again whether the check is over (#1474).
+_DEFERRED_READ_RETRY_S = 0.25
 
 
 class KnxBindingConfig(BaseModel):
@@ -242,6 +244,8 @@ class KnxAdapter(AdapterBase):
         self._read_poll_tasks: dict[str, tuple[int, asyncio.Task]] = {}
         # GAs whose read was skipped because the tunnel was down; caught up on reconnect
         self._read_poll_skipped: set[str] = set()
+        # #1474: reads held back while a diagnostic check of their GA runs, one per GA
+        self._deferred_reads: dict[str, asyncio.Task] = {}
         self._stopped: bool = False
         # Tunnel-overload detection (issue #466)
         self._disconnect_times: deque[datetime] = deque()
@@ -569,15 +573,40 @@ class KnxAdapter(AdapterBase):
             await asyncio.sleep(interval_s)
 
     async def _send_group_value_read(self, ga: str) -> None:
-        """Queue a GroupValueRead telegram for ``ga`` on the current xknx instance."""
+        """Queue a GroupValueRead telegram for ``ga`` on the current xknx instance.
+
+        While a diagnostic check of ``ga`` runs (#1474) the read waits for it:
+        a KNX response does not say which read it answers, so the two never overlap.
+        """
+        diag = self._health_diag
+        if diag is not None and diag.regular_read_delay(ga) > 0:
+            if ga not in self._deferred_reads:  # one read after the check serves every request
+                self._deferred_reads[ga] = asyncio.ensure_future(self._deferred_group_value_read(ga))
+            return
+        await self._queue_group_value_read(ga)
+
+    async def _queue_group_value_read(self, ga: str) -> None:
         from xknx.telegram import Telegram
         from xknx.telegram.address import GroupAddress
 
         telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
         if self._health_diag is not None:
-            # Its response answers this read, not an active check (#1474): it propagates as usual.
-            self._health_diag.regular_read_queued(ga)
+            self._health_diag.regular_read_queued(telegram, ga)
         await self._xknx.telegrams.put(telegram)
+
+    async def _deferred_group_value_read(self, ga: str) -> None:
+        """Send a read of ``ga`` held back by a diagnostic check once that check is over."""
+        try:
+            while (diag := self._health_diag) is not None and (delay := diag.regular_read_delay(ga)) > 0:
+                await asyncio.sleep(min(delay, _DEFERRED_READ_RETRY_S))
+        finally:
+            self._deferred_reads.pop(ga, None)
+        if self._xknx is None or not self._bus_connected():
+            return
+        try:
+            await self._queue_group_value_read(ga)
+        except Exception:
+            logger.exception("KNX deferred read failed for GA %s", ga)
 
     # ------------------------------------------------------------------
     # Tunnel-pool overload detection — issue #466
@@ -667,6 +696,10 @@ class KnxAdapter(AdapterBase):
                 pass
         self._echo_cleanup_task = None
         await asyncio.gather(*self._sync_read_pollers({}), return_exceptions=True)
+        deferred = list(self._deferred_reads.values())
+        for task in deferred:
+            task.cancel()
+        await asyncio.gather(*deferred, return_exceptions=True)
         self._detach_health()
         if self._xknx:
             try:

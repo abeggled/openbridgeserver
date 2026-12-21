@@ -68,6 +68,13 @@ PRUNE_INTERVAL_S = 3600.0
 DIAGNOSTIC_RESPONSE_GRACE_S = 2.0
 # How long a response classified on receipt waits for the adapter to take it.
 CLASSIFIED_RESPONSE_TTL_S = 60.0
+# A check of a group address waits this long after a regular read of it was sent,
+# unless its response arrived earlier: a late response must not count for the check.
+REGULAR_READ_SETTLE_S = 2.0
+# A queued regular read not seen going out within this time is given up (xknx dropped it).
+QUEUED_READ_MAX_AGE_S = 10.0
+# Retry interval while diagnostic and regular reads of one address wait for each other.
+READ_COORDINATION_RETRY_S = 0.1
 # Bound of the passive observation table held in memory per instance.
 MAX_OBSERVED_SOURCES = 4096
 
@@ -104,13 +111,12 @@ class InstanceDiagnostics:
         self.diag_telegrams: dict[int, tuple[Any, GroupReadWaiter, float]] = {}
         # Check reads being sent, with the marking of their address before: restored if the send fails.
         self.diag_reads_sending: dict[int, tuple[Any, GroupReadWaiter, float | None]] = {}
-        # Regular reads being sent: id → (telegram, group address). Only a completed send ends a marking.
-        self.regular_reads_sending: dict[int, tuple[Any, str]] = {}
+        # Regular reads of OBS queued but not yet sent: id → (telegram, group address, queued at).
+        self.regular_reads_queued: dict[int, tuple[Any, str, float]] = {}
+        # Group address → when a regular read of it was sent and its response is still awaited.
+        self.regular_read_sent_at: dict[str, float] = {}
         # Responses classified as diagnostic on receipt, until the adapter takes them: id → (telegram, expiry).
         self.diagnostic_responses: dict[int, tuple[Any, float]] = {}
-        # Responses on a marked address received while a regular read of it was being sent:
-        # id → (telegram, group address, expiry). The outcome of that send decides what they answer.
-        self.undecided_responses: dict[int, tuple[Any, str, float]] = {}
         self.diag_pa_pending: set[str] = set()
         # Descriptor responses of a pending PA check that are no repetition (cEMI repeat flag).
         self.pa_original_responses: Counter = Counter()
@@ -209,28 +215,18 @@ class InstanceDiagnostics:
             return False
         if type(destination).__name__ == "GroupAddress":
             if type(getattr(telegram, "payload", None)).__name__ == "GroupValueRead":
-                # A regular read of the address is being sent: once it is out, a response answers it too.
-                self.regular_reads_sending[key] = (telegram, group_address_text(destination))
+                self.regular_reads_queued.pop(key, None)
+                self.regular_read_sent_at[group_address_text(destination)] = time.monotonic()
             return False
         return type(destination).__name__ == "IndividualAddress" and str(destination) in self.diag_pa_pending
 
     def on_send_done(self, telegram: Any, error: str | None) -> None:
         """Called by the observer once the send of ``telegram`` ended; ``error`` if it failed.
 
-        A regular read that went out ends the marking of its address; one that was
-        never sent cannot be answered, so the marking stays. Responses received
-        during the send are decided accordingly. A failed check read restores the
-        marking from before and ends its check.
+        A check read that was never sent cannot be answered: the marking of its
+        address goes back to what it was before, and the check ends.
         """
-        key = id(telegram)
-        regular = self.regular_reads_sending.pop(key, None)
-        if regular is not None and regular[0] is telegram:
-            ga = regular[1]
-            if error is None:
-                self.diag_read_until.pop(ga, None)
-            if not any(other_ga == ga for _, other_ga in self.regular_reads_sending.values()):
-                self._decide_responses(ga, diagnostic=error is not None)
-        diagnostic = self.diag_reads_sending.pop(key, None)
+        diagnostic = self.diag_reads_sending.pop(id(telegram), None)
         if diagnostic is not None and diagnostic[0] is telegram and error is not None:
             _, waiter, before = diagnostic
             if before is None:
@@ -244,35 +240,69 @@ class InstanceDiagnostics:
         """Called by the observer for each received telegram, before xknx hands it on.
 
         A response is classified here, at receipt, and the classification stays
-        with the telegram until the adapter takes it (:meth:`is_diagnostic_response`):
-        a read sent or failing in between does not change what it answers.
+        with the telegram until the adapter takes it (:meth:`is_diagnostic_response`).
+        Diagnostic and regular reads of one address never overlap
+        (:meth:`regular_read_delay`, :meth:`regular_settle_delay`), so a response
+        within the marking answers the check and any other answers a regular read.
         """
         destination = getattr(telegram, "destination_address", None)
         if type(getattr(telegram, "payload", None)).__name__ != "GroupValueResponse" or type(destination).__name__ != "GroupAddress":
             return
         ga = group_address_text(destination)
         if not self.diagnostic_response_window(ga):
+            self.regular_read_sent_at.pop(ga, None)  # the regular read is answered
             return
         now = time.monotonic()
         for key, (_, expiry) in list(self.diagnostic_responses.items()):
             if expiry < now:  # never taken by the adapter
                 del self.diagnostic_responses[key]
-        for key, (_, _, expiry) in list(self.undecided_responses.items()):
-            if expiry < now:
-                del self.undecided_responses[key]
-        if any(sending_ga == ga for _, sending_ga in self.regular_reads_sending.values()):
-            # A regular read of the address is on its way out: whether it got there decides.
-            self.undecided_responses[id(telegram)] = (telegram, ga, now + CLASSIFIED_RESPONSE_TTL_S)
-            return
         self.diagnostic_responses[id(telegram)] = (telegram, now + CLASSIFIED_RESPONSE_TTL_S)
 
-    def _decide_responses(self, group_address: str, *, diagnostic: bool) -> None:
-        for key, (telegram, ga, expiry) in list(self.undecided_responses.items()):
-            if ga != group_address:
-                continue
-            del self.undecided_responses[key]
-            if diagnostic:
-                self.diagnostic_responses[key] = (telegram, expiry)
+    # -- coordination of diagnostic and regular reads of one address -------------
+
+    def regular_read_delay(self, group_address: str) -> float:
+        """Seconds a regular read of ``group_address`` has to wait for a check of it; 0 to send now.
+
+        While a check's read is queued or its response may still come, a regular
+        read would make every response ambiguous (a KNX response does not say
+        which read it answers): it goes out after the check.
+        """
+        if any(waiter.group_address == group_address for _, waiter, _ in self.diag_telegrams.values()):
+            return READ_COORDINATION_RETRY_S
+        until = self.diag_read_until.get(group_address)
+        if until is None:
+            return 0.0
+        return max(0.0, until - time.monotonic())
+
+    def regular_read_queued(self, telegram: Any, group_address: str) -> None:
+        """OBS queued a regular read (binding or periodic read) of ``group_address``.
+
+        A check of the address waits until it was sent and answered
+        (:meth:`regular_settle_delay`). Without the observer the send is not
+        seen, so the queueing counts as sent.
+        """
+        now = time.monotonic()
+        if self.observer_installed:
+            self.regular_reads_queued[id(telegram)] = (telegram, group_address, now)
+        else:
+            self.regular_read_sent_at[group_address] = now
+
+    def regular_settle_delay(self, group_address: str) -> float:
+        """Seconds a check of ``group_address`` has to wait for a regular read of it; 0 to read now."""
+        now = time.monotonic()
+        for key, (_, ga, queued_at) in list(self.regular_reads_queued.items()):
+            if now - queued_at > QUEUED_READ_MAX_AGE_S:
+                del self.regular_reads_queued[key]  # never sent: xknx dropped it
+            elif ga == group_address:
+                return READ_COORDINATION_RETRY_S
+        sent_at = self.regular_read_sent_at.get(group_address)
+        if sent_at is None:
+            return 0.0
+        remaining = sent_at + REGULAR_READ_SETTLE_S - now
+        if remaining <= 0:
+            self.regular_read_sent_at.pop(group_address, None)
+            return 0.0
+        return remaining
 
     # -- diagnostic responses --------------------------------------------------
 
@@ -287,10 +317,6 @@ class InstanceDiagnostics:
         classified = self.diagnostic_responses.pop(id(telegram), None)
         if classified is not None and classified[0] is telegram:
             return True
-        undecided = self.undecided_responses.pop(id(telegram), None)
-        if undecided is not None and undecided[0] is telegram:
-            # Taken before the regular read's send ended: it may answer the check, so it starts no logic.
-            return True
         if self.observer_installed:
             return False
         return self.diagnostic_response_window(group_address)
@@ -304,18 +330,6 @@ class InstanceDiagnostics:
             return True
         self.diag_read_until.pop(group_address, None)
         return False
-
-    def regular_read_queued(self, group_address: str) -> None:
-        """OBS itself queued a read of ``group_address`` (a binding or periodic read).
-
-        A response answering that read must propagate and trigger as usual. With
-        the cEMI observer the diagnostic marking ends once the read is actually
-        sent (:meth:`is_diagnostic_outgoing`): a read still waiting in the queue
-        cannot have been answered yet. Without the observer the send is not
-        seen, so the marking ends here.
-        """
-        if not self.observer_installed:
-            self.diag_read_until.pop(group_address, None)
 
 
 class KnxHealthService:
@@ -909,6 +923,12 @@ class KnxHealthService:
         from xknx.telegram.apci import GroupValueRead
 
         loop = asyncio.get_running_loop()
+        # A regular read of the address still queued or awaiting its response goes first.
+        deadline = loop.time() + config.timeout_s
+        while (delay := diag.regular_settle_delay(ga)) > 0:
+            if loop.time() >= deadline:
+                return CheckOutcome(kind=OutcomeKind.BLOCKED, method=MonitoringMethod.GA_READ, code="busy", params={"group_address": ga})
+            await asyncio.sleep(min(delay, READ_COORDINATION_RETRY_S))
         waiter = GroupReadWaiter(ga, getattr(config, "expected_source", None), loop.time())
         telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
         hold_s = config.timeout_s + DIAGNOSTIC_RESPONSE_GRACE_S

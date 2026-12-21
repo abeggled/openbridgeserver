@@ -143,11 +143,64 @@ async def test_outgoing_responses_are_not_classified(mock_bus, service):
     service.diag.is_diagnostic_response.assert_not_called()
 
 
-async def test_a_regular_read_ends_the_diagnostic_marking_of_its_address(mock_bus):
+async def test_a_regular_read_is_queued_and_reported(mock_bus):
     adapter = KnxAdapter(event_bus=mock_bus, config={"host": "127.0.0.1"})
     adapter._xknx = _mock_xknx()
     await adapter._send_group_value_read("1/2/3")  # without diagnostics nothing to coordinate
     adapter._health_diag = MagicMock()
+    adapter._health_diag.regular_read_delay.return_value = 0.0
     await adapter._send_group_value_read("1/2/3")
-    adapter._health_diag.regular_read_queued.assert_called_once_with("1/2/3")
+    telegram = adapter._xknx.telegrams.put.await_args.args[0]
+    adapter._health_diag.regular_read_queued.assert_called_once_with(telegram, "1/2/3")
     assert adapter._xknx.telegrams.put.await_count == 2
+
+
+async def test_a_read_during_a_check_waits_for_it(mock_bus, monkeypatch):
+    monkeypatch.setattr(adapter_mod, "_DEFERRED_READ_RETRY_S", 0.001)
+    adapter = KnxAdapter(event_bus=mock_bus, config={"host": "127.0.0.1"})
+    adapter._xknx = _mock_xknx()
+    monkeypatch.setattr(adapter, "_bus_connected", lambda: True)
+    delays = [5.0, 5.0, 0.0, 0.0]
+    adapter._health_diag = MagicMock()
+    adapter._health_diag.regular_read_delay.side_effect = lambda ga: delays.pop(0)
+    await adapter._send_group_value_read("1/2/3")
+    await adapter._send_group_value_read("1/2/3")  # a second request joins the held-back read
+    assert adapter._xknx.telegrams.put.await_count == 0 and list(adapter._deferred_reads) == ["1/2/3"]
+    await adapter._deferred_reads["1/2/3"]
+    assert adapter._xknx.telegrams.put.await_count == 1 and adapter._deferred_reads == {}
+
+
+@pytest.mark.parametrize("situation", ["disconnected", "detached", "queue_fails"])
+async def test_a_held_back_read_after_the_check(mock_bus, monkeypatch, situation):
+    adapter = KnxAdapter(event_bus=mock_bus, config={"host": "127.0.0.1"})
+    adapter._xknx = _mock_xknx()
+    monkeypatch.setattr(adapter, "_bus_connected", lambda: situation != "disconnected")
+    adapter._health_diag = MagicMock()
+    adapter._health_diag.regular_read_delay.return_value = 0.0
+    if situation == "detached":
+        adapter._health_diag = None  # the instance went away: no check to wait for, the read goes out
+    if situation == "queue_fails":
+        adapter._xknx.telegrams.put.side_effect = RuntimeError("queue closed")
+    await adapter._deferred_group_value_read("1/2/3")
+    assert adapter._xknx.telegrams.put.await_count == (0 if situation == "disconnected" else 1)
+
+
+async def test_a_held_back_read_without_xknx_is_dropped(mock_bus):
+    adapter = KnxAdapter(event_bus=mock_bus, config={"host": "127.0.0.1"})
+    await adapter._deferred_group_value_read("1/2/3")
+    assert adapter._deferred_reads == {}
+
+
+async def test_disconnect_cancels_held_back_reads(mock_bus):
+    import asyncio
+
+    adapter = KnxAdapter(event_bus=mock_bus, config={"host": "127.0.0.1"})
+    adapter._xknx = _mock_xknx()
+    adapter._health_diag = MagicMock()
+    adapter._health_diag.regular_read_delay.return_value = 60.0
+    await adapter._send_group_value_read("1/2/3")
+    task = adapter._deferred_reads["1/2/3"]
+    await asyncio.sleep(0)
+    await adapter.disconnect()
+    assert task.cancelled() and adapter._deferred_reads == {}
+    adapter._xknx = None
