@@ -50,7 +50,18 @@ Formatoptionen (Trennzeichen, Zeichenkodierung, Zusatzspalten) herunterladen.
 ## Live-Tabelle {#ringbuffer-table}
 
 Jede Zeile ist eine einzelne Wertänderung: Zeitstempel, Objekt (verlinkt zur
-Detailseite), neuer und vorheriger Wert, Qualität und der auslösende Adapter. Passt eine
+Detailseite), neuer und vorheriger Wert, Qualität und die **Quelle**. Passt eine
 Zeile zu mindestens einem angehefteten Filter-Set, wird sie farblich hervorgehoben
 (passend zur Set-Farbe); ein Titel-Tooltip nennt die treffenden Sets. Ohne gesetzten
 Filter zeigt die Tabelle alle Wertänderungen im System.
+
+Die Spalte **Quelle** nennt den Adapter und, wo bekannt, die konkrete Herkunft dieses
+einen Werts. Bei KNX ist das die physikalische Adresse des Geräts, das das Telegramm
+tatsächlich gesendet hat, ergänzt um den Gerätenamen aus dem importierten ETS-Projekt,
+z. B. `KNX · 1.1.42 · Taster Küche`. Die Adresse bleibt immer sichtbar, auch wenn ein
+Name gefunden wurde. Hat OBS den Wert selbst auf den Bus gesendet, steht dort
+`KNX · lokal`. Das ist nicht zwingend das Gerät aus dem Gerätefilter: Mehrere Geräte
+können dieselbe Gruppenadresse senden, die Quelle zeigt den tatsächlichen Absender.
+Einträge ohne bekannte Herkunft – ältere Einträge und andere Adapter – zeigen nur den
+Adapter. Der CSV/TSV-Export enthält die Herkunft in den Spalten `source_kind`,
+`source_address` und `source_label`.

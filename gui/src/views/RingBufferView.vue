@@ -159,7 +159,7 @@
               <th>{{ $t('ringbuffer.colValue') }}</th>
               <th>{{ $t('ringbuffer.colPrevValue') }}</th>
               <th>{{ $t('ringbuffer.colQuality') }}</th>
-              <th>{{ $t('ringbuffer.colAdapter') }}</th>
+              <th>{{ $t('ringbuffer.colSource') }}</th>
             </tr>
           </thead>
           <tbody>
@@ -181,7 +181,14 @@
               <td class="font-mono text-sm text-blue-500 dark:text-blue-300">{{ fmtEventValue(e.new_value) }}<span v-if="e.unit" class="text-slate-500 ml-1 text-xs">{{ e.unit }}</span></td>
               <td class="font-mono text-sm text-slate-500">{{ e.old_value === null || e.old_value === undefined ? '-' : fmtEventValue(e.old_value) }}<span v-if="e.unit && e.old_value !== null && e.old_value !== undefined" class="text-slate-500 ml-1 text-xs">{{ e.unit }}</span></td>
               <td><Badge :variant="e.quality === 'good' ? 'success' : 'warning'" size="xs" dot>{{ qualityLabel(e.quality) }}</Badge></td>
-              <td class="text-xs text-slate-500">{{ e.source_adapter ?? '-' }}</td>
+              <td class="text-xs text-slate-500" data-testid="ringbuffer-source">
+                <span
+                  v-for="(part, pi) in eventSourceParts(e)"
+                  :key="pi"
+                  :class="['ringbuffer-source-part', part.mono ? 'font-mono' : null]"
+                  data-testid="ringbuffer-source-part"
+                >{{ part.key ? $t(part.key) : part.text }}</span>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -200,6 +207,7 @@ import { useTz } from '@/composables/useTz'
 import { useSetColors } from '@/composables/useSetColors'
 import { useRegionalFormat } from '@/composables/useRegionalFormat'
 import { formatNumber } from '@/utils/numberFormat'
+import { eventSourceParts } from '@/utils/eventSource'
 import { useLiveQueue } from '@/composables/useLiveQueue'
 import { timeFilterToPayload, entryInTimeWindow } from '@/composables/useTimeFilterPayload'
 import { matchedSetIds } from '@/composables/useClientSideMatch'
@@ -625,3 +633,13 @@ function qualityLabel(q) {
   return q === 'good' ? t('datapoints.quality.good') : q === 'bad' ? t('datapoints.quality.bad') : q === 'uncertain' ? t('datapoints.quality.uncertain') : q
 }
 </script>
+
+<style scoped>
+/* Separator between the parts of the source column (#1472) — CSS so it is no
+   translatable text and stays out of copied cell text. */
+.ringbuffer-source-part + .ringbuffer-source-part::before {
+  content: '\00a0\00b7\00a0';
+  color: rgb(148 163 184);
+  font-family: ui-sans-serif, system-ui, sans-serif;
+}
+</style>

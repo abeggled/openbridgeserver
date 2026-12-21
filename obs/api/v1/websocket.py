@@ -448,6 +448,10 @@ class WebSocketManager:
         if not is_ringbuffer_enabled():
             return
 
+        from obs.ringbuffer.ringbuffer import describe_event_source
+
+        # Same structure as ``source`` of the persisted query entry (#1472).
+        source = await describe_event_source(str(event.source_adapter), getattr(event, "origin", None))
         base_rb_entry = {
             "ts": ts_str,
             "datapoint_id": dp_id_str,
@@ -456,6 +460,7 @@ class WebSocketManager:
             "old_value": jsonable(state.old_value) if state else None,
             "quality": event.quality,
             "source_adapter": event.source_adapter,
+            "source": source,
             "unit": dp.unit if dp else None,
         }
         metadata: dict[str, Any] | None = None
@@ -466,6 +471,7 @@ class WebSocketManager:
                 dp_id=dp_id_str,
                 source_adapter=str(event.source_adapter),
                 datapoint=dp,
+                source=source,
             )
         dead = []
         for conn_id in list(self._connections):

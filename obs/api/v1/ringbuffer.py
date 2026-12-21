@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field, field_validator
 
 from obs.adapters.knx.group_address import try_normalize_ga
 from obs.api.audit import audit_payload_sha256
@@ -67,6 +67,7 @@ from obs.ringbuffer.ringbuffer import (
     derive_segment_max_age,
     derive_segment_max_bytes,
     derive_segment_max_rows,
+    entry_source,
     get_optional_ringbuffer,
     get_ringbuffer,
     init_ringbuffer,
@@ -105,6 +106,9 @@ _CSV_EXPORT_HEADERS = (
     "old_value_json",
     "new_value_json",
     "source_adapter",
+    "source_kind",
+    "source_address",
+    "source_label",
     "quality",
     "metadata_version",
     "metadata_json",
@@ -256,6 +260,12 @@ class RingBufferEntryOut(BaseModel):
     metadata_version: int
     metadata: dict[str, Any]
     unit: str | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def source(self) -> dict[str, Any]:
+        """Concrete source (#1472), same structure as the live ``ringbuffer_entry``."""
+        return entry_source(self.source_adapter, self.metadata)
 
 
 class RingBufferMultiEntryOut(RingBufferEntryOut):
@@ -890,6 +900,9 @@ def _entry_to_csv_row(entry: RingBufferEntryOut) -> dict[str, str]:
         "old_value_json": _csv_json(entry.old_value),
         "new_value_json": _csv_json(entry.new_value),
         "source_adapter": entry.source_adapter,
+        "source_kind": entry.source.get("kind", ""),
+        "source_address": entry.source.get("address", ""),
+        "source_label": entry.source.get("label", ""),
         "quality": entry.quality,
         "metadata_version": str(entry.metadata_version),
         "metadata_json": _csv_json(entry.metadata),

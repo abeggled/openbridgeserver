@@ -55,8 +55,9 @@ from obs.adapters.base import (
 )
 from obs.adapters.knx.dpt_registry import DPTRegistry
 from obs.adapters.knx.group_address import normalize_ga, try_normalize_ga
+from obs.adapters.knx.individual_address import try_normalize_pa
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_KNX_INDIVIDUAL_ADDRESS, ORIGIN_LOCAL, DataValueEvent, EventOrigin
 
 TUNNEL_OVERLOAD_DETAIL = "KNX-Tunnel-Slot wahrscheinlich von anderem Client belegt — Gateway-Pool überlastet."
 ECHO_SUPPRESSION_WINDOW_S = 2.0
@@ -913,6 +914,7 @@ class KnxAdapter(AdapterBase):
                 return
 
             raw = _telegram_to_bytes(telegram)
+            origin = self._telegram_origin(telegram, is_outgoing=is_outgoing)
             if not is_outgoing:
                 invalidated_state_owner = self._consume_invalidated_state_confirmation(ga, raw)
                 if invalidated_state_owner is not None:
@@ -1052,6 +1054,7 @@ class KnxAdapter(AdapterBase):
                         binding_id=binding.id,
                         suppress_write_propagation=is_outbound_confirmation,
                         suppress_action_triggers=suppress_action_triggers,
+                        origin=origin,
                     ),
                 )
             if is_outgoing:
@@ -1060,6 +1063,24 @@ class KnxAdapter(AdapterBase):
                 await self._bus.publish(event)
         except Exception:
             logger.exception("KNX _on_telegram unhandled exception")
+
+    def _telegram_origin(self, telegram: Any, *, is_outgoing: bool) -> EventOrigin | None:
+        """Concrete origin of a value telegram for the monitor (#1472).
+
+        A telegram OBS sent itself — and one that arrives with OBS's own
+        individual address — is local, so the local PA never shows up as an
+        external sender. Otherwise the sender's PA, normalized here at the
+        adapter boundary; without a valid one the event carries no origin.
+        """
+        if is_outgoing:
+            return EventOrigin(kind=ORIGIN_LOCAL)
+        address = try_normalize_pa(getattr(telegram, "source_address", None))
+        if address is None:
+            return None
+        own_address = try_normalize_pa(getattr(self._xknx, "current_address", None))
+        if address == own_address:
+            return EventOrigin(kind=ORIGIN_LOCAL)
+        return EventOrigin(kind=ORIGIN_KNX_INDIVIDUAL_ADDRESS, address=address)
 
     async def _handle_read_request(self, ga: str) -> None:
         """Respond to a GroupValueRead with the current datapoint value if quality is 'good'."""

@@ -47,6 +47,16 @@ format options (separator, character encoding, extra columns).
 ## Live table {#ringbuffer-table}
 
 Each row is a single value change: timestamp, object (linked to its detail page), new and
-previous value, quality, and the triggering adapter. If a row matches at least one pinned
+previous value, quality, and the **source**. If a row matches at least one pinned
 filter set, it's highlighted (matching that set's color); a title tooltip names the
 matching sets. With no filter set, the table shows every value change in the system.
+
+The **Source** column names the adapter and, where known, the concrete origin of that one
+value. For KNX this is the individual address of the device that actually sent the
+telegram, plus the device name from the imported ETS project, e.g.
+`KNX · 1.1.42 · Kitchen switch`. The address always stays visible, even when a name was
+found. If OBS sent the value onto the bus itself, the column shows `KNX · local`. This is
+not necessarily the device from the device filter: several devices can send to the same
+group address, the source shows the actual sender. Entries without a known origin — older
+entries and other adapters — show only the adapter. The CSV/TSV export carries the origin
+in the columns `source_kind`, `source_address` and `source_label`.

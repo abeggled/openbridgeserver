@@ -34,6 +34,7 @@ from uuid import uuid4
 import aiosqlite
 
 from obs.adapters.knx.group_address import GROUP_ADDRESS_STYLES, format_ga, try_normalize_ga
+from obs.core.event_bus import ORIGIN_KNX_INDIVIDUAL_ADDRESS
 from obs.core.json import json_dumps
 
 logger = logging.getLogger(__name__)
@@ -1837,6 +1838,7 @@ class RingBuffer:
             dp_id=dp_id,
             source_adapter=str(event.source_adapter),
             datapoint=dp,
+            source=await describe_event_source(str(event.source_adapter), getattr(event, "origin", None)),
         )
         await self.record(
             ts=event.ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -2769,11 +2771,69 @@ def _normalize_binding_metadata(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_SOURCE_DETAIL_KEYS = ("kind", "address", "label")
+
+
+async def _resolve_origin_label(origin: Any) -> str | None:
+    """Display name for an origin address, looked up at record time (#1472).
+
+    Only KNX individual addresses have a catalog: the device name from the
+    imported ETS project. The name supplements the address, never replaces it.
+    """
+    if origin.kind != ORIGIN_KNX_INDIVIDUAL_ADDRESS or not origin.address:
+        return None
+    try:
+        from obs.db.database import get_db
+
+        row = await get_db().fetchone(
+            "SELECT name FROM knx_devices WHERE individual_address = ? AND name <> ''",
+            (origin.address,),
+        )
+    except RuntimeError:
+        return None
+    except Exception:
+        logger.exception("RingBuffer origin label for %s %s failed", origin.kind, origin.address)
+        return None
+    return str(row["name"]) if row else None
+
+
+async def describe_event_source(source_adapter: str, origin: Any = None) -> dict[str, Any]:
+    """Source structure of one event, identical for the ringbuffer and the live push (#1472).
+
+    ``{"adapter": ...}`` alone when the event carries no concrete origin;
+    otherwise plus ``kind``, the raw ``address`` and an optional ``label``.
+    """
+    source: dict[str, Any] = {"adapter": source_adapter}
+    if origin is None:
+        return source
+    source["kind"] = origin.kind
+    if origin.address:
+        source["address"] = origin.address
+    label = origin.label or await _resolve_origin_label(origin)
+    if label:
+        source["label"] = label
+    return source
+
+
+def entry_source(source_adapter: str, metadata: Any) -> dict[str, Any]:
+    """Source structure of a stored entry; entries without an origin fall back to the adapter (#1472)."""
+    stored = metadata.get("source") if isinstance(metadata, dict) else None
+    source: dict[str, Any] = {"adapter": source_adapter}
+    if not isinstance(stored, dict):
+        return source
+    for key in _SOURCE_DETAIL_KEYS:
+        value = stored.get(key)
+        if isinstance(value, str) and value:
+            source[key] = value
+    return source
+
+
 async def build_ringbuffer_metadata_snapshot(
     *,
     dp_id: str,
     source_adapter: str,
     datapoint: Any,
+    source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bindings: list[dict[str, Any]] = []
     hierarchy_nodes: list[dict[str, Any]] = []
@@ -2838,7 +2898,7 @@ async def build_ringbuffer_metadata_snapshot(
 
     tags = list(datapoint.tags) if datapoint and isinstance(getattr(datapoint, "tags", None), list) else []
     return {
-        "source": {"adapter": source_adapter},
+        "source": source if source is not None else {"adapter": source_adapter},
         "datapoint": {
             "id": dp_id,
             "name": getattr(datapoint, "name", None),

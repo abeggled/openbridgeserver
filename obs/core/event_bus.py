@@ -31,6 +31,28 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+# Kinds of EventOrigin (#1472). ``local`` is protocol-neutral: this OBS
+# instance itself sent the value (e.g. a KNX outbound confirmation), so no
+# external sender may be shown for it.
+ORIGIN_LOCAL = "local"
+ORIGIN_KNX_INDIVIDUAL_ADDRESS = "knx_individual_address"
+
+
+@dataclass(frozen=True)
+class EventOrigin:
+    """Concrete origin of one DataValueEvent (#1472).
+
+    Describes where *this* value actually came from — not the static binding
+    configuration. ``kind`` names what ``address`` is (e.g. a KNX individual
+    address); ``address`` is the stable raw value and is never replaced by a
+    display name. ``label`` is an optional display addition.
+    """
+
+    kind: str
+    address: str | None = None
+    label: str | None = None
+
+
 @dataclass
 class DataValueEvent:
     """Fired by an adapter when it receives or reads a new value."""
@@ -53,6 +75,9 @@ class DataValueEvent:
     # pass (issue #1031) — save-time seeding, not a real value change.
     # Notification-style subscribers must not react to it.
     initialization: bool = False
+    # Concrete origin of this value (#1472); None when the producer does not
+    # know it — consumers then fall back to ``source_adapter``.
+    origin: EventOrigin | None = None
 
 
 @dataclass
