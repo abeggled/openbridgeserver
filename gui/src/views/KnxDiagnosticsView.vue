@@ -388,8 +388,10 @@ async function saveSettings() {
   settingsSaving.value = true
   settingsError.value = ''
   try {
-    const { data } = await knxHealthApi.setSettings(selectedId.value, { ...settingsForm })
-    fillSettings(data)
+    const instanceId = selectedId.value
+    const { data } = await knxHealthApi.setSettings(instanceId, { ...settingsForm })
+    // Another instance may have been selected meanwhile: its form must not get this instance's settings.
+    if (selectedId.value === instanceId) fillSettings(data)
     await refresh()
   } catch (err) {
     settingsError.value = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : t('knxHealth.settings.saveError')

@@ -233,6 +233,22 @@ describe('KnxDiagnosticsView (#1474)', () => {
     expect(knxHealthApi.setSettings).toHaveBeenCalledWith('a', expect.objectContaining({ maintenance: true, max_checks_per_minute: 3 }))
   })
 
+  it('keeps a late settings response of one instance out of the form of another', async () => {
+    let finish
+    knxHealthApi.setSettings.mockImplementationOnce((id, data) => new Promise((resolve) => { finish = () => resolve({ data }) }))
+    const wrapper = await mountView()
+    await wrapper.find('[data-testid="knx-diag-maintenance"]').setValue(true)
+    await wrapper.find('[data-testid="knx-diag-settings"] form').trigger('submit')
+    await wrapper.find('[data-testid="knx-diag-instance-b"]').trigger('click')
+    await flushPromises()
+    finish()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="knx-diag-maintenance"]').element.checked).toBe(false)
+    await wrapper.find('[data-testid="knx-diag-settings"] form').trigger('submit')
+    await flushPromises()
+    expect(knxHealthApi.setSettings.mock.calls.at(-1)).toEqual(['b', expect.objectContaining({ maintenance: false })])
+  })
+
   it.each([
     [{ response: { data: { detail: 'Invalid' } } }, 'Invalid'],
     [{ response: { data: { detail: [] } } }, 'Einstellungen konnten nicht gespeichert werden.'],
