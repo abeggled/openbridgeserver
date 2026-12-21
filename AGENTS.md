@@ -185,6 +185,9 @@ acting:
   bindings, KNX endpoints), read `docs/architecture/knx-group-addresses.md` — one internal
   notation, normalized at every entrance, migrated in place. Database triggers, a data-invariant
   test and a guardrail test enforce it.
+- Before changing the KNX adapter's connect/telegram path or anything under `obs/knx_health/`, read
+  `docs/architecture/knx-health.md` — the cEMI observer, the monitoring rules and the capability
+  matrix of the KNX diagnostics (#1474).
 - Before changing workflows, versioning, images, LXC packaging, runtime scripts, or release notes,
   read the applicable parts of `Release & CI`.
 
