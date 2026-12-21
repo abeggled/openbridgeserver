@@ -68,8 +68,9 @@ PRUNE_INTERVAL_S = 3600.0
 DIAGNOSTIC_RESPONSE_GRACE_S = 2.0
 # How long a response classified on receipt waits for the adapter to take it.
 CLASSIFIED_RESPONSE_TTL_S = 60.0
-# A check of a group address waits this long after a regular read of it was sent,
-# unless its response arrived earlier: a late response must not count for the check.
+# A check of a group address waits this long after a regular read of it was sent:
+# every device on the address may answer that read, so the first response does not
+# end the wait, and a late response must not count for the check.
 REGULAR_READ_SETTLE_S = 2.0
 # A queued regular read not seen going out within this time is given up (xknx dropped it).
 QUEUED_READ_MAX_AGE_S = 10.0
@@ -113,7 +114,7 @@ class InstanceDiagnostics:
         self.diag_reads_sending: dict[int, tuple[Any, GroupReadWaiter, float | None]] = {}
         # Regular reads of OBS queued but not yet sent: id → (telegram, group address, queued at).
         self.regular_reads_queued: dict[int, tuple[Any, str, float]] = {}
-        # Group address → when a regular read of it was sent and its response is still awaited.
+        # Group address → when a regular read of it was sent; its responses are awaited for REGULAR_READ_SETTLE_S.
         self.regular_read_sent_at: dict[str, float] = {}
         # Responses classified as diagnostic on receipt, until the adapter takes them: id → (telegram, expiry).
         self.diagnostic_responses: dict[int, tuple[Any, float]] = {}
@@ -250,7 +251,6 @@ class InstanceDiagnostics:
             return
         ga = group_address_text(destination)
         if not self.diagnostic_response_window(ga):
-            self.regular_read_sent_at.pop(ga, None)  # the regular read is answered
             return
         now = time.monotonic()
         for key, (_, expiry) in list(self.diagnostic_responses.items()):
@@ -288,7 +288,11 @@ class InstanceDiagnostics:
             self.regular_read_sent_at[group_address] = now
 
     def regular_settle_delay(self, group_address: str) -> float:
-        """Seconds a check of ``group_address`` has to wait for a regular read of it; 0 to read now."""
+        """Seconds a check of ``group_address`` has to wait for a regular read of it; 0 to read now.
+
+        The wait lasts the full settle time after the send: several devices may
+        answer one read, so a first response says nothing about further ones.
+        """
         now = time.monotonic()
         for key, (_, ga, queued_at) in list(self.regular_reads_queued.items()):
             if now - queued_at > QUEUED_READ_MAX_AGE_S:

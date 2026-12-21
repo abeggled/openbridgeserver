@@ -114,9 +114,9 @@ Methods:
   periodic read) requested while a check of the address is queued or marked is held back and
   sent once the marking ended — several requests meanwhile become one read
   (`InstanceDiagnostics.regular_read_delay`, `KnxAdapter._deferred_group_value_read`); a check
-  waits with its read until no regular read of the address is queued and the last one sent was
-  answered or 2 s old (`regular_settle_delay`), and reports `busy` if that takes longer than its
-  timeout. A `GroupValueResponse` is therefore classified **on receipt**
+  waits with its read until no regular read of the address is queued and the last one sent is
+  2 s old (`regular_settle_delay`) — a first response does not shorten that, since several
+  devices may answer one read — and reports `busy` if that takes longer than its timeout. A `GroupValueResponse` is therefore classified **on receipt**
   (`on_telegram_received`, before xknx hands the telegram on): within the marking it answers the
   check, otherwise a regular read. The classification stays with the telegram until the adapter
   takes it (`is_diagnostic_response`). A diagnostic response is published without write

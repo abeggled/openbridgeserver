@@ -1312,11 +1312,10 @@ async def test_a_check_waits_for_a_regular_read_of_its_address(service, monkeypa
     assert diag.regular_reads_queued.keys() == {id(stale)} and diag.regular_read_sent_at["1/2/3"] == 100.0
     now["value"] = 101.0
     assert diag.regular_settle_delay("1/2/3") == service_mod.REGULAR_READ_SETTLE_S - 1.0  # its answer may come
-    received(diag, group_response())  # answered: the check may read
-    assert diag.regular_settle_delay("1/2/3") == 0.0
-    diag.regular_read_sent_at["1/2/3"] = 100.0
+    received(diag, group_response())  # a first answer: another device may still answer the same read
+    assert diag.regular_settle_delay("1/2/3") == service_mod.REGULAR_READ_SETTLE_S - 1.0
     now["value"] = 100.0 + service_mod.REGULAR_READ_SETTLE_S
-    assert diag.regular_settle_delay("1/2/3") == 0.0 and "1/2/3" not in diag.regular_read_sent_at  # never answered
+    assert diag.regular_settle_delay("1/2/3") == 0.0 and "1/2/3" not in diag.regular_read_sent_at
     now["value"] = 100.0 + service_mod.QUEUED_READ_MAX_AGE_S + 1
     assert diag.regular_settle_delay("1/2/5") == 0.0 and diag.regular_reads_queued == {}  # dropped by xknx
 
@@ -1356,6 +1355,7 @@ def knx_path(service, monkeypatch):
 
     monkeypatch.setattr(service_mod, "DIAGNOSTIC_RESPONSE_GRACE_S", 0.05)
     monkeypatch.setattr(service_mod, "READ_COORDINATION_RETRY_S", 0.01)
+    monkeypatch.setattr(service_mod, "REGULAR_READ_SETTLE_S", 0.2)
     monkeypatch.setattr(adapter_mod, "_DEFERRED_READ_RETRY_S", 0.01)
     bus = SimpleNamespace(publish=AsyncMock())
     adapter = KnxAdapter(event_bus=bus, config={"host": "127.0.0.1"})
@@ -1377,8 +1377,8 @@ def knx_path(service, monkeypatch):
         await xknx.telegram_queue.process_telegram_outgoing(telegram)
         return telegram
 
-    async def respond():
-        handler.handle_raw_cemi(_raw(payload=GroupValueResponse(DPTArray(list(dpt.encoder(22.5))))))
+    async def respond(source="1.1.5"):
+        handler.handle_raw_cemi(_raw(src=source, payload=GroupValueResponse(DPTArray(list(dpt.encoder(22.5))))))
         incoming = await asyncio.wait_for(xknx.telegrams.get(), 1)
         await adapter._on_telegram(incoming)
         event = bus.publish.call_args.args[0]
@@ -1419,3 +1419,19 @@ async def test_a_check_waits_for_a_poll_of_its_address(service, knx_path, poll_s
     assert await knx_path.respond() == (True, True)
     outcome, _ = await asyncio.wait_for(check, 1)
     assert outcome.code == "ok"
+
+
+async def test_every_device_answering_a_poll_stays_regular(service, knx_path):
+    """Two devices answer one poll: the check reads only after the poll's response window."""
+    await knx_path.adapter._send_group_value_read("1/2/3")
+    await knx_path.send()
+    check = asyncio.create_task(service.check_ga_now("1/2/3"))
+    assert await knx_path.respond("1.1.5") == (False, False)
+    await asyncio.sleep(0.05)
+    assert knx_path.xknx.telegrams.qsize() == 0  # the first response does not release the check's read
+    assert await knx_path.respond("1.1.6") == (False, False)
+    assert not check.done()  # neither response counted for the check
+    await knx_path.send()  # the check's read, after the window
+    assert await knx_path.respond("1.1.5") == (True, True)
+    outcome, _ = await asyncio.wait_for(check, 1)
+    assert outcome.code == "ok" and [r.individual_address for r in outcome.responders] == ["1.1.5"]
