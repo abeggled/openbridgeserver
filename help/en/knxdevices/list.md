@@ -43,3 +43,30 @@ Once a device is selected, the panel shows:
   binding is currently enabled or disabled.
 
 If no device is selected yet, the panel stays empty with a corresponding hint.
+
+## Device health {#knxdevices-health}
+
+Below the master data the panel shows the **device health** (#1474). It is live state and
+never overwrites the imported ETS data.
+
+- **Passive** — OBS watches every telegram on the bus for the whole adapter, bound or not,
+  without sending anything. *Not observed* means no telegram from this device was ever seen.
+  *Seen* means active within the window (24 h by default, can be
+  changed per device in the monitoring). *Silent for a while* only means
+  nothing was observed since — event-driven devices may be silent for a long time, so it is
+  **no proof of a failure**.
+- **Last telegram** — service (e.g. `GroupValueWrite`), destination, Data Secure and repeat
+  marks, and the adapter instance it came through.
+- **Active check** — the result of checks, not of observation: *Reachable*, *Suspect*
+  (single failures), *Unreachable* (alarm after the configured number of failures in a row),
+  *Check blocked* or *Check not possible* (e.g. Data Secure, maintenance mode, connection
+  down). The all-clear needs the configured number of successes in a row.
+- **Check now** (admins) — runs a PA check right away. The adapter instance's rate limit
+  applies here as well.
+- **Monitoring** (admins) — off by default. A device is checked by its physical address:
+  connectionless `DeviceDescriptorRead`; more than one response hints at an address conflict.
+
+Group addresses are **not** monitored here but at a datapoint's KNX binding (see
+[Adapter bindings](../datapoints/detail.md#datapoints-detail-bindings)): any device with the
+read flag set may answer on a group address, and a cyclic sender may be another device. A
+group address check therefore tells something about the function, not about one device.
