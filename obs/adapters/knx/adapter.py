@@ -507,7 +507,7 @@ class KnxAdapter(AdapterBase):
         bindings nor triggers actions: a check must not start normal logic.
         """
         diag = self._health_diag
-        return diag is not None and isinstance(telegram.payload, GroupValueResponse) and diag.diagnostic_response_window(ga)
+        return diag is not None and isinstance(telegram.payload, GroupValueResponse) and diag.is_diagnostic_response(telegram, ga)
 
     # ------------------------------------------------------------------
     # Periodic GroupValueRead — issue #1402

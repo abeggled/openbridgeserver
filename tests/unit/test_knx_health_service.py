@@ -106,6 +106,20 @@ def frame(source="1.1.5", ga="1/2/3", *, apci="GroupValueWrite", repeated=False,
     )
 
 
+async def send_next(diag, xknx, error=None):
+    """Take the next queued telegram and send it the way the cEMI observer reports it."""
+    telegram = await xknx.telegrams.get()
+    diag.is_diagnostic_outgoing(telegram)
+    diag.on_send_done(telegram, error)
+    return telegram
+
+
+def received(diag, telegram):
+    """Receive ``telegram`` the way the cEMI observer reports it, before xknx hands it on."""
+    diag.on_telegram_received(telegram)
+    return telegram
+
+
 INSTANCE_A = "11111111-1111-1111-1111-111111111111"
 INSTANCE_B = "22222222-2222-2222-2222-222222222222"
 
@@ -236,9 +250,13 @@ async def test_sink_counters(service):
 
 async def test_diagnostic_outgoing_classification(service):
     diag, _, _ = attach(service)
+    from obs.knx_health.checks import GroupReadWaiter
+
     telegram = Telegram(destination_address=GroupAddress("1/2/3"))
-    diag.diag_telegrams[id(telegram)] = telegram
+    waiter = GroupReadWaiter("1/2/3", None, 0.0)
+    diag.diag_telegrams[id(telegram)] = (telegram, waiter, 5.0)
     assert diag.is_diagnostic_outgoing(telegram) is True
+    assert waiter.sent.is_set() and diag.ga_waiters["1/2/3"] == [waiter] and diag.diagnostic_response_window("1/2/3")
     assert diag.is_diagnostic_outgoing(telegram) is False  # consumed
     diag.diag_pa_pending.add("1.1.5")
     assert diag.is_diagnostic_outgoing(Telegram(destination_address=IndividualAddress("1.1.5"))) is True
@@ -638,7 +656,7 @@ async def test_group_read_without_expectation_takes_any_answer(service):
     diag, _, xknx = attach(service)
 
     async def answer():
-        await xknx.telegrams.get()
+        await send_next(diag, xknx)
         diag.on_frame_in(frame("1.1.9", "1/2/3", apci="GroupValueResponse"))
 
     responder = asyncio.ensure_future(answer())
@@ -654,7 +672,7 @@ async def test_group_read_check_on_a_secure_address_times_out_blocked(service):
     other = GroupReadWaiterHolder()
 
     async def answer():
-        await xknx.telegrams.get()
+        await send_next(diag, xknx)
         diag.ga_waiters.setdefault("1/2/3", []).append(other.waiter)
         diag.on_frame_in(frame("1.1.5", "1/2/3", apci="SecureAPDU", secure=True))
 
@@ -1034,7 +1052,7 @@ async def test_the_marking_ends_shortly_after_the_check(service, monkeypatch):
     await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=30.0))
 
     async def answer():
-        await xknx.telegrams.get()
+        await send_next(diag, xknx)
         assert diag.diag_read_until["1/2/3"] == 100.0 + 30.0 + service_mod.DIAGNOSTIC_RESPONSE_GRACE_S
         diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
 
@@ -1051,7 +1069,7 @@ async def test_the_marking_is_kept_when_a_regular_read_ended_it_meanwhile(servic
     async def answer():
         from xknx.telegram.apci import GroupValueRead
 
-        await xknx.telegrams.get()
+        await send_next(diag, xknx)
         diag.is_diagnostic_outgoing(Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueRead()))
         diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
 
@@ -1111,7 +1129,7 @@ async def test_a_read_does_not_restore_a_removed_watch(service):
     diag, _, xknx = attach(service)
     await service.set_ga_monitoring("1/2/3", G(method="ga_read", enabled=True))
     check = asyncio.create_task(service.check_ga_now("1/2/3"))
-    await asyncio.wait_for(xknx.telegrams.get(), 1)
+    await asyncio.wait_for(send_next(diag, xknx), 1)
     await service.set_ga_monitoring("1/2/3", G())
     diag.on_frame_in(frame(apci="GroupValueResponse"))
     outcome, _ = await asyncio.wait_for(check, 1)
@@ -1125,7 +1143,7 @@ async def test_a_scheduled_result_of_a_changed_watch_is_dropped(service):
     config = G(method="ga_read", enabled=True, timeout_s=1.0)
     await service.set_ga_monitoring("1/2/3", config)
     run = asyncio.create_task(service._run_scheduled(GA3, config, diag))
-    await asyncio.wait_for(xknx.telegrams.get(), 1)
+    await asyncio.wait_for(send_next(diag, xknx), 1)
     await service.set_ga_monitoring("1/2/3", G(method="ga_read", enabled=True, timeout_s=2.0))
     diag.on_frame_in(frame(apci="GroupValueResponse"))
     await asyncio.wait_for(run, 1)
@@ -1195,18 +1213,20 @@ async def test_a_regular_read_after_a_check_still_propagates(service, monkeypatc
         )
 
     check = asyncio.create_task(service.check_ga_now("1/2/3"))
-    await asyncio.wait_for(adapter._xknx.telegrams.get(), 1)
+    await asyncio.wait_for(send_next(diag, adapter._xknx), 1)
     diag.on_frame_in(frame(apci="GroupValueResponse"))
+    answer = received(diag, response())
     outcome, _ = await asyncio.wait_for(check, 1)
     assert outcome.code == "ok"
-    await adapter._on_telegram(response())  # the check's own answer: no logic, no propagation
+    await adapter._on_telegram(answer)  # the check's own answer: no logic, no propagation
     event = bus.publish.call_args.args[0]
     assert (event.suppress_action_triggers, event.suppress_write_propagation) == (True, True)
 
     await adapter._send_group_value_read("1/2/3")
     read = await asyncio.wait_for(adapter._xknx.telegrams.get(), 1)
     assert not diag.is_diagnostic_outgoing(read)
-    await adapter._on_telegram(response())
+    diag.on_send_done(read, None)
+    await adapter._on_telegram(received(diag, response()))
     event = bus.publish.call_args.args[0]
     assert (event.suppress_action_triggers, event.suppress_write_propagation) == (False, False)
 
@@ -1239,16 +1259,18 @@ async def test_a_queued_poll_does_not_release_the_diagnostic_reply(service, monk
     assert adapter._xknx.telegrams.qsize() == 1  # the regular read has not been sent
 
     diag.on_frame_in(frame(apci="GroupValueResponse"))
-    outcome, _ = await asyncio.wait_for(check, 1)
-    assert outcome.code == "ok"
-    await adapter._on_telegram(
+    answer = received(
+        diag,
         Telegram(
             destination_address=GroupAddress("1/2/3"),
             source_address=IndividualAddress("1.1.5"),
             payload=GroupValueResponse(DPTArray(list(dpt.encoder(22.5)))),
             direction=TelegramDirection.INCOMING,
-        )
+        ),
     )
+    outcome, _ = await asyncio.wait_for(check, 1)
+    assert outcome.code == "ok"
+    await adapter._on_telegram(answer)
     event = bus.publish.call_args.args[0]
     assert (event.suppress_action_triggers, event.suppress_write_propagation) == (True, True)
 
@@ -1283,3 +1305,234 @@ async def test_a_descriptor_response_to_another_recipient_is_no_conflict(service
     monkeypatch.setattr(CEMIHandler, "send_telegram", reply)
     outcome, _ = await service.check_now("1.1.5")
     assert outcome.code == "ok", (outcome.code, len(outcome.responders))
+
+
+@pytest.mark.parametrize("case", ["poll_fails", "poll_after_reply", "reply_before_diagnostic_send"])
+async def test_responses_are_classified_at_receipt(service, monkeypatch, case):
+    """Overlapping diagnostic and regular reads of one address, through the real xknx send and receive path."""
+    from unittest.mock import AsyncMock
+
+    from xknx import XKNX
+    from xknx.cemi.const import CEMIMessageCode
+    from xknx.dpt import DPTArray
+    from xknx.exceptions import CommunicationError
+    from xknx.telegram.apci import GroupValueResponse
+
+    from obs.adapters.knx.adapter import KnxAdapter
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+    from tests.adapters.conftest import make_binding
+    from tests.unit.test_knx_health_observer import _raw
+
+    bus = SimpleNamespace(publish=AsyncMock())
+    adapter = KnxAdapter(event_bus=bus, config={"host": "127.0.0.1"})
+    monkeypatch.setattr(adapter, "_bus_connected", lambda: True)
+    dpt = DPTRegistry.get("DPT9.001")
+    binding = make_binding({"group_address": "1/2/3", "dpt_id": "DPT9.001"}, direction="BOTH")
+    adapter._ga_source_map["1/2/3"] = [(binding, dpt)]
+    xknx = XKNX()
+    adapter._xknx = xknx
+    adapter._health_diag = service.attach(adapter, xknx, "tunneling")
+
+    handler = xknx.cemi_handler
+    response = GroupValueResponse(DPTArray(list(dpt.encoder(22.5))))
+    sent = 0
+
+    async def send_cemi(_):
+        nonlocal sent
+        sent += 1
+        if sent == 2 and case == "poll_fails":
+            raise CommunicationError("test interface refused to send")
+        handler.handle_raw_cemi(_raw(CEMIMessageCode.L_DATA_CON))
+
+    xknx.knxip_interface = SimpleNamespace(send_cemi=send_cemi)
+    if case == "reply_before_diagnostic_send":
+        await adapter._send_group_value_read("1/2/3")
+        regular = await asyncio.wait_for(xknx.telegrams.get(), 1)
+        await xknx.telegram_queue.process_telegram_outgoing(regular)
+        check = asyncio.create_task(service.check_ga_now("1/2/3"))
+        await asyncio.wait_for(xknx.telegrams.get(), 1)  # diagnostic queued, not sent
+        handler.handle_raw_cemi(_raw(payload=response))
+        incoming = await asyncio.wait_for(xknx.telegrams.get(), 1)
+        await adapter._on_telegram(incoming)
+        event = bus.publish.call_args.args[0]
+        observed = (event.suppress_action_triggers, event.suppress_write_propagation)
+        check_done, _ = await asyncio.wait({check}, timeout=0.1)
+        check.cancel()
+        await asyncio.gather(check, return_exceptions=True)
+        assert (observed, bool(check_done)) == ((False, False), False)
+        return
+
+    check = asyncio.create_task(service.check_ga_now("1/2/3"))
+    diagnostic = await asyncio.wait_for(xknx.telegrams.get(), 1)
+    await xknx.telegram_queue.process_telegram_outgoing(diagnostic)
+
+    if case == "poll_after_reply":
+        handler.handle_raw_cemi(_raw(payload=response))
+        incoming = await asyncio.wait_for(xknx.telegrams.get(), 1)
+    await adapter._send_group_value_read("1/2/3")
+    poll = await asyncio.wait_for(xknx.telegrams.get(), 1)
+    if case == "poll_fails":
+        with pytest.raises(CommunicationError):
+            await xknx.telegram_queue.process_telegram_outgoing(poll)
+        handler.handle_raw_cemi(_raw(payload=response))
+        incoming = await asyncio.wait_for(xknx.telegrams.get(), 1)
+    else:
+        await xknx.telegram_queue.process_telegram_outgoing(poll)
+
+    outcome, _ = await asyncio.wait_for(check, 1)
+    assert outcome.code == "ok"
+    await adapter._on_telegram(incoming)
+    event = bus.publish.call_args.args[0]
+    assert (event.suppress_action_triggers, event.suppress_write_propagation) == (True, True)
+
+
+def regular_read(ga="1/2/3"):
+    from xknx.telegram.apci import GroupValueRead
+
+    return Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
+
+
+def group_response(ga="1/2/3"):
+    from xknx.dpt import DPTBinary
+    from xknx.telegram.apci import GroupValueResponse
+
+    return Telegram(destination_address=GroupAddress(ga), payload=GroupValueResponse(DPTBinary(1)))
+
+
+async def test_a_failed_regular_read_restores_the_marking(service, monkeypatch):
+    from obs.knx_health.checks import GroupReadWaiter
+
+    diag, _, _ = attach(service)
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: 100.0)
+    # The check still runs: the marking comes back unchanged.
+    diag.ga_waiters["1/2/3"] = [GroupReadWaiter("1/2/3", None, 0.0)]
+    diag.diag_read_until["1/2/3"] = 130.0
+    read = regular_read()
+    diag.is_diagnostic_outgoing(read)
+    assert "1/2/3" not in diag.diag_read_until
+    diag.on_send_done(read, "down")
+    assert diag.diag_read_until["1/2/3"] == 130.0
+    # The check ended meanwhile: only the grace period comes back.
+    read = regular_read()
+    diag.is_diagnostic_outgoing(read)
+    diag.ga_waiters.clear()
+    diag.on_send_done(read, "down")
+    assert diag.diag_read_until["1/2/3"] == 100.0 + service_mod.DIAGNOSTIC_RESPONSE_GRACE_S
+    # A new check marked the address meanwhile: its marking stays.
+    read = regular_read()
+    diag.is_diagnostic_outgoing(read)
+    diag.diag_read_until["1/2/3"] = 140.0
+    diag.on_send_done(read, "down")
+    assert diag.diag_read_until["1/2/3"] == 140.0
+
+
+async def test_a_sent_or_unmarked_regular_read_restores_nothing(service):
+    diag, _, _ = attach(service)
+    read = regular_read()
+    diag.is_diagnostic_outgoing(read)  # nothing marked
+    diag.on_send_done(read, "down")
+    assert diag.diag_read_until == {} and diag.regular_reads_sending == {}
+    diag.diag_read_until["1/2/3"] = time_after(5)
+    read = regular_read()
+    diag.is_diagnostic_outgoing(read)
+    diag.on_send_done(read, None)  # it went out: the marking stays ended
+    assert diag.diag_read_until == {}
+    diag.on_send_done(regular_read(), "down")  # a telegram never seen going out
+    assert diag.diag_read_until == {}
+
+
+def time_after(seconds: float) -> float:
+    return service_mod.time.monotonic() + seconds
+
+
+async def test_a_failed_check_read_restores_the_marking_and_ends_the_check(service):
+    from obs.knx_health.checks import GroupReadWaiter
+
+    diag, _, _ = attach(service)
+    for before in (None, time_after(60)):
+        if before is not None:
+            diag.diag_read_until["1/2/3"] = before
+        telegram = regular_read()
+        waiter = GroupReadWaiter("1/2/3", None, 0.0)
+        diag.diag_telegrams[id(telegram)] = (telegram, waiter, 30.0)
+        assert diag.is_diagnostic_outgoing(telegram) is True
+        diag.on_send_done(telegram, "down")
+        assert diag.diag_read_until.get("1/2/3") == before
+        assert waiter.send_error == "down" and waiter.expected_seen.is_set()
+    telegram = regular_read()
+    waiter = GroupReadWaiter("1/2/3", None, 0.0)
+    diag.diag_telegrams[id(telegram)] = (telegram, waiter, 30.0)
+    diag.is_diagnostic_outgoing(telegram)
+    diag.on_send_done(telegram, None)
+    assert waiter.send_error is None and diag.diagnostic_response_window("1/2/3")
+
+
+async def test_a_check_read_that_fails_to_send_is_blocked(service):
+    diag, _, xknx = attach(service)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0))
+    sender = asyncio.ensure_future(send_next(diag, xknx, error="interface down"))
+    outcome, check = await service.check_ga_now("1/2/3")
+    await sender
+    assert (outcome.kind, outcome.code) == (OutcomeKind.BLOCKED, "sendFailed")
+    assert outcome.params == {"group_address": "1/2/3", "error": "interface down"}
+    assert check.state is ActiveState.BLOCKED and diag.ga_waiters == {}
+
+
+async def test_a_check_read_never_sent_is_blocked_and_leaves_a_marking_alone(service):
+    diag, _, xknx = attach(service)
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0))
+    diag.diag_read_until["1/2/3"] = until = time_after(60)  # another check's marking
+    outcome, _ = await service.check_ga_now("1/2/3")
+    assert outcome.code == "sendFailed" and outcome.params["error"] == "not sent within the timeout"
+    assert diag.diag_telegrams == {} and diag.diag_read_until["1/2/3"] == until
+    late = await xknx.telegrams.get()
+    assert diag.is_diagnostic_outgoing(late) is False  # sent after all: a plain read
+
+
+async def test_without_observer_a_check_marks_its_address_on_queueing(service):
+    diag, _, xknx = attach(service)
+    diag.observer_installed = False
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", timeout_s=1.0))
+
+    async def answer():
+        await xknx.telegrams.get()
+        assert diag.diagnostic_response_window("1/2/3") and diag.ga_waiters["1/2/3"]
+        diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
+
+    responder = asyncio.ensure_future(answer())
+    outcome, _ = await service.check_ga_now("1/2/3")
+    await responder
+    assert outcome.code == "ok"
+    reply = group_response()
+    assert diag.is_diagnostic_response(reply, "1/2/3") is True  # the time window decides
+    diag.diag_read_until.clear()
+    assert diag.is_diagnostic_response(reply, "1/2/3") is False
+
+
+async def test_received_responses_are_classified_once(service, monkeypatch):
+    from xknx.dpt import DPTBinary
+    from xknx.telegram.apci import GroupValueWrite
+
+    diag, _, _ = attach(service)
+    now = {"value": 100.0}
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: now["value"])
+    unmarked = received(diag, group_response())
+    assert diag.is_diagnostic_response(unmarked, "1/2/3") is False
+    diag.diag_read_until["1/2/3"] = 200.0
+    write = received(diag, Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueWrite(DPTBinary(1))))
+    received(diag, Telegram(destination_address=IndividualAddress("1.1.5"), payload=group_response().payload))
+    other = received(diag, group_response("1/2/4"))
+    assert diag.diagnostic_responses == {}  # a write, an individual frame, another address
+    reply = received(diag, group_response())
+    assert diag.is_diagnostic_response(reply, "1/2/3") is True
+    assert diag.is_diagnostic_response(reply, "1/2/3") is False  # taken
+    assert not diag.is_diagnostic_response(write, "1/2/3") and not diag.is_diagnostic_response(other, "1/2/4")
+    stale = received(diag, group_response())
+    second = received(diag, group_response())  # two pending replies within their lifetime both stay
+    assert set(diag.diagnostic_responses) == {id(stale), id(second)}
+    del diag.diagnostic_responses[id(second)]
+    now["value"] = 100.0 + service_mod.CLASSIFIED_RESPONSE_TTL_S + 1
+    diag.diag_read_until["1/2/3"] = now["value"] + 10
+    fresh = received(diag, group_response())  # never taken by the adapter: the stale one is dropped
+    assert list(diag.diagnostic_responses) == [id(fresh)]
+    assert diag.is_diagnostic_response(stale, "1/2/3") is False

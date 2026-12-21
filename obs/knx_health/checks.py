@@ -105,6 +105,9 @@ class GroupReadWaiter:
         self.started = started
         self.responders: list[Responder] = []
         self.expected_seen = asyncio.Event()
+        # Set once the read is on the bus; ``send_error`` when it never got there.
+        self.sent = asyncio.Event()
+        self.send_error: str | None = None
         # Set when an encrypted (Data Secure) frame on the address arrived: its service is unreadable here.
         self.secure_seen = False
 
@@ -124,6 +127,8 @@ def ga_read_outcome(waiter: GroupReadWaiter, timeout_s: float) -> CheckOutcome:
         None,
     )
     params = {"group_address": waiter.group_address}
+    if waiter.send_error is not None:
+        return CheckOutcome(kind=OutcomeKind.BLOCKED, method=method, code="sendFailed", params={**params, "error": waiter.send_error})
     if expected is not None:
         return CheckOutcome(
             kind=OutcomeKind.SUCCESS, method=method, code="ok", response_ms=expected.response_ms, responders=waiter.responders, params=params

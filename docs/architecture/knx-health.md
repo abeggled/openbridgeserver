@@ -105,14 +105,19 @@ Methods:
 - **`ga_read`** (group address) — a `GroupValueRead` marked as diagnostic. Without an expected
   sender the first `GroupValueResponse` is a success; with one, only its response is, others
   are recorded (`unexpectedResponder`). An encrypted frame on
-  the address makes the check `blocked` (`dataSecure`). While the check runs and for 2 s after it
-  ended, responses on that address are published without write propagation and without action
-  triggers (`KnxAdapter._is_diagnostic_response`), so a check never starts logic. A regular read
-  of OBS on the address (binding or periodic read) ends that marking once it is actually sent
-  (`InstanceDiagnostics.is_diagnostic_outgoing`), not when it is queued: a read still waiting in
-  the queue cannot have been answered, so the check's own response stays marked. The response to
-  the regular read propagates and triggers as usual. Without the cEMI observer the send is not
-  seen, so queueing ends the marking (`InstanceDiagnostics.regular_read_queued`).
+  the address makes the check `blocked` (`dataSecure`). With the cEMI observer the check starts
+  when its read is actually sent (`InstanceDiagnostics.is_diagnostic_outgoing`): a read still in
+  the queue takes no response, and one that is not sent within the timeout, or whose send fails
+  (`on_send_done`), ends the check `blocked` (`sendFailed`). From that send until 2 s after the
+  check ended the address is marked; a `GroupValueResponse` is classified against that marking
+  **on receipt** (`on_telegram_received`, before xknx hands the telegram on) and keeps that
+  classification until the adapter takes it (`is_diagnostic_response`). A diagnostic response is
+  published without write propagation and without action triggers
+  (`KnxAdapter._is_diagnostic_response`), so a check never starts logic. A regular read of OBS on
+  the address (binding or periodic read) ends the marking once it is sent; should its send fail,
+  the marking comes back, so a failed poll releases no diagnostic response. Without the observer
+  neither send nor receipt is seen: the marking starts when the check's read is queued, ends when
+  a regular read is queued (`regular_read_queued`), and the adapter asks the time window.
 - **`ga_passive`** (group address) — no telegram: was a frame seen on the group address within
   the window — from any device, or from the expected sender if one is set? Only frames received
   through the instance the watch runs through count; a telegram on another instance neither

@@ -23,7 +23,7 @@ class RecordingService:
         self.calls: list[tuple] = []
         self.window = window
         self.diag = MagicMock()
-        self.diag.diagnostic_response_window = MagicMock(side_effect=lambda ga: self.window)
+        self.diag.is_diagnostic_response = MagicMock(side_effect=lambda telegram, ga: self.window)
 
     def attach(self, adapter, xknx, connection_type):
         self.calls.append(("attach", xknx, connection_type, xknx.start.called))
@@ -140,7 +140,7 @@ async def test_outgoing_responses_are_not_classified(mock_bus, service):
         direction=TelegramDirection.OUTGOING,
     )
     await adapter._on_telegram(telegram)
-    service.diag.diagnostic_response_window.assert_not_called()
+    service.diag.is_diagnostic_response.assert_not_called()
 
 
 async def test_a_regular_read_ends_the_diagnostic_marking_of_its_address(mock_bus):

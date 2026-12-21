@@ -52,6 +52,12 @@ class RecordingSink:
             raise RuntimeError("sink broken")
         return self.diagnostic
 
+    def on_send_done(self, telegram, error):
+        self._record("done", error)
+
+    def on_telegram_received(self, telegram):
+        self._record("received", type(telegram.payload).__name__)
+
 
 def _raw(code=CEMIMessageCode.L_DATA_IND, *, repeated=False, confirm_error=False, dst=None, tpci=None, payload=None, src="1.1.5") -> bytes:
     data = CEMILData(
@@ -96,7 +102,8 @@ def test_received_frames_reach_the_sink_and_xknx(xknx_with_sink, repeated):
                 priority="normal",
                 data_secure=False,
             ),
-        )
+        ),
+        ("received", "GroupValueWrite"),
     ]
     # xknx handles the frame unchanged afterwards.
     assert xknx.telegrams.qsize() == 1
@@ -180,7 +187,7 @@ async def test_sent_frames(monkeypatch, diagnostic):
     sink = RecordingSink(diagnostic=diagnostic)
     install_observer(xknx, sink)
     await xknx.cemi_handler.send_telegram(Telegram(destination_address=GroupAddress("1/2/3")))
-    assert sink.calls == [("out", diagnostic)]
+    assert sink.calls == [("done", None), ("out", diagnostic)]
 
 
 @pytest.mark.parametrize("error,timeout", [(ConfirmationError("late"), True), (CommunicationError("down"), False)])
@@ -191,7 +198,7 @@ async def test_send_failures_are_reported_and_raised(monkeypatch, error, timeout
     install_observer(xknx, sink)
     with pytest.raises(type(error)):
         await xknx.cemi_handler.send_telegram(Telegram(destination_address=GroupAddress("1/2/3")))
-    assert sink.calls == [("send_failure", timeout)]
+    assert sink.calls == [("send_failure", timeout), ("done", str(error))]
 
 
 async def test_send_with_broken_sink_still_sends(monkeypatch):
@@ -207,6 +214,28 @@ async def test_send_failure_with_broken_sink_still_raises(monkeypatch):
     install_observer(xknx, RecordingSink(fail=True))
     with pytest.raises(ConfirmationError):
         await xknx.cemi_handler.send_telegram(Telegram(destination_address=GroupAddress("1/2/3")))
+
+
+async def test_an_interrupted_send_is_reported_as_done(monkeypatch):
+    import asyncio
+
+    _patch_send(monkeypatch, asyncio.CancelledError())
+    xknx = XKNX()
+    sink = RecordingSink()
+    install_observer(xknx, sink)
+    with pytest.raises(asyncio.CancelledError):
+        await xknx.cemi_handler.send_telegram(Telegram(destination_address=GroupAddress("1/2/3")))
+    assert sink.calls == [("done", "CancelledError")]
+
+
+async def test_a_failure_without_message_names_its_type(monkeypatch):
+    _patch_send(monkeypatch, CommunicationError(""))
+    xknx = XKNX()
+    sink = RecordingSink()
+    install_observer(xknx, sink)
+    with pytest.raises(CommunicationError):
+        await xknx.cemi_handler.send_telegram(Telegram(destination_address=GroupAddress("1/2/3")))
+    assert sink.calls == [("send_failure", False), ("done", "CommunicationError")]
 
 
 def test_install_failure_keeps_the_original_handler(monkeypatch):

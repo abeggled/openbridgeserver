@@ -55,17 +55,19 @@ from obs.knx_health.monitoring import (
     first_due_after_connect,
     next_due,
 )
-from obs.knx_health.observer import FrameInfo, install_observer
+from obs.knx_health.observer import FrameInfo, group_address_text, install_observer
 
 logger = logging.getLogger(__name__)
 
 TICK_S = 1.0
 FLUSH_INTERVAL_S = 30.0
 PRUNE_INTERVAL_S = 3600.0
-# A GroupValueResponse on a group address read by a check stays marked as a
-# diagnostic response this long after the check ended (adapter dispatch is async),
-# unless OBS sends a regular read of the address meanwhile (sent, not only queued).
+# A GroupValueResponse on a group address read by a check is classified as a
+# diagnostic response from the moment the check's read is sent until this long
+# after the check ended, unless OBS sends a regular read of the address meanwhile.
 DIAGNOSTIC_RESPONSE_GRACE_S = 2.0
+# How long a response classified on receipt waits for the adapter to take it.
+CLASSIFIED_RESPONSE_TTL_S = 60.0
 # Bound of the passive observation table held in memory per instance.
 MAX_OBSERVED_SOURCES = 4096
 
@@ -98,7 +100,13 @@ class InstanceDiagnostics:
         self.observing_since: datetime | None = None
         self.rate_limiter = RateLimiter(service.settings_for(instance_id).max_checks_per_minute)
         self.check_lock = asyncio.Lock()
-        self.diag_telegrams: dict[int, Any] = {}
+        # Diagnostic group reads queued but not yet sent: id → (telegram, waiter, marking duration).
+        self.diag_telegrams: dict[int, tuple[Any, GroupReadWaiter, float]] = {}
+        # Reads being sent, with the marking of their address before: restored if the send fails.
+        self.diag_reads_sending: dict[int, tuple[Any, GroupReadWaiter, float | None]] = {}
+        self.regular_reads_sending: dict[int, tuple[Any, str, float | None]] = {}
+        # Responses classified as diagnostic on receipt, until the adapter takes them: id → (telegram, expiry).
+        self.diagnostic_responses: dict[int, tuple[Any, float]] = {}
         self.diag_pa_pending: set[str] = set()
         # Descriptor responses of a pending PA check that are no repetition (cEMI repeat flag).
         self.pa_original_responses: Counter = Counter()
@@ -179,26 +187,91 @@ class InstanceDiagnostics:
         self.aggregator.count("confirmation_timeouts" if timeout else "send_errors")
 
     def is_diagnostic_outgoing(self, telegram: Any) -> bool:
-        if self.diag_telegrams.pop(id(telegram), None) is telegram:
+        """Called by the observer right before ``telegram`` is sent."""
+        key = id(telegram)
+        queued = self.diag_telegrams.pop(key, None)
+        if queued is not None and queued[0] is telegram:
+            _, waiter, hold_s = queued
+            ga = waiter.group_address
+            # The check's read goes on the bus now: only from here can a response answer it.
+            self.diag_reads_sending[key] = (telegram, waiter, self.diag_read_until.get(ga))
+            self.diag_read_until[ga] = time.monotonic() + hold_s
+            waiter.started = asyncio.get_running_loop().time()
+            self.ga_waiters.setdefault(ga, []).append(waiter)
+            waiter.sent.set()
             return True
         destination = getattr(telegram, "destination_address", None)
         if destination is None:
             return False
         if type(destination).__name__ == "GroupAddress":
             if type(getattr(telegram, "payload", None)).__name__ == "GroupValueRead":
-                # A regular read of the address now goes on the bus: a response answers it too.
-                self.diag_read_until.pop(str(destination), None)
+                # A regular read of the address goes on the bus: a response answers it too.
+                ga = group_address_text(destination)
+                self.regular_reads_sending[key] = (telegram, ga, self.diag_read_until.pop(ga, None))
             return False
         return type(destination).__name__ == "IndividualAddress" and str(destination) in self.diag_pa_pending
 
+    def on_send_done(self, telegram: Any, error: str | None) -> None:
+        """Called by the observer once the send of ``telegram`` ended; ``error`` if it failed.
+
+        A read that was never sent cannot be answered: the marking of its address
+        goes back to what it was before, and a failed check read ends its check.
+        """
+        key = id(telegram)
+        regular = self.regular_reads_sending.pop(key, None)
+        if regular is not None and regular[0] is telegram and error is not None:
+            _, ga, before = regular
+            if before is not None and ga not in self.diag_read_until:
+                if not self.ga_waiters.get(ga):  # the check ended meanwhile
+                    before = min(before, time.monotonic() + DIAGNOSTIC_RESPONSE_GRACE_S)
+                self.diag_read_until[ga] = before
+        diagnostic = self.diag_reads_sending.pop(key, None)
+        if diagnostic is not None and diagnostic[0] is telegram and error is not None:
+            _, waiter, before = diagnostic
+            if before is None:
+                self.diag_read_until.pop(waiter.group_address, None)
+            else:
+                self.diag_read_until[waiter.group_address] = before
+            waiter.send_error = error
+            waiter.expected_seen.set()
+
+    def on_telegram_received(self, telegram: Any) -> None:
+        """Called by the observer for each received telegram, before xknx hands it on.
+
+        A response is classified here, at receipt, and the classification stays
+        with the telegram until the adapter takes it (:meth:`is_diagnostic_response`):
+        a read sent or failing in between does not change what it answers.
+        """
+        destination = getattr(telegram, "destination_address", None)
+        if type(getattr(telegram, "payload", None)).__name__ != "GroupValueResponse" or type(destination).__name__ != "GroupAddress":
+            return
+        if not self.diagnostic_response_window(group_address_text(destination)):
+            return
+        now = time.monotonic()
+        for key, (_, expiry) in list(self.diagnostic_responses.items()):
+            if expiry < now:  # never taken by the adapter
+                del self.diagnostic_responses[key]
+        self.diagnostic_responses[id(telegram)] = (telegram, now + CLASSIFIED_RESPONSE_TTL_S)
+
     # -- diagnostic responses --------------------------------------------------
 
-    def diagnostic_response_window(self, group_address: str) -> bool:
-        """True while a GroupValueResponse on ``group_address`` answers a check of OBS (#1474).
+    def is_diagnostic_response(self, telegram: Any, group_address: str) -> bool:
+        """True for a GroupValueResponse that answers a check of OBS (#1474).
 
         The adapter then publishes the value without write propagation and
         without action triggers, so an active check never starts normal logic.
+        With the cEMI observer the response was classified on receipt; without
+        it only the time window of the address is known.
         """
+        classified = self.diagnostic_responses.pop(id(telegram), None)
+        if classified is not None and classified[0] is telegram:
+            return True
+        if self.observer_installed:
+            return False
+        return self.diagnostic_response_window(group_address)
+
+    def diagnostic_response_window(self, group_address: str) -> bool:
+        """True while a GroupValueResponse on ``group_address`` answers a check of OBS (#1474)."""
         until = self.diag_read_until.get(group_address)
         if until is None:
             return False
@@ -812,27 +885,40 @@ class KnxHealthService:
 
         loop = asyncio.get_running_loop()
         waiter = GroupReadWaiter(ga, getattr(config, "expected_source", None), loop.time())
-        diag.ga_waiters.setdefault(ga, []).append(waiter)
-        diag.diag_read_until[ga] = time.monotonic() + config.timeout_s + DIAGNOSTIC_RESPONSE_GRACE_S
         telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
-        diag.diag_telegrams[id(telegram)] = telegram
+        hold_s = config.timeout_s + DIAGNOSTIC_RESPONSE_GRACE_S
+        if diag.observer_installed:
+            # Waiter and marking start once the read is sent (is_diagnostic_outgoing):
+            # a check still in the queue takes no response.
+            diag.diag_telegrams[id(telegram)] = (telegram, waiter, hold_s)
+        else:
+            diag.ga_waiters.setdefault(ga, []).append(waiter)
+            diag.diag_read_until[ga] = time.monotonic() + hold_s
+            waiter.sent.set()
         try:
             await diag.xknx.telegrams.put(telegram)
             try:
-                await asyncio.wait_for(waiter.expected_seen.wait(), timeout=config.timeout_s)
+                await asyncio.wait_for(waiter.sent.wait(), timeout=config.timeout_s)
             except TimeoutError:
-                pass
+                waiter.send_error = "not sent within the timeout"
+            else:
+                try:
+                    await asyncio.wait_for(waiter.expected_seen.wait(), timeout=config.timeout_s)
+                except TimeoutError:
+                    pass
         finally:
             remaining = [other for other in diag.ga_waiters.get(ga, []) if other is not waiter]
             if remaining:
                 diag.ga_waiters[ga] = remaining
             else:
                 diag.ga_waiters.pop(ga, None)
-            if diag.diag_telegrams.get(id(telegram)) is telegram:
+            queued = diag.diag_telegrams.get(id(telegram))
+            if queued is not None and queued[0] is telegram:
+                # Never sent: should it go out later, it is a plain read.
                 diag.diag_telegrams.pop(id(telegram), None)
             # The check is over: only responses already on their way to the adapter stay marked.
             until = diag.diag_read_until.get(ga)
-            if until is not None:
+            if until is not None and waiter.sent.is_set():
                 diag.diag_read_until[ga] = min(until, time.monotonic() + DIAGNOSTIC_RESPONSE_GRACE_S)
         return ga_read_outcome(waiter, config.timeout_s)
 

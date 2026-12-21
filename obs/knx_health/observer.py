@@ -53,6 +53,10 @@ if TYPE_CHECKING:
 
         def on_send_failure(self, timeout: bool) -> None: ...
 
+        def on_send_done(self, telegram: Any, error: str | None) -> None: ...
+
+        def on_telegram_received(self, telegram: Any) -> None: ...
+
         def is_diagnostic_outgoing(self, telegram: Any) -> bool: ...
 
 
@@ -129,20 +133,38 @@ def _observing_handler_class() -> type:
                 logger.exception("KNX diagnostics: observing a Data Secure key issue failed")
             super().handle_data_secure_key_issue(cemi_data, received_data_secure)
 
+        def telegram_received(self, telegram: Any) -> None:
+            try:
+                self.obs_sink.on_telegram_received(telegram)
+            except Exception:
+                logger.exception("KNX diagnostics: classifying a received telegram failed")
+            super().telegram_received(telegram)
+
         async def send_telegram(self, telegram: Any) -> None:
             try:
                 diagnostic = self.obs_sink.is_diagnostic_outgoing(telegram)
             except Exception:
                 logger.exception("KNX diagnostics: classifying an outgoing telegram failed")
                 diagnostic = False
+            error: str | None = None
             try:
                 await super().send_telegram(telegram)
-            except ConfirmationError:
+            except ConfirmationError as exc:
+                error = str(exc) or type(exc).__name__
                 self._report_send_failure(timeout=True)
                 raise
-            except (CommunicationError, ConversionError):
+            except (CommunicationError, ConversionError) as exc:
+                error = str(exc) or type(exc).__name__
                 self._report_send_failure(timeout=False)
                 raise
+            except BaseException as exc:
+                error = type(exc).__name__
+                raise
+            finally:
+                try:
+                    self.obs_sink.on_send_done(telegram, error)
+                except Exception:
+                    logger.exception("KNX diagnostics: observing the end of a send failed")
             try:
                 self.obs_sink.on_frame_out(diagnostic)
             except Exception:
