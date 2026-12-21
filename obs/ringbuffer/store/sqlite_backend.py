@@ -59,6 +59,8 @@ from obs.ringbuffer.ringbuffer import (
     _extract_metadata_binding_index_rows,
     _extract_metadata_tags,
     _is_sqlite_corruption,
+    source_address_of,
+    source_address_sql,
 )
 from obs.ringbuffer.store.config import SegmentConfig, StoreRetentionConfig, validate_store_config
 from obs.ringbuffer.store.interface import (
@@ -1934,7 +1936,7 @@ class SqliteSegmentStore(RingBufferStore):
 
     @staticmethod
     def _has_metadata_filter(query: StoreQuery) -> bool:
-        return bool(query.metadata_tags_any_of) or any(query.metadata_binding_filters.values())
+        return bool(query.metadata_tags_any_of) or any(query.metadata_binding_filters.values()) or bool(query.metadata_source_addresses_any_of)
 
     def _legacy_metadata_matches(self, record: dict[str, Any], query: StoreQuery) -> bool:
         """Python-Auswertung der Metadaten-Tag/Binding-Filter für Legacy-Zeilen.
@@ -1945,6 +1947,8 @@ class SqliteSegmentStore(RingBufferStore):
         beim Append befüllten Index-Zeilen.
         """
         metadata = record.get("metadata") or {}
+        if query.metadata_source_addresses_any_of and source_address_of(metadata) not in query.metadata_source_addresses_any_of:
+            return False
         if query.metadata_tags_any_of:
             row_tags = set(_extract_metadata_tags(metadata))
             if not row_tags.intersection(query.metadata_tags_any_of):
@@ -2317,6 +2321,12 @@ class SqliteSegmentStore(RingBufferStore):
                 f"EXISTS (SELECT 1 FROM ringbuffer_metadata_bindings rmb WHERE rmb.entry_id = {entry_ref} AND {' AND '.join(binding_clauses)})"
             )
             params.extend(binding_params)
+        sources = query.metadata_source_addresses_any_of
+        if sources:
+            # The row itself carries ``metadata`` — inline as ``ringbuffer``, capped as ``capped``.
+            row_alias = entry_ref.rsplit(".", 1)[0]
+            clauses.append(f"{source_address_sql(f'{row_alias}.metadata')} IN ({','.join('?' * len(sources))})")
+            params.extend(sources)
         if not clauses:
             return None, []
         return " AND ".join(clauses), params

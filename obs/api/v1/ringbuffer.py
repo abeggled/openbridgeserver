@@ -411,6 +411,8 @@ class RingBufferMetadataFilterV2(BaseModel):
     entity_ids_any_of: list[str] = Field(default_factory=list)
     register_types_any_of: list[str] = Field(default_factory=list)
     register_addresses_any_of: list[str] = Field(default_factory=list)
+    # Concrete event source (#1472): exact raw address, case-insensitive.
+    source_addresses_any_of: list[str] = Field(default_factory=list)
 
 
 class RingBufferFiltersV2(BaseModel):
@@ -480,6 +482,10 @@ class FilterCriteria(BaseModel):
     devices: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     adapters: list[str] = Field(default_factory=list)
+    # Concrete event source (#1472): raw addresses of ``source.address`` — the
+    # actual sender/endpoint of each entry, unlike ``devices``, which resolves
+    # a projected KNX device to the group addresses it may use.
+    sources: list[str] = Field(default_factory=list)
     q: str | None = None
     value_filter: RingBufferValueFilterV2 | None = None
 
@@ -491,7 +497,7 @@ def _is_empty_criteria(c: FilterCriteria | None) -> bool:
     """
     if c is None:
         return True
-    if c.hierarchy_nodes or c.datapoints or c.devices or c.tags or c.adapters:
+    if c.hierarchy_nodes or c.datapoints or c.devices or c.tags or c.adapters or c.sources:
         return False
     if c.q and c.q.strip():
         return False
@@ -866,8 +872,13 @@ def _filter_to_query_v2(filter_: FilterCriteria, time: RingBufferTimeFilterV2 | 
         filters["adapters"] = {"any_of": list(filter_.adapters)}
     if filter_.datapoints:
         filters["datapoints"] = {"ids": list(filter_.datapoints)}
+    metadata: dict[str, list[str]] = {}
     if filter_.tags:
-        filters["metadata"] = {"tags_any_of": list(filter_.tags)}
+        metadata["tags_any_of"] = list(filter_.tags)
+    if filter_.sources:
+        metadata["source_addresses_any_of"] = list(filter_.sources)
+    if metadata:
+        filters["metadata"] = metadata
     if filter_.value_filter is not None:
         filters["values"] = [filter_.value_filter.model_dump()]
     if time is not None:
@@ -955,6 +966,7 @@ async def _query_v2_entries(
     metadata_entity_ids = [value.strip() for value in (metadata_filter.entity_ids_any_of if metadata_filter else []) if value.strip()]
     metadata_register_types = [value.strip() for value in (metadata_filter.register_types_any_of if metadata_filter else []) if value.strip()]
     metadata_register_addresses = [value.strip() for value in (metadata_filter.register_addresses_any_of if metadata_filter else []) if value.strip()]
+    metadata_source_addresses = [value.strip() for value in (metadata_filter.source_addresses_any_of if metadata_filter else []) if value.strip()]
 
     if body.filters.adapters and not adapters:
         raise HTTPException(
@@ -981,6 +993,7 @@ async def _query_v2_entries(
             metadata_entity_ids,
             metadata_register_types,
             metadata_register_addresses,
+            metadata_source_addresses,
         )
     ):
         raise HTTPException(
@@ -1015,6 +1028,7 @@ async def _query_v2_entries(
             metadata_entity_ids_any_of=metadata_entity_ids or None,
             metadata_register_types_any_of=metadata_register_types or None,
             metadata_register_addresses_any_of=metadata_register_addresses or None,
+            metadata_source_addresses_any_of=metadata_source_addresses or None,
             datapoint_types=datapoint_types,
             from_ts=time_filter.from_ts if time_filter else None,
             to_ts=time_filter.to_ts if time_filter else None,
@@ -1522,7 +1536,7 @@ async def create_ringbuffer_filterset(
     if _is_empty_criteria(payload.filter):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, q, or value_filter)",
+            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, sources, q, or value_filter)",
         )
     return await _insert_filterset(
         db,
@@ -1572,7 +1586,7 @@ async def update_ringbuffer_filterset(
     if _is_empty_criteria(new_filter):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, q, or value_filter)",
+            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, sources, q, or value_filter)",
         )
     await _require_explicit_datapoint_scope(db, principal, new_filter)
 

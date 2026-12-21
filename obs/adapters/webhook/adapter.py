@@ -88,7 +88,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from obs.adapters.base import AdapterBase, AdapterDelegationCapability
 from obs.adapters.registry import register
 from obs.adapters.webhook.ingress import address_allowed, normalise_entries, parse_networks, resolve_client_ip
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_LOCAL, ORIGIN_WEBHOOK_SLUG, DataValueEvent, EventOrigin
 from obs.models.types import DataTypeRegistry, coerce_text_value_for_type
 
 logger = logging.getLogger(__name__)
@@ -810,18 +810,19 @@ class WebhookAdapter(AdapterBase):
             logger.warning("WEBHOOK: binding %s received an incompatible value — %s", binding.id, exc)
             return TriggerOutcome(400, str(exc))
 
-        await self._emit(binding, value)
+        await self._emit(binding, value, EventOrigin(kind=ORIGIN_WEBHOOK_SLUG, address=config.slug))
         logger.debug("WEBHOOK: dp=%s value=%r (binding %s)", binding.datapoint_id, value, binding.id)
         self._schedule_autoreset(binding, config)
         return TriggerOutcome(204, "")
 
-    async def _emit(self, binding: Any, value: Any) -> None:
+    async def _emit(self, binding: Any, value: Any, origin: EventOrigin) -> None:
         """Put one value on the bus for *binding*, transformations applied.
 
         Shared by the triggered value and the auto-reset so both land in the
         same value domain: a value map turning True into "on" must turn the
         reset False into "off" as well, or a downstream consumer would see two
-        different vocabularies from one binding.
+        different vocabularies from one binding. *origin* is the slug for a
+        call and local for the auto-reset, which OBS fires itself (#1472).
         """
         if binding.value_formula:
             from obs.core.formula import apply_formula
@@ -839,6 +840,7 @@ class WebhookAdapter(AdapterBase):
                 quality="good",
                 source_adapter=self.adapter_type,
                 binding_id=binding.id,
+                origin=origin,
             )
         )
 
@@ -883,7 +885,7 @@ class WebhookAdapter(AdapterBase):
         except ValueError as exc:
             logger.warning("WEBHOOK: binding %s has an unusable auto-reset value — %s", binding.id, exc)
             return
-        await self._emit(binding, value)
+        await self._emit(binding, value, EventOrigin(kind=ORIGIN_LOCAL))
         # The reset is a value placed on the bus like the trigger, so it counts.
         self._stats.setdefault(str(binding.id), BindingStats()).publish_count += 1
         logger.debug("WEBHOOK: auto-reset dp=%s value=%r (binding %s)", binding.datapoint_id, value, binding.id)

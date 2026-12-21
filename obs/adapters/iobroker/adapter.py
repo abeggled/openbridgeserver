@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from obs.adapters.base import AdapterBase, AdapterDelegationCapability
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_IOBROKER_STATE, DataValueEvent, EventOrigin
 from obs.core.json import json_dumps, jsonable
 from obs.core.transformation import apply_source_type, apply_value_map
 
@@ -797,6 +797,7 @@ class IoBrokerAdapter(AdapterBase):
                 quality="good",
                 source_adapter=self.adapter_type,
                 binding_id=binding.id,
+                origin=EventOrigin(kind=ORIGIN_IOBROKER_STATE, address=bc.state_id),
             )
         )
 

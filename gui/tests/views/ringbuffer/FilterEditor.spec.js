@@ -536,6 +536,34 @@ describe('FilterEditor (#436)', () => {
     expect(payload.filter.value_filter == null).toBe(true)
   })
 
+  it('a source alone is a criterion and is submitted as a trimmed list (#1472)', async () => {
+    const ringbufferApi = makeRingbufferApi()
+    const { wrapper } = await mountEditor({ props: { setId: null }, ringbufferApi, leaveEmpty: true })
+    await wrapper.find('[data-testid="filter-editor-name"]').setValue('Taster')
+    expect(wrapper.find('[data-testid="filter-editor-save-topbar"]').element.disabled).toBe(true)
+    await wrapper.find('[data-testid="filter-editor-sources"]').setValue(' 1.1.42 , ,sensor.temp')
+    expect(wrapper.find('[data-testid="filter-editor-save-topbar"]').element.disabled).toBe(false)
+    await wrapper.find('[data-testid="filter-editor-save-topbar"]').trigger('click')
+    await flushPromises()
+    expect(ringbufferApi.createFilterset.mock.calls[0][0].filter.sources).toEqual(['1.1.42', 'sensor.temp'])
+  })
+
+  it('hydrates saved sources into the source field and keeps them on save (#1472)', async () => {
+    const ringbufferApi = makeRingbufferApi({
+      getFilterset: vi.fn().mockResolvedValue({ data: makeSampleSet({ filter: { ...makeSampleSet().filter, sources: ['1.1.42', 'sensor.temp'] } }) }),
+    })
+    const { wrapper } = await mountEditor({ props: { setId: 'fs-1' }, ringbufferApi })
+    expect(wrapper.find('[data-testid="filter-editor-sources"]').element.value).toBe('1.1.42, sensor.temp')
+    await wrapper.find('[data-testid="filter-editor-save-topbar"]').trigger('click')
+    await flushPromises()
+    expect(ringbufferApi.updateFilterset.mock.calls[0][1].filter.sources).toEqual(['1.1.42', 'sensor.temp'])
+  })
+
+  it('a saved set without sources hydrates an empty source field (#1472)', async () => {
+    const { wrapper } = await mountEditor({ props: { setId: 'fs-1' } })
+    expect(wrapper.find('[data-testid="filter-editor-sources"]').element.value).toBe('')
+  })
+
   it('uses updateFilterset when editing an existing set', async () => {
     const ringbufferApi = makeRingbufferApi({
       getFilterset: vi.fn().mockResolvedValue({ data: makeSampleSet() }),

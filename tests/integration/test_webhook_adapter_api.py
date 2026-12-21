@@ -1179,12 +1179,15 @@ async def test_trigger_and_autoreset_are_recorded_in_the_monitor_as_webhook_entr
         assert reset["source_adapter"] == "WEBHOOK"
         # The reset stands for the configured delay after the trigger, it is not published with it.
         assert _ts_seconds(reset["ts"]) - _ts_seconds(trigger["ts"]) >= 0.15
+        # Concrete source (#1472): the call comes from its slug, the reset from OBS itself — persisted
+        # in the metadata snapshot and exposed as ``source`` on the query entry alike.
+        assert trigger["metadata"]["source"] == trigger["source"] == {"adapter": "WEBHOOK", "kind": "webhook_slug", "address": "monitor-bell"}
+        assert reset["metadata"]["source"] == reset["source"] == {"adapter": "WEBHOOK", "kind": "local"}
 
         # The RingBuffer does not persist the binding id; the entry's metadata snapshot attributes the
         # value to the WEBHOOK binding of this instance, which is the only binding on the DataPoint.
         for recorded_entry in (trigger, reset):
             assert recorded_entry["datapoint_id"] == dp["id"]
-            assert recorded_entry["metadata"]["source"] == {"adapter": "WEBHOOK"}
             assert [(b["adapter_type"], b["adapter_instance_id"], b["direction"]) for b in recorded_entry["metadata"]["bindings"]] == [
                 ("WEBHOOK", instance["id"], "SOURCE")
             ]

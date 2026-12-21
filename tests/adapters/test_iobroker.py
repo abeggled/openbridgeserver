@@ -20,7 +20,7 @@ from obs.adapters.iobroker.adapter import (
     _coerce_iobroker_value,
     _EngineIOQueueFilter,
 )
-from obs.core.event_bus import AdapterStatusEvent, DataValueEvent
+from obs.core.event_bus import ORIGIN_IOBROKER_STATE, AdapterStatusEvent, DataValueEvent, EventOrigin
 from tests.adapters.conftest import make_binding
 
 
@@ -123,6 +123,7 @@ class TestStateChange:
         assert event.value == pytest.approx(21.75)
         assert event.quality == "good"
         assert event.datapoint_id == binding.datapoint_id
+        assert event.origin == EventOrigin(kind=ORIGIN_IOBROKER_STATE, address="0_userdata.0.temp")  # #1472
         assert event.source_adapter == "IOBROKER"
 
     @pytest.mark.asyncio

@@ -57,7 +57,7 @@ from pydantic import BaseModel, ValidationError
 
 from obs.adapters.base import AdapterBase
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_ONEWIRE_SENSOR, DataValueEvent, EventOrigin
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +279,10 @@ class OneWireAdapter(AdapterBase):
         except (ValidationError, TypeError):
             logger.warning("Invalid 1-Wire binding config %s — skipped", binding.id)
             return
+        # The sensor's ROM ID is the concrete source of every value of this loop,
+        # its maintained alias the display name (#1472).
+        rom_id = _normalize_sensor_id(bc.sensor_id)
+        origin = EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address=rom_id, label=self._cfg.aliases.get(rom_id) or None)
 
         while True:
             try:
@@ -309,6 +313,7 @@ class OneWireAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             except asyncio.CancelledError:
@@ -338,6 +343,7 @@ class OneWireAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             await asyncio.sleep(self._cfg.poll_interval)

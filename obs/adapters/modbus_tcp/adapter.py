@@ -42,7 +42,7 @@ from obs.adapters.modbus_base import (
     validate_binding_direction,
 )
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_MODBUS_UNIT, DataValueEvent, EventOrigin, endpoint_address
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +421,8 @@ class ModbusTcpAdapter(AdapterBase):
         except (ValidationError, TypeError):
             logger.warning("Invalid Modbus TCP binding config %s — skipped", binding.id)
             return
+        # The polled endpoint is the concrete source of every value of this loop (#1472).
+        origin = EventOrigin(kind=ORIGIN_MODBUS_UNIT, address=endpoint_address(f"{self._adp_cfg.host}:{self._adp_cfg.port}", bc.unit_id))
 
         # Stagger the initial poll with a random delay (startup_jitter_s adapter option).
         # Only applied on the first load after connect(), not on binding changes.
@@ -487,6 +489,7 @@ class ModbusTcpAdapter(AdapterBase):
                             quality="bad",
                             source_adapter=self.adapter_type,
                             binding_id=binding.id,
+                            origin=origin,
                         ),
                     )
                     await asyncio.sleep(bc.poll_interval)
@@ -512,6 +515,7 @@ class ModbusTcpAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             except asyncio.CancelledError:
@@ -533,6 +537,7 @@ class ModbusTcpAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             await asyncio.sleep(bc.poll_interval)

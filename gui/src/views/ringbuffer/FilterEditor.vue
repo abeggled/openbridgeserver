@@ -159,6 +159,19 @@
       </section>
 
       <section class="flex flex-col gap-1">
+        <label class="text-xs text-slate-500" for="filter-editor-sources">{{ $t('ringbuffer.filterEditor.sourcesLabel') }}</label>
+        <input
+          id="filter-editor-sources"
+          v-model="form.sourcesText"
+          class="input font-mono"
+          data-testid="filter-editor-sources"
+          :placeholder="$t('ringbuffer.filterEditor.sourcesPlaceholder')"
+          @input="markDirty"
+        />
+        <p class="text-xs text-slate-500">{{ $t('ringbuffer.filterEditor.sourcesHint') }}</p>
+      </section>
+
+      <section class="flex flex-col gap-1">
         <label class="text-xs text-slate-500">{{ $t('ringbuffer.filterEditor.fulltextLabel') }}</label>
         <input
           v-model="form.q"
@@ -351,6 +364,7 @@ import KnxDeviceCombobox from '@/components/ui/KnxDeviceCombobox.vue'
 import TagCombobox from '@/components/ui/TagCombobox.vue'
 import AdapterCombobox from '@/components/ui/AdapterCombobox.vue'
 import { isEmptyFilter } from '@/composables/useClientSideMatch'
+import { parseSourceList } from '@/utils/eventSource'
 import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
@@ -401,6 +415,7 @@ function makeEmptyForm() {
     devices: [],
     tags: [],
     adapters: [],
+    sourcesText: '',
     q: '',
     valueDataType: 'number',
     valueOperator: '',
@@ -459,6 +474,7 @@ const filterIsEmpty = computed(() =>
     devices: form.devices,
     tags: form.tags,
     adapters: form.adapters,
+    sources: parseSourceList(form.sourcesText),
     q: form.q,
     value_filter: buildValueFilter(),
   }),
@@ -678,6 +694,7 @@ function buildPayload() {
       devices: [...form.devices],
       tags: [...form.tags],
       adapters: [...form.adapters],
+      sources: parseSourceList(form.sourcesText),
       q: form.q ? form.q.trim() : null,
       value_filter: buildValueFilter(),
     },
@@ -707,6 +724,7 @@ function hydrateForm(payload) {
   form.devices = Array.isArray(flt.devices) ? flt.devices.map((v) => String(v).trim()).filter(Boolean) : []
   form.tags = Array.isArray(flt.tags) ? [...flt.tags] : []
   form.adapters = Array.isArray(flt.adapters) ? [...flt.adapters] : []
+  form.sourcesText = Array.isArray(flt.sources) ? flt.sources.join(', ') : ''
   form.q = flt.q || ''
 
   const vf = flt.value_filter

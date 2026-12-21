@@ -37,7 +37,7 @@ filterable live stream **across all objects**.
 
 The topbar below the toolbar lets you create, edit, and pin **filter sets** as chips —
 each set combines hierarchy nodes, individual objects, KNX devices, tags, adapters,
-full-text search, and optionally a value filter (e.g. "temperature > 25"). Multiple pinned
+sources, full-text search, and optionally a value filter (e.g. "temperature > 25"). Multiple pinned
 sets combine with OR; within one set, criteria combine with AND (except
 hierarchy/object, which combine with OR). Sets can be marked "shared" so other users can
 pin them too. The **time filter** additionally restricts to a time range or a point in
@@ -55,8 +55,32 @@ The **Source** column names the adapter and, where known, the concrete origin of
 value. For KNX this is the individual address of the device that actually sent the
 telegram, plus the device name from the imported ETS project, e.g.
 `KNX · 1.1.42 · Kitchen switch`. The address always stays visible, even when a name was
-found. If OBS sent the value onto the bus itself, the column shows `KNX · local`. This is
-not necessarily the device from the device filter: several devices can send to the same
-group address, the source shows the actual sender. Entries without a known origin — older
-entries and other adapters — show only the adapter. The CSV/TSV export carries the origin
-in the columns `source_kind`, `source_address` and `source_label`.
+found. If OBS sent the value itself, the adapter is followed by `local`, e.g.
+`KNX · local`. This is not necessarily the device from the device filter: several devices can send to the same group address,
+the source shows the actual sender.
+
+The other adapters name as their source:
+
+| Adapter | Source | Example |
+|---|---|---|
+| Modbus TCP | host:port and unit ID | `192.168.1.20:502#1` |
+| Modbus RTU | interface and unit ID | `/dev/ttyUSB0#3` |
+| SNMP | host:port and OID | `192.168.1.30:161#1.3.6.1.2.1.1.3.0` |
+| 1-Wire | ROM ID, plus its maintained alias | `28.4B057F0A1C10 · Flow` |
+| Home Assistant | entity ID | `sensor.living_room_temperature` |
+| ioBroker | state ID | `hm-rpc.0.ABC123.1.STATE` |
+| MQTT | topic the message arrived on | `house/gf/temperature` |
+| Webhook | slug; the automatic reset is `local` | `front-door-bell` |
+| Logic | ID of the logic sheet, plus its name | `3f2a… · Shading south` |
+
+For polling adapters (Modbus, SNMP, 1-Wire) the source is the queried endpoint, not
+necessarily a device that sends actively. With MQTT a subscriber does not know the
+publishing client, so the source is the topic. Entries without a known origin — older
+entries, writes through the API and the time switch — show only the adapter. The CSV/TSV
+export carries the origin in the columns `source_kind`, `source_address` and
+`source_label`.
+
+In a filter set, the field **Source (address/ID)** filters by exactly these addresses,
+e.g. `1.1.42` for every value device 1.1.42 sent. Separate several values with commas;
+they combine with OR. The whole address is compared, ignoring case; an individual address
+may have leading zeros (`01.01.042`).

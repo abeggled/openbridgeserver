@@ -1838,7 +1838,7 @@ class RingBuffer:
             dp_id=dp_id,
             source_adapter=str(event.source_adapter),
             datapoint=dp,
-            source=await describe_event_source(str(event.source_adapter), getattr(event, "origin", None)),
+            source=await resolve_event_source(event),
         )
         await self.record(
             ts=event.ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -1892,6 +1892,7 @@ class RingBuffer:
         metadata_entity_ids_any_of: list[str] | None = None,
         metadata_register_types_any_of: list[str] | None = None,
         metadata_register_addresses_any_of: list[str] | None = None,
+        metadata_source_addresses_any_of: list[str] | None = None,
         datapoint_types: dict[str, str] | None = None,
         from_ts: str | None = None,
         to_ts: str | None = None,
@@ -1921,6 +1922,7 @@ class RingBuffer:
                 metadata_entity_ids_any_of=metadata_entity_ids_any_of,
                 metadata_register_types_any_of=metadata_register_types_any_of,
                 metadata_register_addresses_any_of=metadata_register_addresses_any_of,
+                metadata_source_addresses_any_of=metadata_source_addresses_any_of,
                 from_ts=from_ts,
                 to_ts=to_ts,
                 from_relative_seconds=from_relative_seconds,
@@ -1993,6 +1995,11 @@ class RingBuffer:
                 f" AND EXISTS (SELECT 1 FROM ringbuffer_metadata_bindings rmb WHERE rmb.entry_id = ringbuffer.id AND {' AND '.join(binding_clauses)})"
             )
             params.extend(binding_params)
+
+        normalized_source_addresses = normalize_source_address_filters(metadata_source_addresses_any_of)
+        if normalized_source_addresses:
+            sql += f" AND {source_address_sql('metadata')} IN ({','.join('?' * len(normalized_source_addresses))})"
+            params.extend(normalized_source_addresses)
 
         effective_from = _resolve_time_bound(
             absolute_ts=from_ts,
@@ -2088,6 +2095,7 @@ class RingBuffer:
         metadata_entity_ids_any_of: list[str] | None,
         metadata_register_types_any_of: list[str] | None,
         metadata_register_addresses_any_of: list[str] | None,
+        metadata_source_addresses_any_of: list[str] | None,
         from_ts: str | None,
         to_ts: str | None,
         from_relative_seconds: int | None,
@@ -2172,13 +2180,14 @@ class RingBuffer:
         # Divergenz zu ``segmented=False`` ist damit per Konstruktion ausgeschlossen; die
         # fruehere Discovery-/Vorab-422-Maschinerie entfaellt.
         normalized_metadata_tags = _normalize_string_filters(metadata_tags_any_of)
+        normalized_source_addresses = normalize_source_address_filters(metadata_source_addresses_any_of)
         pushdown_value_filters = _value_filters_pushable(
             list(value_filters or []),
             datapoint_ids=normalized_dps,
             adapters=normalized_adapters,
             names=normalized_names,
             q=q or "",
-            has_metadata=bool(normalized_metadata_tags) or bool(metadata_binding_filters),
+            has_metadata=bool(normalized_metadata_tags) or bool(metadata_binding_filters) or bool(normalized_source_addresses),
             datapoint_types=datapoint_types,
         )
         row_lazy_value_filters = bool(value_filters) and not pushdown_value_filters
@@ -2202,6 +2211,7 @@ class RingBuffer:
                 dp_ids_by_name=normalized_names,
                 metadata_tags_any_of=normalized_metadata_tags,
                 metadata_binding_filters=metadata_binding_filters,
+                metadata_source_addresses_any_of=normalized_source_addresses,
                 limit=fetch_limit,
                 offset=fetch_offset,
                 sort_field=sort_field,
@@ -2774,6 +2784,30 @@ def _normalize_binding_metadata(config: dict[str, Any]) -> dict[str, Any]:
 _SOURCE_DETAIL_KEYS = ("kind", "address", "label")
 
 
+def normalize_source_address_filters(values: list[str] | None) -> list[str]:
+    """Filter values for the concrete source address (#1472), in match form.
+
+    Matching is exact on the stored raw address, case-insensitive. A KNX
+    individual address may be typed with leading zeros (``01.01.042``); it is
+    brought into the stored form first.
+    """
+    from obs.adapters.knx.individual_address import try_normalize_pa
+
+    return _normalize_string_filters([try_normalize_pa(value) or str(value) for value in values or []])
+
+
+def source_address_sql(metadata_column: str) -> str:
+    """SQL for the match form of ``metadata.source.address``; NULL for unreadable metadata (#1472)."""
+    return f"lower(CASE WHEN json_valid({metadata_column}) THEN json_extract({metadata_column}, '$.source.address') END)"
+
+
+def source_address_of(metadata: Any) -> str:
+    """Python counterpart of :func:`source_address_sql` for an already parsed entry."""
+    source = metadata.get("source") if isinstance(metadata, dict) else None
+    address = source.get("address") if isinstance(source, dict) else None
+    return address.lower() if isinstance(address, str) else ""
+
+
 async def _resolve_origin_label(origin: Any) -> str | None:
     """Display name for an origin address, looked up at record time (#1472).
 
@@ -2813,6 +2847,22 @@ async def describe_event_source(source_adapter: str, origin: Any = None) -> dict
     if label:
         source["label"] = label
     return source
+
+
+async def resolve_event_source(event: Any) -> dict[str, Any]:
+    """Source of *event*, resolved once and shared by all its consumers (#1472).
+
+    The ringbuffer and the live push run concurrently for the same event. Each
+    resolving the label on its own could read the ETS catalog before and after
+    a rename and so show two names for one entry. The first consumer starts the
+    resolution and parks it on the event; every later one awaits that same
+    task. Each consumer gets its own copy of the result.
+    """
+    pending = getattr(event, "source_snapshot", None)
+    if pending is None:
+        pending = asyncio.ensure_future(describe_event_source(str(event.source_adapter), getattr(event, "origin", None)))
+        event.source_snapshot = pending
+    return dict(await asyncio.shield(pending))
 
 
 def entry_source(source_adapter: str, metadata: Any) -> dict[str, Any]:

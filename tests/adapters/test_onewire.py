@@ -15,6 +15,7 @@ import pyownet.protocol as owprotocol
 import pytest
 
 from obs.adapters.onewire.adapter import OneWireAdapter, _normalize_sensor_id
+from obs.core.event_bus import ORIGIN_ONEWIRE_SENSOR, EventOrigin
 from tests.adapters.conftest import make_binding
 
 # ---------------------------------------------------------------------------
@@ -435,6 +436,8 @@ class TestPollLoop:
         event = mock_bus.publish.call_args[0][0]
         assert event.value == pytest.approx(21.5)
         assert event.quality == "good"
+        # #1472: the ROM ID is the concrete source; no alias maintained → no label.
+        assert event.origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.AA")
 
     @pytest.mark.asyncio
     async def test_publishes_bad_quality_when_read_raises(self, mock_bus):

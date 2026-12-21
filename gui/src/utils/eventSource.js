@@ -26,6 +26,38 @@ export function eventSource(entry) {
   }
 }
 
+const PA_LIMITS = [15, 15, 255]
+
+/**
+ * Match form of a source filter value — mirrors the backend's
+ * `normalize_source_address_filters`: trimmed, lower-case, and a KNX
+ * individual address typed with leading zeros (`01.01.042`) in its stored form.
+ */
+export function normalizeSourceAddress(value) {
+  const text = String(value ?? '').trim()
+  const parts = text.split('.')
+  const isPa =
+    parts.length === PA_LIMITS.length &&
+    parts.every((part, i) => /^[0-9]+$/.test(part) && Number(part) <= PA_LIMITS[i])
+  return (isPa ? parts.map(Number).join('.') : text).toLowerCase()
+}
+
+/** Comma-separated input → list of source addresses, empty items dropped. */
+export function parseSourceList(text) {
+  return String(text ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+}
+
+/** True when the entry's concrete source address is one of `addresses`. */
+export function sourceMatches(entry, addresses) {
+  const address = eventSource(entry).address
+  if (!address) return false
+  const wanted = addresses.map(normalizeSourceAddress)
+  return wanted.includes(address.toLowerCase())
+}
+
 /**
  * Display parts in order: adapter, then the raw address (or the local marker,
  * as a locale key the caller translates), then the optional name. The raw

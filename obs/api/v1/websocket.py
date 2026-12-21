@@ -448,10 +448,10 @@ class WebSocketManager:
         if not is_ringbuffer_enabled():
             return
 
-        from obs.ringbuffer.ringbuffer import describe_event_source
+        from obs.ringbuffer.ringbuffer import resolve_event_source
 
-        # Same structure as ``source`` of the persisted query entry (#1472).
-        source = await describe_event_source(str(event.source_adapter), getattr(event, "origin", None))
+        # The very snapshot the persisted query entry carries (#1472).
+        source = await resolve_event_source(event)
         base_rb_entry = {
             "ts": ts_str,
             "datapoint_id": dp_id_str,

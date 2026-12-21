@@ -39,7 +39,7 @@ Objekte, sondern ein durchsuchbarer, filterbarer Live-Strom **über alle Objekte
 
 Über die Topleiste unterhalb der Werkzeugleiste lassen sich **Filter-Sets** anlegen,
 bearbeiten und als Chips anheften — jedes Set kombiniert Hierarchie-Knoten, einzelne
-Objekte, KNX-Geräte, Tags, Adapter, Volltextsuche und optional einen Wertfilter (z. B.
+Objekte, KNX-Geräte, Tags, Adapter, Quellen, Volltextsuche und optional einen Wertfilter (z. B.
 „Temperatur > 25"). Mehrere angeheftete Sets werden mit ODER verknüpft; innerhalb eines
 Sets mit UND (außer Hierarchie/Objekt, die sich mit ODER ergänzen). Sets lassen sich als
 „geteilt" markieren, damit andere Benutzer sie ebenfalls anheften können. Der
@@ -59,9 +59,33 @@ Die Spalte **Quelle** nennt den Adapter und, wo bekannt, die konkrete Herkunft d
 einen Werts. Bei KNX ist das die physikalische Adresse des Geräts, das das Telegramm
 tatsächlich gesendet hat, ergänzt um den Gerätenamen aus dem importierten ETS-Projekt,
 z. B. `KNX · 1.1.42 · Taster Küche`. Die Adresse bleibt immer sichtbar, auch wenn ein
-Name gefunden wurde. Hat OBS den Wert selbst auf den Bus gesendet, steht dort
-`KNX · lokal`. Das ist nicht zwingend das Gerät aus dem Gerätefilter: Mehrere Geräte
-können dieselbe Gruppenadresse senden, die Quelle zeigt den tatsächlichen Absender.
-Einträge ohne bekannte Herkunft – ältere Einträge und andere Adapter – zeigen nur den
+Name gefunden wurde. Hat OBS den Wert selbst gesendet, folgt auf den Adapter `lokal`,
+z. B. `KNX · lokal`. Das ist nicht zwingend das Gerät aus dem Gerätefilter: Mehrere Geräte können dieselbe Gruppenadresse
+senden, die Quelle zeigt den tatsächlichen Absender.
+
+Die anderen Adapter nennen als Quelle:
+
+| Adapter | Quelle | Beispiel |
+|---|---|---|
+| Modbus TCP | Host:Port und Unit-ID | `192.168.1.20:502#1` |
+| Modbus RTU | Schnittstelle und Unit-ID | `/dev/ttyUSB0#3` |
+| SNMP | Host:Port und OID | `192.168.1.30:161#1.3.6.1.2.1.1.3.0` |
+| 1-Wire | ROM-ID, dazu der gepflegte Alias | `28.4B057F0A1C10 · Vorlauf` |
+| Home Assistant | Entity-ID | `sensor.wohnzimmer_temperatur` |
+| ioBroker | State-ID | `hm-rpc.0.ABC123.1.STATE` |
+| MQTT | Topic, auf dem die Nachricht ankam | `haus/eg/temperatur` |
+| Webhook | Slug; der automatische Reset ist `lokal` | `haustuer-klingel` |
+| Logik | ID des Logikblatts, dazu sein Name | `3f2a… · Beschattung Süd` |
+
+Bei abfragenden Adaptern (Modbus, SNMP, 1-Wire) ist die Quelle der abgefragte Endpunkt,
+nicht zwingend ein aktiv sendendes Gerät. Bei MQTT ist der veröffentlichende Client einem
+Abonnenten nicht bekannt, deshalb steht dort das Topic. Einträge ohne bekannte Herkunft –
+ältere Einträge, Schreibzugriffe über die API und die Zeitschaltuhr – zeigen nur den
 Adapter. Der CSV/TSV-Export enthält die Herkunft in den Spalten `source_kind`,
 `source_address` und `source_label`.
+
+Im Filter-Set filtert das Feld **Quelle (Adresse/ID)** nach genau diesen Adressen, z. B.
+`1.1.42` für alle Werte, die das Gerät 1.1.42 gesendet hat. Mehrere Werte werden mit
+Komma getrennt und mit ODER verknüpft. Verglichen wird die ganze Adresse ohne
+Gross-/Kleinschreibung; eine physikalische Adresse darf führende Nullen haben
+(`01.01.042`).

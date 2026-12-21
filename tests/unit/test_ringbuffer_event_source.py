@@ -12,7 +12,7 @@ import pytest
 from obs.api.v1.ringbuffer import _CSV_EXPORT_HEADERS, RingBufferEntryOut, RingBufferMultiEntryOut, _entry_to_csv_row
 from obs.api.v1.websocket import WebSocketManager
 from obs.core.event_bus import ORIGIN_KNX_INDIVIDUAL_ADDRESS, ORIGIN_LOCAL, DataValueEvent, EventOrigin
-from obs.ringbuffer.ringbuffer import RingBuffer, describe_event_source, entry_source
+from obs.ringbuffer.ringbuffer import RingBuffer, describe_event_source, entry_source, resolve_event_source
 
 KNX_PA = EventOrigin(kind=ORIGIN_KNX_INDIVIDUAL_ADDRESS, address="1.1.42")
 
@@ -274,3 +274,79 @@ async def test_live_entry_without_metadata_subscription_still_carries_source(mon
     assert "metadata" not in live
     assert live["source"]["address"] == "1.1.42"
     assert live["source"]["label"] == "Taster Küche"
+
+
+# ---------------------------------------------------------------------------
+# One resolution per event, shared by persistence and live push (PR #1589 review)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_source_is_resolved_once_per_event(monkeypatch):
+    db = _DbStub()
+    _use_db(monkeypatch, db)
+    event = _event(KNX_PA)
+
+    first = await resolve_event_source(event)
+    second = await resolve_event_source(event)
+
+    assert first == second == {"adapter": "KNX", "kind": "knx_individual_address", "address": "1.1.42", "label": "Taster Küche"}
+    assert db.device_lookups == [("1.1.42",)]
+    # Every consumer gets its own copy of the shared snapshot.
+    first["label"] = "changed"
+    assert (await resolve_event_source(event))["label"] == "Taster Küche"
+
+
+@pytest.mark.asyncio
+async def test_live_and_history_keep_same_name_during_ets_update(monkeypatch):
+    """Reviewer's reproducer: the ETS name changes while the live push is delayed."""
+    import asyncio
+
+    from obs.core.event_bus import EventBus
+    from obs.db.database import Database
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedSocket(_FakeWebSocket):
+        async def send_json(self, msg):
+            if msg.get("id"):
+                entered.set()
+                await release.wait()
+            await super().send_json(msg)
+
+    db = Database(":memory:")
+    await db.connect()
+    _use_db(monkeypatch, db)
+    monkeypatch.setattr("obs.core.registry.get_registry", lambda: _Registry())
+    monkeypatch.setattr("obs.ringbuffer.ringbuffer.is_ringbuffer_enabled", lambda: True)
+    await db.execute_and_commit(
+        "INSERT INTO knx_devices (id, individual_address, name, imported_at) VALUES (?, ?, ?, ?)",
+        ("device", "1.1.42", "Taster Küche", "2026-12-21T10:00:00Z"),
+    )
+    event = _event(KNX_PA)
+    manager = WebSocketManager()
+    ws = DelayedSocket()
+    conn = await manager.connect(ws)
+    await manager.subscribe(conn, [str(event.datapoint_id)])
+    rb = RingBuffer(storage="memory", max_entries=10)
+    await rb.start()
+    bus = EventBus()
+    bus.subscribe(DataValueEvent, rb.handle_value_event)
+    bus.subscribe(DataValueEvent, manager.handle_value_event)
+    task = asyncio.create_task(bus.publish(event))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        async with asyncio.timeout(1):
+            while not (stored := await rb.query(limit=1)):
+                await asyncio.sleep(0.01)
+        assert stored[0].metadata["source"]["label"] == "Taster Küche"
+        await db.execute_and_commit("UPDATE knx_devices SET name = ? WHERE individual_address = ?", ("Taster Eingang", "1.1.42"))
+        release.set()
+        await asyncio.wait_for(task, 1)
+        live = next(m["entry"]["source"] for m in ws.messages if m.get("action") == "ringbuffer_entry")
+        assert live == stored[0].metadata["source"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await rb.stop()
+        await db.disconnect()
