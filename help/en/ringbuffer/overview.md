@@ -82,5 +82,6 @@ export carries the origin in the columns `source_kind`, `source_address` and
 
 In a filter set, the field **Source (address/ID)** filters by exactly these addresses,
 e.g. `1.1.42` for every value device 1.1.42 sent. Separate several values with commas;
-they combine with OR. The whole address is compared, ignoring case; an individual address
-may have leading zeros (`01.01.042`).
+they combine with OR. The whole address is compared, ignoring case, umlauts included. For a KNX device the individual
+address may have leading zeros (`01.01.042`); for every other source, such as an MQTT topic,
+the input counts as typed.

@@ -2493,6 +2493,7 @@ class RingBuffer:
             conn = await aiosqlite.connect(path)
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA foreign_keys=ON")
+            await register_source_key_function(conn)
             if self._storage in {"disk", "file"}:
                 await conn.execute("PRAGMA journal_mode=WAL")
             self._conn = conn
@@ -2784,28 +2785,67 @@ def _normalize_binding_metadata(config: dict[str, Any]) -> dict[str, Any]:
 _SOURCE_DETAIL_KEYS = ("kind", "address", "label")
 
 
-def normalize_source_address_filters(values: list[str] | None) -> list[str]:
-    """Filter values for the concrete source address (#1472), in match form.
+# Match keys of the source filter (#1472): a KNX individual address is
+# compared in its stored form, every other address as typed. The prefix keeps
+# the two apart, so ``01.01.042`` finds the KNX device 1.1.42 but not an MQTT
+# topic of that name, and stays a literal topic filter for MQTT.
+_SOURCE_KEY_PA = "pa:"
+_SOURCE_KEY_RAW = "raw:"
+SOURCE_KEY_SQL_FUNCTION = "obs_source_key"
 
-    Matching is exact on the stored raw address, case-insensitive. A KNX
-    individual address may be typed with leading zeros (``01.01.042``); it is
-    brought into the stored form first.
+
+def normalize_source_address_filters(values: list[str] | None) -> list[str]:
+    """Filter values for the concrete source address (#1472), as match keys.
+
+    Case-insensitive with Python's Unicode lowercasing, the same rule as the
+    Monitor's live filter. A value that reads as a KNX individual address also
+    yields the key of its stored form, which only KNX sources compare against.
     """
     from obs.adapters.knx.individual_address import try_normalize_pa
 
-    return _normalize_string_filters([try_normalize_pa(value) or str(value) for value in values or []])
+    keys: list[str] = []
+    for value in values or []:
+        token = str(value).strip()
+        if not token:
+            continue
+        pa = try_normalize_pa(token)
+        for key in (_SOURCE_KEY_RAW + token.lower(), _SOURCE_KEY_PA + pa if pa else None):
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def source_match_key(kind: Any, address: Any) -> str | None:
+    """Match key of a stored source; None without an address (#1472).
+
+    Registered as the SQLite function ``obs_source_key``: SQLite's ``lower()``
+    folds ASCII only, so ``KÜCHE`` would not match the live filter's ``küche``.
+    """
+    if not isinstance(address, str) or not address:
+        return None
+    prefix = _SOURCE_KEY_PA if kind == ORIGIN_KNX_INDIVIDUAL_ADDRESS else _SOURCE_KEY_RAW
+    return prefix + address.lower()
+
+
+async def register_source_key_function(conn: Any) -> None:
+    """Make ``obs_source_key`` available on a read connection (#1472)."""
+    await conn.create_function(SOURCE_KEY_SQL_FUNCTION, 2, source_match_key, deterministic=True)
 
 
 def source_address_sql(metadata_column: str) -> str:
-    """SQL for the match form of ``metadata.source.address``; NULL for unreadable metadata (#1472)."""
-    return f"lower(CASE WHEN json_valid({metadata_column}) THEN json_extract({metadata_column}, '$.source.address') END)"
+    """SQL for the match key of ``metadata.source``; NULL for unreadable metadata (#1472)."""
+    valid = f"json_valid({metadata_column})"
+    kind = f"CASE WHEN {valid} THEN json_extract({metadata_column}, '$.source.kind') END"
+    address = f"CASE WHEN {valid} THEN json_extract({metadata_column}, '$.source.address') END"
+    return f"{SOURCE_KEY_SQL_FUNCTION}({kind}, {address})"
 
 
-def source_address_of(metadata: Any) -> str:
+def source_address_of(metadata: Any) -> str | None:
     """Python counterpart of :func:`source_address_sql` for an already parsed entry."""
     source = metadata.get("source") if isinstance(metadata, dict) else None
-    address = source.get("address") if isinstance(source, dict) else None
-    return address.lower() if isinstance(address, str) else ""
+    if not isinstance(source, dict):
+        return None
+    return source_match_key(source.get("kind"), source.get("address"))
 
 
 async def _resolve_origin_label(origin: Any) -> str | None:

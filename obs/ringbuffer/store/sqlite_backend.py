@@ -59,6 +59,7 @@ from obs.ringbuffer.ringbuffer import (
     _extract_metadata_binding_index_rows,
     _extract_metadata_tags,
     _is_sqlite_corruption,
+    register_source_key_function,
     source_address_of,
     source_address_sql,
 )
@@ -1668,6 +1669,9 @@ class SqliteSegmentStore(RingBufferStore):
             # Exakt-Integer-Callback nur registrieren, wenn ein Filter einen unsicheren
             # Integer (außerhalb ±2**53) trägt (#951, Codex :332).
             await conn.create_function("obs_num_cmp", 3, _obs_num_cmp_impl, deterministic=True)
+        if query.metadata_source_addresses_any_of:
+            # SQLite's lower() folds ASCII only; the source filter folds Unicode (#1472).
+            await register_source_key_function(conn)
         async with conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
         if regex_target_too_long[0]:

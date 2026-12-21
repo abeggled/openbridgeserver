@@ -26,20 +26,38 @@ export function eventSource(entry) {
   }
 }
 
+/** Kind of an origin given by a KNX individual address (mirrors `ORIGIN_KNX_INDIVIDUAL_ADDRESS`). */
+export const ORIGIN_KNX_INDIVIDUAL_ADDRESS = 'knx_individual_address'
+
 const PA_LIMITS = [15, 15, 255]
 
-/**
- * Match form of a source filter value — mirrors the backend's
- * `normalize_source_address_filters`: trimmed, lower-case, and a KNX
- * individual address typed with leading zeros (`01.01.042`) in its stored form.
- */
-export function normalizeSourceAddress(value) {
-  const text = String(value ?? '').trim()
-  const parts = text.split('.')
+/** A KNX individual address in its stored form (`01.01.042` → `1.1.42`), else null. */
+export function normalizeIndividualAddress(value) {
+  const parts = String(value ?? '').trim().split('.')
   const isPa =
     parts.length === PA_LIMITS.length &&
     parts.every((part, i) => /^[0-9]+$/.test(part) && Number(part) <= PA_LIMITS[i])
-  return (isPa ? parts.map(Number).join('.') : text).toLowerCase()
+  return isPa ? parts.map(Number).join('.') : null
+}
+
+/**
+ * Match keys of one source filter value — mirrors the backend's
+ * `normalize_source_address_filters`: the value as typed, lower-case, and for
+ * a value that reads as a KNX individual address also its stored form, which
+ * only KNX sources compare against.
+ */
+export function sourceFilterKeys(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return []
+  const pa = normalizeIndividualAddress(text)
+  return pa ? [`raw:${text.toLowerCase()}`, `pa:${pa}`] : [`raw:${text.toLowerCase()}`]
+}
+
+/** Match key of an entry's source (backend `source_match_key`), or null without an address. */
+export function sourceMatchKey(entry) {
+  const { kind, address } = eventSource(entry)
+  if (!address) return null
+  return `${kind === ORIGIN_KNX_INDIVIDUAL_ADDRESS ? 'pa' : 'raw'}:${address.toLowerCase()}`
 }
 
 /** Comma-separated input → list of source addresses, empty items dropped. */
@@ -52,10 +70,8 @@ export function parseSourceList(text) {
 
 /** True when the entry's concrete source address is one of `addresses`. */
 export function sourceMatches(entry, addresses) {
-  const address = eventSource(entry).address
-  if (!address) return false
-  const wanted = addresses.map(normalizeSourceAddress)
-  return wanted.includes(address.toLowerCase())
+  const key = sourceMatchKey(entry)
+  return key !== null && addresses.some((address) => sourceFilterKeys(address).includes(key))
 }
 
 /**

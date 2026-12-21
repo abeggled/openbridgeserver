@@ -1,7 +1,8 @@
 """Monitor filter by concrete event source (#1472).
 
 The ``sources`` criterion matches ``metadata.source.address`` exactly and
-case-insensitively, on every read path: the legacy single-file query, the
+case-insensitively (Unicode, as the live filter), and brings a KNX individual
+address into its stored form only for KNX sources, on every read path: the legacy single-file query, the
 segmented store (inline with a time window, capped without one) and the
 Python post-filter of legacy segments.
 """
@@ -15,7 +16,7 @@ from typing import Any
 import pytest
 
 from obs.api.v1 import ringbuffer as rb_api
-from obs.ringbuffer.ringbuffer import RingBuffer, normalize_source_address_filters, source_address_of
+from obs.ringbuffer.ringbuffer import RingBuffer, normalize_source_address_filters, source_address_of, source_match_key
 from obs.ringbuffer.store.interface import StoreEvent, StoreQuery
 from obs.ringbuffer.store.sqlite_backend import SqliteSegmentStore
 
@@ -51,20 +52,41 @@ async def _fill(rb: RingBuffer) -> None:
         )
 
 
-def test_filter_values_are_normalized_to_the_stored_form():
-    assert normalize_source_address_filters(["01.01.042", " Sensor.Temp ", "sensor.temp", "", "1.1.42"]) == ["1.1.42", "sensor.temp"]
+def test_filter_values_become_match_keys():
+    assert normalize_source_address_filters(["01.01.042", " Sensor.Temp ", "sensor.temp", "", "1.1.42", "Haus/KÜCHE"]) == [
+        "raw:01.01.042",
+        "pa:1.1.42",
+        "raw:sensor.temp",
+        "raw:1.1.42",
+        "raw:haus/küche",
+    ]
     assert normalize_source_address_filters(None) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "address", "expected"),
+    [
+        ("knx_individual_address", "1.1.42", "pa:1.1.42"),
+        ("mqtt_topic", "Haus/KÜCHE", "raw:haus/küche"),
+        (None, "Sensor.Temp", "raw:sensor.temp"),
+        ("mqtt_topic", "", None),
+        ("mqtt_topic", None, None),
+    ],
+)
+def test_source_match_key(kind, address, expected):
+    assert source_match_key(kind, address) == expected
 
 
 @pytest.mark.parametrize(
     ("metadata", "expected"),
     [
-        ({"source": {"address": "Sensor.Temp"}}, "sensor.temp"),
-        ({"source": {"kind": "local"}}, ""),
-        ({"source": {"address": 7}}, ""),
-        ({"source": "KNX"}, ""),
-        ({}, ""),
-        (None, ""),
+        ({"source": {"address": "Sensor.Temp"}}, "raw:sensor.temp"),
+        ({"source": {"kind": "knx_individual_address", "address": "1.1.42"}}, "pa:1.1.42"),
+        ({"source": {"kind": "local"}}, None),
+        ({"source": {"address": 7}}, None),
+        ({"source": "KNX"}, None),
+        ({}, None),
+        (None, None),
     ],
 )
 def test_source_address_of(metadata, expected):
@@ -102,6 +124,7 @@ async def test_capped_segment_sql_reads_the_address_from_the_candidate_row(tmp_p
         query = StoreQuery(limit=10, candidate_cap=5, metadata_source_addresses_any_of=["1.1.42"])
         sql, params = store._build_segment_sql(query)
         assert "json_extract(capped.metadata, '$.source.address')" in sql
+        assert "obs_source_key(" in sql
         assert 5 in params
     finally:
         await store.close()
@@ -110,14 +133,16 @@ async def test_capped_segment_sql_reads_the_address_from_the_candidate_row(tmp_p
 @pytest.mark.parametrize(
     ("metadata", "matches"),
     [
-        ({"source": {"address": "1.1.42"}}, True),
-        ({"source": {"address": "1.1.43"}}, False),
+        ({"source": {"kind": "knx_individual_address", "address": "1.1.42"}}, True),
+        ({"source": {"kind": "mqtt_topic", "address": "1.1.42"}}, False),
+        ({"source": {"kind": "mqtt_topic", "address": "01.01.042"}}, True),
+        ({"source": {"kind": "knx_individual_address", "address": "1.1.43"}}, False),
         ({}, False),
     ],
 )
 def test_legacy_segment_post_filter_matches_the_source_address(tmp_path: Path, metadata, matches):
     store = SqliteSegmentStore(tmp_path / "root")
-    query = StoreQuery(metadata_source_addresses_any_of=["1.1.42"])
+    query = StoreQuery(metadata_source_addresses_any_of=normalize_source_address_filters(["01.01.042"]))
 
     assert store._has_metadata_filter(query)
     assert store._legacy_metadata_matches({"metadata": metadata}, query) is matches
@@ -143,10 +168,47 @@ async def test_legacy_segment_store_query_filters_by_source(tmp_path: Path):
                 for i, (dp, adapter, source) in enumerate(_SOURCES)
             ]
         )
-        rows = await store.query(StoreQuery(limit=10, metadata_source_addresses_any_of=["sensor.temp"]))
+        rows = await store.query(StoreQuery(limit=10, metadata_source_addresses_any_of=normalize_source_address_filters(["SENSOR.TEMP"])))
         assert [row["datapoint_id"] for row in rows] == ["dp-ha"]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("segmented", [False, True], ids=["legacy", "segmented"])
+@pytest.mark.parametrize("windowed", [False, True], ids=["capped", "windowed"])
+@pytest.mark.parametrize(
+    ("kind", "address", "typed", "found"),
+    [
+        # SQLite's lower() leaves Ü alone; the filter folds it like Python and JS.
+        ("mqtt_topic", "Haus/KÜCHE/Temperatur", "Haus/KÜCHE/Temperatur", True),
+        ("mqtt_topic", "Haus/KÜCHE/Temperatur", "haus/küche/temperatur", True),
+        # Leading zeros stay for a topic; only a KNX source gets the PA form.
+        ("mqtt_topic", "01.01.042", "01.01.042", True),
+        ("mqtt_topic", "1.1.42", "01.01.042", False),
+        ("knx_individual_address", "1.1.42", "01.01.042", True),
+    ],
+)
+async def test_query_matches_the_displayed_address(tmp_path: Path, segmented, windowed, kind, address, typed, found):
+    rb = RingBuffer(storage="file", disk_path=str(tmp_path / "rb.db"), segmented=segmented)
+    await rb.start()
+    try:
+        await rb.record(
+            ts=_ts(0),
+            datapoint_id="dp-src",
+            topic="dp/dp-src/value",
+            old_value=None,
+            new_value=21,
+            source_adapter="MQTT",
+            quality="good",
+            metadata_version=1,
+            metadata={"source": {"adapter": "MQTT", "kind": kind, "address": address}},
+        )
+        window = {"from_ts": "2025-12-31T00:00:00.000Z"} if windowed else {}
+        rows = await rb.query_v2(metadata_source_addresses_any_of=[typed], **window)
+        assert [row.datapoint_id for row in rows] == (["dp-src"] if found else [])
+    finally:
+        await rb.stop()
 
 
 # ---------------------------------------------------------------------------

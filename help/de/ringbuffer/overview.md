@@ -87,5 +87,6 @@ Adapter. Der CSV/TSV-Export enthält die Herkunft in den Spalten `source_kind`,
 Im Filter-Set filtert das Feld **Quelle (Adresse/ID)** nach genau diesen Adressen, z. B.
 `1.1.42` für alle Werte, die das Gerät 1.1.42 gesendet hat. Mehrere Werte werden mit
 Komma getrennt und mit ODER verknüpft. Verglichen wird die ganze Adresse ohne
-Gross-/Kleinschreibung; eine physikalische Adresse darf führende Nullen haben
-(`01.01.042`).
+Gross-/Kleinschreibung, auch bei Umlauten. Für ein KNX-Gerät darf die physikalische Adresse
+führende Nullen haben (`01.01.042`); bei allen anderen Quellen, etwa einem MQTT-Topic, gilt
+die Eingabe so, wie sie dasteht.
