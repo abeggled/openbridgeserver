@@ -862,6 +862,21 @@ async def test_forget_instance_and_all(service, db):
     assert service.ga_monitoring_for("1/2/3").method is MonitoringMethod.NONE and service._watched_gas == set()
 
 
+async def test_forget_instance_unpins_its_targets(service):
+    """The DB unpins with ON DELETE SET NULL; memory must follow, or the target stays unresolvable."""
+    attach(service, INSTANCE_A)
+    diag_b, _, _ = attach(service, INSTANCE_B)
+    await service.set_monitoring("1.1.5", D(method="pa_check", enabled=True, adapter_instance_id=INSTANCE_A))
+    await service.set_monitoring("1.1.6", D(method="pa_check", enabled=True, adapter_instance_id=INSTANCE_B))
+    await service.set_ga_monitoring("1/2/3", G(method="ga_read", enabled=True, adapter_instance_id=INSTANCE_A))
+    service.forget_instance(INSTANCE_A)
+    assert service.monitoring_for("1.1.5").adapter_instance_id is None
+    assert service.ga_monitoring_for("1/2/3").adapter_instance_id is None
+    assert service.monitoring_for("1.1.6").adapter_instance_id == INSTANCE_B
+    assert service.resolve_instance(PA5, service.monitoring_for("1.1.5")) is diag_b
+    assert service.resolve_instance(GA3, service.ga_monitoring_for("1/2/3")) is diag_b
+
+
 # ---------------------------------------------------------------------------
 # Store
 # ---------------------------------------------------------------------------

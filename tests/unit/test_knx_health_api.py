@@ -91,6 +91,31 @@ async def test_non_admin_events_are_limited_to_authorized_devices(env):
     assert len(everything) == 3
 
 
+async def test_bus_events_stay_admin_only(env):
+    """A bus threshold event names a hotspot source, but carries bus-wide figures and a foreign destination."""
+    for kind in ("bus_repeat_ratio_high", "address_conflict"):
+        await store.insert_event(
+            env.db,
+            DiagnosticEventOut(
+                id=0,
+                ts=T0.isoformat(),
+                kind=kind,
+                severity="warning",
+                individual_address="1.1.1",
+                code=kind,
+                params={"destination": "1.1.9"},
+            ),
+        )
+    events = await api.list_diagnostic_events(instance_id=None, pa=None, group_address=None, kind=None, limit=50, _user=USER, db=env.db)
+    assert [event.kind for event in events] == ["address_conflict"]
+    detail = await api.get_device_health("1.1.1", _user=USER, db=env.db)
+    assert [event.kind for event in detail.events] == ["address_conflict"]
+    admin_events = await api.list_diagnostic_events(instance_id=None, pa=None, group_address=None, kind=None, limit=50, _user=ADMIN, db=env.db)
+    assert [event.kind for event in admin_events] == ["address_conflict", "bus_repeat_ratio_high"]
+    admin_detail = await api.get_device_health("1.1.1", _user=ADMIN, db=env.db)
+    assert [event.kind for event in admin_detail.events] == ["address_conflict", "bus_repeat_ratio_high"]
+
+
 async def test_without_imported_devices_schema(env, monkeypatch):
     async def not_ready(db_):
         return False

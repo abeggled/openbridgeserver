@@ -377,6 +377,7 @@ async def list_events(
     adapter_instance_id: str | None = None,
     individual_addresses: set[str] | None = None,
     include_instance_events: bool = True,
+    include_bus_events: bool = True,
     group_address: str | None = None,
     kind: str | None = None,
     limit: int = 200,
@@ -394,6 +395,9 @@ async def list_events(
             clause = f"({clause} OR (individual_address IS NULL AND group_address IS NULL))"
         where.append(clause)
         params.extend(sorted(individual_addresses))
+    if not include_bus_events:
+        # Bus threshold events name a hotspot source but carry bus-wide figures and a foreign destination.
+        where.append("kind NOT LIKE 'bus\\_%' ESCAPE '\\'")
     if group_address:
         where.append("group_address = ?")
         params.append(group_address)

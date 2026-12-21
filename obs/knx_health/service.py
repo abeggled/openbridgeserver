@@ -516,6 +516,10 @@ class KnxHealthService:
         self._ga_last_seen = {key: value for key, value in self._ga_last_seen.items() if value[1] != instance_id}
         self._ga_instance_last_seen = {key: value for key, value in self._ga_instance_last_seen.items() if key[0] != instance_id}
         self._ga_source_last_seen = {key: value for key, value in self._ga_source_last_seen.items() if key[0] != instance_id}
+        # The database unpins with ON DELETE SET NULL; mirror it so the target falls back to automatic resolution.
+        for target, config in self._monitoring.items():
+            if config.adapter_instance_id == instance_id:
+                self._monitoring[target] = config.model_copy(update={"adapter_instance_id": None})
 
     def forget_all(self) -> None:
         """Factory reset: drop every in-memory state (the tables were emptied by the caller)."""

@@ -1401,20 +1401,48 @@ CREATE INDEX IF NOT EXISTS idx_knx_device_observations_pa ON knx_device_observat
 CREATE TABLE IF NOT EXISTS knx_device_monitoring (
     individual_address   TEXT PRIMARY KEY,
     adapter_instance_id  TEXT REFERENCES adapter_instances(id) ON DELETE SET NULL,
-    method               TEXT NOT NULL DEFAULT 'none' CHECK (method IN ('none', 'pa_check', 'ga_read', 'ga_passive')),
+    method               TEXT NOT NULL DEFAULT 'none' CHECK (method IN ('none', 'pa_check')),
     enabled              INTEGER NOT NULL DEFAULT 0,
     interval_s           INTEGER NOT NULL DEFAULT 3600,
     timeout_s            REAL NOT NULL DEFAULT 3,
     fail_threshold       INTEGER NOT NULL DEFAULT 3,
     recover_threshold    INTEGER NOT NULL DEFAULT 2,
-    group_address        TEXT,
-    passive_window_s     INTEGER,
     stale_after_s        INTEGER,
     updated_at           TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knx_device_check_state (
     individual_address  TEXT PRIMARY KEY,
+    state               TEXT NOT NULL DEFAULT 'unknown',
+    alarm_active        INTEGER NOT NULL DEFAULT 0,
+    last_checked_at     TEXT,
+    last_success_at     TEXT,
+    response_ms         REAL,
+    consecutive_ok      INTEGER NOT NULL DEFAULT 0,
+    consecutive_fail    INTEGER NOT NULL DEFAULT 0,
+    last_method         TEXT,
+    last_error_code     TEXT,
+    last_error_params   TEXT NOT NULL DEFAULT '{}',
+    next_check_at       TEXT,
+    updated_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knx_ga_monitoring (
+    group_address        TEXT PRIMARY KEY,
+    adapter_instance_id  TEXT REFERENCES adapter_instances(id) ON DELETE SET NULL,
+    method               TEXT NOT NULL DEFAULT 'none' CHECK (method IN ('none', 'ga_read', 'ga_passive')),
+    enabled              INTEGER NOT NULL DEFAULT 0,
+    interval_s           INTEGER NOT NULL DEFAULT 3600,
+    timeout_s            REAL NOT NULL DEFAULT 3,
+    fail_threshold       INTEGER NOT NULL DEFAULT 3,
+    recover_threshold    INTEGER NOT NULL DEFAULT 2,
+    passive_window_s     INTEGER,
+    expected_source      TEXT,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knx_ga_check_state (
+    group_address       TEXT PRIMARY KEY,
     state               TEXT NOT NULL DEFAULT 'unknown',
     alarm_active        INTEGER NOT NULL DEFAULT 0,
     last_checked_at     TEXT,
@@ -1475,7 +1503,8 @@ CREATE INDEX IF NOT EXISTS idx_knx_diagnostic_events_pa ON knx_diagnostic_events
 # Group address columns of the KNX health tables (#1474); same trigger rule as V56 (#1296).
 _KNX_HEALTH_GA_COLUMNS = (
     ("knx_device_observations", "last_group_address"),
-    ("knx_device_monitoring", "group_address"),
+    ("knx_ga_monitoring", "group_address"),
+    ("knx_ga_check_state", "group_address"),
     ("knx_diagnostic_events", "group_address"),
 )
 
@@ -1484,66 +1513,15 @@ async def _migration_v57_knx_health(conn: aiosqlite.Connection) -> None:
     """KNX device health and bus diagnostics (#1474).
 
     Live states live in their own tables and never overwrite the imported
-    device model; monitoring is keyed by physical address so it survives a
-    re-import. Group address columns get the internal-notation triggers of V56;
-    NULL (no address) passes them.
+    device model; device monitoring (PA check) is keyed by physical address so
+    it survives a re-import. A group address check tests a function, not a
+    device — any device may answer a read or send on it — so group address
+    monitoring has its own tables keyed by the group address. Group address
+    columns get the internal-notation triggers of V56; NULL (no address) passes
+    them.
     """
     await conn.executescript(_MIGRATION_V57_KNX_HEALTH)
     await _create_internal_ga_triggers(conn, _KNX_HEALTH_GA_COLUMNS)
-
-
-_MIGRATION_V58_KNX_GA_MONITORING = """
-CREATE TABLE IF NOT EXISTS knx_ga_monitoring (
-    group_address        TEXT PRIMARY KEY,
-    adapter_instance_id  TEXT REFERENCES adapter_instances(id) ON DELETE SET NULL,
-    method               TEXT NOT NULL DEFAULT 'none' CHECK (method IN ('none', 'ga_read', 'ga_passive')),
-    enabled              INTEGER NOT NULL DEFAULT 0,
-    interval_s           INTEGER NOT NULL DEFAULT 3600,
-    timeout_s            REAL NOT NULL DEFAULT 3,
-    fail_threshold       INTEGER NOT NULL DEFAULT 3,
-    recover_threshold    INTEGER NOT NULL DEFAULT 2,
-    passive_window_s     INTEGER,
-    expected_source      TEXT,
-    updated_at           TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS knx_ga_check_state (
-    group_address       TEXT PRIMARY KEY,
-    state               TEXT NOT NULL DEFAULT 'unknown',
-    alarm_active        INTEGER NOT NULL DEFAULT 0,
-    last_checked_at     TEXT,
-    last_success_at     TEXT,
-    response_ms         REAL,
-    consecutive_ok      INTEGER NOT NULL DEFAULT 0,
-    consecutive_fail    INTEGER NOT NULL DEFAULT 0,
-    last_method         TEXT,
-    last_error_code     TEXT,
-    last_error_params   TEXT NOT NULL DEFAULT '{}',
-    next_check_at       TEXT,
-    updated_at          TEXT NOT NULL
-);
-"""
-
-_MIGRATION_V58_KNX_DEVICE_MONITORING = """
-CREATE TABLE knx_device_monitoring_v58 (
-    individual_address   TEXT PRIMARY KEY,
-    adapter_instance_id  TEXT REFERENCES adapter_instances(id) ON DELETE SET NULL,
-    method               TEXT NOT NULL DEFAULT 'none' CHECK (method IN ('none', 'pa_check')),
-    enabled              INTEGER NOT NULL DEFAULT 0,
-    interval_s           INTEGER NOT NULL DEFAULT 3600,
-    timeout_s            REAL NOT NULL DEFAULT 3,
-    fail_threshold       INTEGER NOT NULL DEFAULT 3,
-    recover_threshold    INTEGER NOT NULL DEFAULT 2,
-    stale_after_s        INTEGER,
-    updated_at           TEXT NOT NULL
-);
-"""
-
-# Group address columns of the group address monitoring (#1474); same trigger rule as V56 (#1296).
-_KNX_GA_MONITORING_GA_COLUMNS = (
-    ("knx_ga_monitoring", "group_address"),
-    ("knx_ga_check_state", "group_address"),
-)
 
 
 async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tuple[tuple[str, str], ...]) -> None:
@@ -1557,84 +1535,6 @@ async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tupl
                     WHEN NOT {sql_is_internal_ga("NEW." + column)}
                     BEGIN SELECT RAISE(ABORT, '{table}.{column}: Gruppenadresse nicht in interner Schreibweise (#1296)'); END"""
             )
-
-
-async def _migration_v58_knx_ga_monitoring(conn: aiosqlite.Connection) -> None:
-    """Group address monitoring apart from device health (#1474).
-
-    A group address check tests a function, not a device: any device may answer
-    a read or send on it. Device monitoring keeps only the PA check; group
-    address checks get their own tables keyed by the group address.
-    """
-    await conn.executescript(_MIGRATION_V58_KNX_GA_MONITORING)
-    async with conn.execute("PRAGMA table_info(knx_device_monitoring)") as cur:
-        columns = {row[1] for row in await cur.fetchall()}
-    if "group_address" in columns:
-        await _split_v57_device_monitoring(conn)
-    await _create_internal_ga_triggers(conn, _KNX_GA_MONITORING_GA_COLUMNS)
-
-
-async def _split_v57_device_monitoring(conn: aiosqlite.Connection) -> None:
-    """Move V57 group address checks to the group address and drop their device columns.
-
-    A group address check configured on a device moves to the group address; the
-    device becomes its expected sender. Its check series described the group
-    address, so it is not carried over to either side. Rows are copied from
-    Python so that an empty table needs no statement on a foreign-key child.
-    """
-    async with conn.execute("SELECT * FROM knx_device_monitoring") as cur:
-        rows = [dict(zip([d[0] for d in cur.description], row, strict=True)) for row in await cur.fetchall()]
-    ga_rows = [row for row in rows if row["method"] in ("ga_read", "ga_passive")]
-    moved = [row for row in ga_rows if row["group_address"] is not None]
-    if moved:
-        await conn.executemany(
-            """INSERT OR IGNORE INTO knx_ga_monitoring (
-                   group_address, adapter_instance_id, method, enabled, interval_s, timeout_s, fail_threshold,
-                   recover_threshold, passive_window_s, expected_source, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    row["group_address"],
-                    row["adapter_instance_id"],
-                    row["method"],
-                    row["enabled"],
-                    row["interval_s"],
-                    row["timeout_s"],
-                    row["fail_threshold"],
-                    row["recover_threshold"],
-                    row["passive_window_s"],
-                    row["individual_address"],
-                    row["updated_at"],
-                )
-                for row in moved
-            ],
-        )
-    if ga_rows:
-        await conn.executemany("DELETE FROM knx_device_check_state WHERE individual_address = ?", [(row["individual_address"],) for row in ga_rows])
-    await conn.executescript(_MIGRATION_V58_KNX_DEVICE_MONITORING)
-    if rows:
-        await conn.executemany(
-            """INSERT INTO knx_device_monitoring_v58 (
-                   individual_address, adapter_instance_id, method, enabled, interval_s, timeout_s, fail_threshold,
-                   recover_threshold, stale_after_s, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    row["individual_address"],
-                    row["adapter_instance_id"],
-                    "pa_check" if row["method"] == "pa_check" else "none",
-                    row["enabled"] if row["method"] == "pa_check" else 0,
-                    row["interval_s"],
-                    row["timeout_s"],
-                    row["fail_threshold"],
-                    row["recover_threshold"],
-                    row["stale_after_s"],
-                    row["updated_at"],
-                )
-                for row in rows
-            ],
-        )
-    await conn.executescript("DROP TABLE knx_device_monitoring; ALTER TABLE knx_device_monitoring_v58 RENAME TO knx_device_monitoring;")
 
 
 # List of (version, sql_or_callable) tuples — append new migrations here
@@ -1698,7 +1598,6 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (55, _migration_v55_knx_group_address_style),
     (56, _migration_v56_knx_internal_group_addresses),
     (57, _migration_v57_knx_health),
-    (58, _migration_v58_knx_ga_monitoring),
 ]
 
 

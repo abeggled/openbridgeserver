@@ -143,7 +143,13 @@ async def get_device_health(
     if not known and not (_is_admin_principal(principal) and pa in service.observed_addresses()):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"KNX Gerät {pa} nicht gefunden")
     health = _device_health(service, pa, devices.get(pa, ""), known=known)
-    events = await store.list_events(db, individual_addresses={pa}, include_instance_events=False, limit=50)
+    events = await store.list_events(
+        db,
+        individual_addresses={pa},
+        include_instance_events=False,
+        include_bus_events=_is_admin_principal(principal),
+        limit=50,
+    )
     return DeviceHealthDetailOut(**health.model_dump(), events=events)
 
 
@@ -438,7 +444,13 @@ async def list_diagnostic_events(
     visible = set(await _visible_devices(db, principal))
     addresses = visible if addresses is None else addresses & visible
     return await store.list_events(
-        db, adapter_instance_id=instance_id, individual_addresses=addresses, include_instance_events=False, kind=kind, limit=limit
+        db,
+        adapter_instance_id=instance_id,
+        individual_addresses=addresses,
+        include_instance_events=False,
+        include_bus_events=False,
+        kind=kind,
+        limit=limit,
     )
 
 

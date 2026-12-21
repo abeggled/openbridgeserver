@@ -46,7 +46,7 @@ KnxHealthService ── scheduler ── pa_check / ga_read / ga_passive ──�
 Diagnostics never publish a `DataValueEvent`. The monitor (#36) stays value-based; diagnostic
 events live in their own table and view.
 
-## Storage (migrations V57, V58)
+## Storage (migration V57)
 
 | Table | Content | Bound |
 |---|---|---|
@@ -66,10 +66,6 @@ Writes are batched every 30 s. The group address columns (`last_group_address`,
 (#1296); the data invariant (`tests/knx_group_address_invariant.py`) scans them. No raw frame
 is stored. Switching a group address monitoring off (method `none`, disabled) deletes its rows.
 
-V58 split the group address checks off the device: V57 configured them per PA. A V57 row with
-`ga_read`/`ga_passive` moves to `knx_ga_monitoring` with the device as expected sender (the
-first device wins per address); its check series is dropped, because it described the group
-address.
 The JSON config export does not carry monitoring configuration yet.
 
 ## Passive health
