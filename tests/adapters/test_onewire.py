@@ -1152,14 +1152,12 @@ class TestSourceOrigin:
 
     @pytest.mark.parametrize("protocol", [owprotocol, None])
     @pytest.mark.asyncio
-    async def test_path_error_keeps_the_path(self, mock_bus, protocol):
+    async def test_path_error_leaves_the_origin_open(self, mock_bus, protocol):
         adapter = _connected_adapter(mock_bus)
         adapter._owprotocol = protocol
         adapter._proxy.read.side_effect = owprotocol.OwnetError(1, "no such path", "/boiler/address")
 
-        origin = await adapter._source_origin("boiler")
-
-        assert origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler")
+        assert await adapter._source_origin("boiler") is None
 
     @pytest.mark.asyncio
     async def test_connection_error_propagates(self, mock_bus):
@@ -1200,3 +1198,83 @@ class TestSourceOrigin:
         # Resolved once: the third round reads only the value, under the same origin.
         assert (events[2].value, events[2].origin) == (21.6, events[1].origin)
         assert [c.args[0] for c in adapter._proxy.read.call_args_list].count("/boiler/address") == 2
+
+    @staticmethod
+    async def _poll_events(adapter, read, count):
+        """Run the poll loop for ``sensor_id=boiler`` until ``count`` value events were published."""
+        adapter._proxy.read.side_effect = read
+        events = []
+        done = asyncio.Event()
+
+        async def track(ev):
+            if hasattr(ev, "quality"):
+                events.append(ev)
+                if len(events) == count:
+                    done.set()
+
+        adapter._bus.publish.side_effect = track
+        task = asyncio.create_task(adapter._poll_loop(make_binding({"sensor_id": "boiler"})))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return events
+
+    @pytest.mark.asyncio
+    async def test_alias_absent_at_first_poll_resolves_once_present(self, mock_bus):
+        """Review of #1589: owserver knows /boiler/ only while the sensor is on the bus."""
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        rounds = {"n": 0}
+
+        def read(path, timeout=None):
+            if path == "/boiler/address":
+                rounds["n"] += 1
+            if rounds["n"] < 2:
+                raise owprotocol.OwnetError(2, "No such file or directory", path)
+            return {"/boiler/address": b"284B057F0A1C10E3", "/boiler/temperature": b"21.5"}[path]
+
+        events = await self._poll_events(adapter, read, 2)
+
+        assert (events[0].quality, events[0].origin) == ("bad", EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler"))
+        assert (events[1].quality, events[1].value) == ("good", 21.5)
+        assert events[1].origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label="boiler")
+
+    @pytest.mark.asyncio
+    async def test_path_without_address_is_fixed_once_it_reads_a_value(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        values = iter([b"21.5", b"21.6"])
+
+        def read(path, timeout=None):
+            if path == "/boiler/address":
+                raise owprotocol.OwnetError(2, "No such file or directory", path)
+            return next(values)
+
+        events = await self._poll_events(adapter, read, 2)
+
+        path_origin = EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler")
+        assert [(e.quality, e.value, e.origin) for e in events] == [("good", 21.5, path_origin), ("good", 21.6, path_origin)]
+        # Fixed after the first good value: the address is not asked again.
+        assert [c.args[0] for c in adapter._proxy.read.call_args_list].count("/boiler/address") == 1
+
+    @pytest.mark.asyncio
+    async def test_bad_value_without_address_names_the_path(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        adapter._proxy.read.side_effect = owprotocol.OwnetError(2, "No such file or directory", "/boiler/address")
+        published = asyncio.Event()
+
+        async def track(ev):
+            published.set()
+
+        mock_bus.publish.side_effect = track
+        with mock.patch.object(adapter, "_read_property", mock.AsyncMock(return_value=None)):
+            task = asyncio.create_task(adapter._poll_loop(make_binding({"sensor_id": "boiler"})))
+            await asyncio.wait_for(published.wait(), timeout=2.0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        event = mock_bus.publish.call_args[0][0]
+        assert (event.quality, event.origin) == ("bad", EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler"))

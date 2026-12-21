@@ -294,7 +294,7 @@ class OneWireAdapter(AdapterBase):
             return
         # The sensor's ROM ID is the concrete source of every value of this loop,
         # its maintained alias the display name (#1472). For an OWFS alias it is
-        # read from the device once; until then the fallback names the path.
+        # read from the device; until it is fixed, each round names the path.
         origin: EventOrigin | None = None
 
         while True:
@@ -304,6 +304,9 @@ class OneWireAdapter(AdapterBase):
                 value = await self._read_property(bc.sensor_id, bc.property)
                 quality = "good" if value is not None else "bad"
                 if quality == "good":
+                    # The sensor answers, yet its address gave no ROM ID: the
+                    # path stays its source for good.
+                    origin = origin or self._path_origin(bc.sensor_id)
                     if not self.connected:
                         # Recovered after a connection-level failure below.
                         await self._publish_status(
@@ -328,7 +331,7 @@ class OneWireAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
-                        origin=origin,
+                        origin=origin or self._path_origin(bc.sensor_id),
                     ),
                 )
             except asyncio.CancelledError:
@@ -370,11 +373,13 @@ class OneWireAdapter(AdapterBase):
         label = self._cfg.aliases.get(address) or self._cfg.aliases.get(path) or (path if address != path else None)
         return EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address=address, label=label)
 
-    async def _source_origin(self, sensor_id: str) -> EventOrigin:
+    async def _source_origin(self, sensor_id: str) -> EventOrigin | None:
         """Origin of the values of ``sensor_id``; resolves an OWFS alias to its ROM ID (#1472).
 
-        A connection-level failure propagates, so the poll loop retries on its
-        next round. A path without a readable ROM address keeps the path name.
+        A connection-level failure propagates and a per-path error gives None:
+        owserver knows an alias path only while its sensor is on the bus, so
+        the poll loop retries on its next round. An address that is no ROM ID
+        keeps the path name.
         """
         path = _normalize_sensor_id(sensor_id)
         if _ROM_ID_SHAPE_RE.fullmatch(path):
@@ -391,8 +396,8 @@ class OneWireAdapter(AdapterBase):
                 (self._owprotocol.ConnError, self._owprotocol.OwnetTimeout, self._owprotocol.ProtocolError),
             ):
                 raise
-            logger.debug("1-Wire: no ROM address for %s, keeping the path as source", path)
-            return self._path_origin(sensor_id)
+            logger.debug("1-Wire: no ROM address for %s yet, retrying on the next round", path)
+            return None
         return self._path_origin(sensor_id, _dotted_rom_id(raw.decode("utf-8", errors="replace").strip()))
 
     # ------------------------------------------------------------------
