@@ -1508,6 +1508,8 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
         patch("obs.adapters.registry.get_all_instances", return_value={}),
         patch("obs.core.event_bus.get_event_bus", return_value=MagicMock()),
         patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
+        patch("obs.knx_health.service.suspend_knx_health", AsyncMock(side_effect=RuntimeError("knx stop failed"))) as suspend,
+        patch("obs.knx_health.service.resume_knx_health", AsyncMock(side_effect=RuntimeError("knx reload failed"))) as resume,
     ):
         result = await config_api.import_db(file=fake_file, _admin="admin", db=db)
 
@@ -1515,6 +1517,39 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
     assert result["adapters_restarted"] == 0
     logic_manager.stop.assert_awaited_once()
     logic_manager.start.assert_awaited_once()
+    suspend.assert_awaited_once()
+    resume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suspend_fails", [False, True])
+async def test_import_db_failed_restore_restarts_knx_diagnostics(monkeypatch, tmp_path, suspend_fails):
+    """A restore that fails after the KNX diagnostics were suspended starts them
+    again on the reconnected database; a failing restart is logged, the 500 stays."""
+    from fastapi import HTTPException
+
+    settings = MagicMock()
+    settings.database.path = str(tmp_path / "target.sqlite")
+    monkeypatch.setattr("obs.config.get_settings", lambda: settings)
+    db = _DbStub()
+    fake_file = MagicMock()
+    fake_file.read = AsyncMock(return_value=b"SQLite format 3\x00" + b"x" * 1024)
+    suspend = AsyncMock(side_effect=RuntimeError("knx stop failed") if suspend_fails else None)
+
+    with (
+        patch("obs.adapters.registry.stop_all", new_callable=AsyncMock),
+        patch("obs.logic.manager.get_logic_manager", return_value=MagicMock(stop=AsyncMock())),
+        patch("obs.knx_health.service.suspend_knx_health", suspend),
+        patch("obs.knx_health.service.resume_knx_health", AsyncMock(side_effect=RuntimeError("knx restart failed"))) as resume,
+        patch.object(config_api, "AuditLogWriter", MagicMock(return_value=MagicMock(write_contract=AsyncMock()))),
+        pytest.raises(HTTPException) as raised,
+    ):
+        await config_api.import_db(file=fake_file, _admin="admin", db=db)
+
+    assert raised.value.status_code == 500
+    suspend.assert_awaited_once()
+    # Not suspended: nothing to restart.
+    assert resume.await_count == (0 if suspend_fails else 1)
 
 
 # ===========================================================================

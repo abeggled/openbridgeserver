@@ -15,6 +15,7 @@ const routes = [
   { path: '/datapoints/:id',       name: 'DataPointDetail', component: () => import('@/views/DataPointDetailView.vue'), props: true, meta: { helpId: 'datapoints-detail' } },
   { path: '/adapters',             name: 'Adapters',   component: () => import('@/views/AdaptersView.vue'),   meta: { helpId: 'adapters' } },
   { path: '/knx-devices',          name: 'KnxDevices', component: () => import('@/views/KnxDevicesView.vue'), meta: { helpId: 'knxdevices' } },
+  { path: '/knx-diagnostics',      name: 'KnxDiagnostics', component: () => import('@/views/KnxDiagnosticsView.vue'), meta: { helpId: 'knxdiagnostics' } },
   { path: '/history',              name: 'History',    component: () => import('@/views/HistoryView.vue'),    meta: { helpId: 'history' } },
   { path: '/ringbuffer',           name: 'RingBuffer', component: () => import('@/views/RingBufferView.vue'), meta: { helpId: 'ringbuffer' } },
   { path: '/message-archives',     name: 'MessageArchives', component: () => import('@/views/MessageArchivesView.vue'), meta: { helpId: 'messagearchives' } },

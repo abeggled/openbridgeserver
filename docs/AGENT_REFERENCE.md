@@ -374,12 +374,14 @@ Services initialize in this fixed order (reverse-order shutdown):
 6. History plugin
 7. WebSocket Manager
 8. WriteRouter (MQTT `dp/{uuid}/set` → adapters; cross-protocol propagation; re-sends the system
-   DataPoint values to every adapter instance that (re)connects, subscribed before step 9, #1370)
-9. Protocol adapters (`@register` decorator triggers self-registration on import)
-10. Logic Engine
-11. Autobackup Scheduler (`init_autobackup_scheduler` from `obs/api/v1/autobackup.py`)
-12. DB maintenance scheduler (`obs/db/maintenance.py`)
-13. Update check (`init_update_service` from `obs/update/service.py`, issue #1370) — publishes the
+   DataPoint values to every adapter instance that (re)connects, subscribed before step 10, #1370)
+9. KNX health diagnostics (`init_knx_health` from `obs/knx_health/service.py`, #1474) — before the
+   adapters, so every KNX instance installs its cEMI observer when it connects; stopped after them
+10. Protocol adapters (`@register` decorator triggers self-registration on import)
+11. Logic Engine
+12. Autobackup Scheduler (`init_autobackup_scheduler` from `obs/api/v1/autobackup.py`)
+13. DB maintenance scheduler (`obs/db/maintenance.py`)
+14. Update check (`init_update_service` from `obs/update/service.py`, issue #1370) — publishes the
     read-only system DataPoints of `obs/core/system_datapoints.py` (created by the DataPoint
     Registry on every load) and schedules the first GitHub check a random 0–719 minutes later.
     `update_check.enabled: false` in `config.yaml` turns every request to GitHub off; the
