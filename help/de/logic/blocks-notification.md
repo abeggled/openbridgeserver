@@ -4,8 +4,8 @@ title: "Bausteine: Benachrichtigung"
 
 # Bausteine: Benachrichtigung
 
-Bausteine zum Versenden von Benachrichtigungen und zum Schreiben von Meldungen in ein
-Meldungsarchiv.
+Bausteine zum Versenden von Benachrichtigungen, zum Wiederholen eines Alarms bis zur Quittierung
+und zum Schreiben von Meldungen in ein Meldungsarchiv.
 
 ## Benachrichtigung {#logic-block-notify-message}
 
@@ -46,3 +46,49 @@ bei einem nicht auflösbaren Slot wird nichts archiviert und der Fehler angezeig
 
 Der Baustein löst automatisch aus, sobald am **Nachricht**-Eingang ein Wert ankommt oder der
 **Trigger**-Eingang wahr wird.
+
+## Alarm mit Quittierung {#logic-block-alarm-ack}
+
+Meldet einen Alarm im eingestellten Intervall wiederholt, bis er quittiert ist. Wird der
+Eingang **Alarm** wahr, gibt der Baustein sofort die erste Meldung aus: **Melden** löst aus,
+**Text** trägt den Meldungstext. Danach wiederholt er die Meldung alle **Wiederholintervall**
+Minuten, bis der Eingang **Quittierung** von falsch auf wahr wechselt.
+
+Den Ausgang **Melden** auf den Trigger und **Text** auf den Nachricht-Eingang einer
+[Benachrichtigung](#logic-block-notify-message) verbinden. Der Baustein versendet selbst nichts.
+
+| Eingang | Bedeutung |
+|---|---|
+| **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. |
+| **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. |
+| **Nachricht** | Ersetzt den eingestellten Meldungstext, solange er einen Wert hat. |
+| **Intervall (min)** | Ersetzt das eingestellte Wiederholintervall, solange er eine Zahl grösser 0 hat. |
+
+| Ausgang | Bedeutung |
+|---|---|
+| **Melden** | Löst bei jeder Meldung aus. |
+| **Text** | Text der Meldung, nur zusammen mit **Melden**. |
+| **Aktiv** | Wahr, solange der Alarm besteht. |
+| **Unquittiert** | Wahr, solange der Alarm noch nicht quittiert ist. |
+| **Anzahl** | Wie oft dieser Alarm gemeldet wurde, Erstmeldung mitgezählt. |
+| **Quittiert** | Löst einmal aus, wenn ein offener Alarm quittiert wird. |
+
+Einstellungen:
+
+- **Wiederholintervall (Minuten)**: Abstand zwischen zwei Meldungen, mindestens 1 Minute.
+  Verpasste Wiederholungen werden nicht nachgeholt; die nächste folgt ein Intervall nach der letzten.
+- **Maximale Wiederholungen**: Anzahl Wiederholungen nach der Erstmeldung, 0 = unbegrenzt.
+  Danach bleibt der Alarm unquittiert, wird aber nicht mehr gemeldet.
+- **Wenn der Alarm vor der Quittierung endet**: *Alarm bleibt bis zur Quittierung bestehen*
+  meldet weiter, bis jemand quittiert. *Alarm erlischt von selbst* beendet Alarm und
+  Wiederholung, sobald **Alarm** falsch wird.
+- **Meldung bei Quittierung** und **Meldung bei Alarmende**: werden über **Melden**/**Text**
+  ausgegeben, wenn sie nicht leer sind. Fallen Quittierung und Alarmende zusammen, gilt die
+  Quittierungsmeldung.
+
+Wird **Alarm** nach der Quittierung erneut wahr, beginnt ein neuer Alarm mit Erstmeldung.
+Wird er wahr, solange der vorherige Alarm noch unquittiert ist, bleibt es derselbe Alarm.
+
+Der Baustein plant die Wiederholungen selbst und braucht keinen Zeit-Baustein. Ein offener
+Alarm übersteht einen Neustart und ein erneutes Speichern des Logikblatts; dabei wird er nicht
+neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, folgt danach einmal.

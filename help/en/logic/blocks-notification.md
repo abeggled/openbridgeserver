@@ -4,7 +4,8 @@ title: "Blocks: Notification"
 
 # Blocks: Notification
 
-Blocks for sending notifications and for writing messages into a message archive.
+Blocks for sending notifications, for repeating an alarm until it is acknowledged and for
+writing messages into a message archive.
 
 ## Notification {#logic-block-notify-message}
 
@@ -41,3 +42,50 @@ see [JSON Extractor](./blocks-integration#logic-block-json-extractor)); with an 
 
 The block fires automatically as soon as a value arrives on the **Message** input, or the
 **Trigger** input becomes true.
+
+## Alarm with Acknowledgement {#logic-block-alarm-ack}
+
+Reports an alarm again at the set interval until it is acknowledged. When the **Alarm** input
+becomes true, the block sends the first report straight away: **Report** fires and **Text**
+carries the message. After that it repeats the report every **Repeat interval** minutes until
+the **Acknowledge** input changes from false to true.
+
+Connect **Report** to the trigger and **Text** to the message input of a
+[Notification](#logic-block-notify-message). The block itself sends nothing.
+
+| Input | Meaning |
+|---|---|
+| **Alarm** | True = the alarm condition is present. An empty value changes nothing. |
+| **Acknowledge** | Acknowledges on a change from false to true. An object that stays true does not acknowledge a later alarm; it has to become false first. |
+| **Message** | Replaces the configured message text while it has a value. |
+| **Interval (min)** | Replaces the configured repeat interval while it holds a number greater than 0. |
+
+| Output | Meaning |
+|---|---|
+| **Report** | Fires on every report. |
+| **Text** | Text of the report, only together with **Report**. |
+| **Active** | True while the alarm is present. |
+| **Unacknowledged** | True while the alarm has not been acknowledged. |
+| **Count** | How often this alarm was reported, including the first report. |
+| **Acknowledged** | Fires once when an open alarm is acknowledged. |
+
+Settings:
+
+- **Repeat interval (minutes)**: time between two reports, at least 1 minute. Missed repetitions
+  are not caught up; the next one follows one interval after the last.
+- **Maximum repetitions**: number of repetitions after the first report, 0 = unlimited. After
+  that the alarm stays unacknowledged but is no longer reported.
+- **When the alarm ends before it is acknowledged**: *Alarm stays until acknowledged* keeps
+  reporting until someone acknowledges. *Alarm clears by itself* ends the alarm and its
+  repetitions as soon as **Alarm** becomes false.
+- **Message on acknowledgement** and **Message when the alarm ends**: sent through
+  **Report**/**Text** when they are not empty. If the acknowledgement and the end of the alarm
+  happen together, the acknowledgement message is sent.
+
+If **Alarm** becomes true again after the acknowledgement, a new alarm starts with a first
+report. If it becomes true while the previous alarm is still unacknowledged, it stays the same
+alarm.
+
+The block schedules its repetitions itself and needs no timer block. An open alarm survives a
+restart and a new save of the logic sheet without being reported again. A repetition that fell
+due during a restart follows once afterwards.

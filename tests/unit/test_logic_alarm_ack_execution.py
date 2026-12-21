@@ -1,0 +1,360 @@
+"""Manager-level behaviour of the ``alarm_ack`` function block (#1588).
+
+The engine (``obs.logic.alarm_ack``) is tested on its own in
+``tests/unit/test_logic_alarm_ack_engine.py``. These tests drive the block the
+way production does: real Read Objects seeded from the registry, a real
+notification block behind it, runs through ``LogicManager._execute_graph`` and
+the block's own scheduler ``_alarm_ack_loop``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from obs.adapters.message.providers.base import MessageSendResult
+from obs.logic.executor import GraphExecutor
+from obs.logic.manager import LogicManager
+from obs.logic.models import FlowData
+from tests.unit.conftest import edge, node
+
+GRAPH = "alarm-graph"
+ALARM_DP = str(uuid.uuid4())
+ACK_DP = str(uuid.uuid4())
+TICK = {"aa": {"_tick": True}}
+
+
+def _manager(values: dict[str, object]) -> LogicManager:
+    db = AsyncMock()
+    db.fetchall = AsyncMock(return_value=[])
+    registry = MagicMock()
+    registry.get.return_value = SimpleNamespace(data_type="UNKNOWN")
+    registry.get_value.side_effect = lambda dp_id: SimpleNamespace(value=values.get(str(dp_id)), ts=None)
+    return LogicManager(db, AsyncMock(), registry)
+
+
+def _flow(extra_nodes: list[dict] | None = None, extra_edges: list[dict] | None = None, **alarm_data) -> FlowData:
+    return FlowData.model_validate(
+        {
+            "nodes": [
+                node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}),
+                node("rq", "datapoint_read", {"datapoint_id": ACK_DP}),
+                node("aa", "alarm_ack", {"message": "Leckage Keller", "interval_min": 5, **alarm_data}),
+                node(
+                    "notify",
+                    "notify_message",
+                    {"adapter_instance_id": "message-1", "providers": [{"provider": "telegram", "target": "chat"}]},
+                ),
+                *(extra_nodes or []),
+            ],
+            "edges": [
+                edge("ra", "aa", "value", "alarm"),
+                edge("rq", "aa", "value", "ack"),
+                edge("aa", "notify", "notify", "trigger"),
+                edge("aa", "notify", "text", "message"),
+                *(extra_edges or []),
+            ],
+        }
+    )
+
+
+class Sheet:
+    """A manager running one alarm sheet with a fake MESSAGE adapter."""
+
+    def __init__(self, values: dict[str, object], flow: FlowData | None = None, manager: LogicManager | None = None) -> None:
+        self.values = values
+        self.manager = manager or _manager(values)
+        self.flow = flow or _flow()
+        self.manager._graphs[GRAPH] = ("Alarm", True, self.flow)
+        self.adapter = MagicMock(adapter_type="MESSAGE")
+        self.adapter.send_notification = AsyncMock(return_value=[MessageSendResult("telegram", "chat", True)])
+
+    async def run(self, overrides: dict) -> dict:
+        with (
+            patch("obs.adapters.registry.get_instance_by_id", return_value=self.adapter),
+            patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+        ):
+            return await self.manager._execute_graph(GRAPH, "Alarm", self.flow, overrides)
+
+    async def event(self, dp: str, value: object) -> dict:
+        self.values[dp] = value
+        read = "ra" if dp == ALARM_DP else "rq"
+        return await self.run({read: {"value": value, "changed": True}})
+
+    @property
+    def sent(self) -> list[str]:
+        return [call.kwargs["message"] for call in self.adapter.send_notification.await_args_list]
+
+    @property
+    def state(self) -> dict:
+        return self.manager._hysteresis[GRAPH]["aa"]
+
+    def backdate(self, minutes: float) -> None:
+        """Move the last report into the past, as if that much time had gone by."""
+        last = datetime.fromisoformat(self.state["last_notify"]) - timedelta(minutes=minutes)
+        self.state["last_notify"] = last.isoformat()
+        self.state["next_due"] = (last + timedelta(minutes=5)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_alarm_is_reported_repeated_and_stops_after_acknowledgement():
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False})
+    await sheet.event(ALARM_DP, False)
+    assert sheet.sent == []
+
+    out = await sheet.event(ALARM_DP, True)
+    assert sheet.sent == ["Leckage Keller"]
+    assert out["aa"]["unacked"] is True and out["aa"]["count"] == 1
+
+    # A repetition falls due; an unrelated run (no event on this block) does not send it.
+    sheet.backdate(5)
+    await sheet.run({})
+    assert sheet.sent == ["Leckage Keller"]
+    # The block's own scheduler run does.
+    out = await sheet.run(TICK)
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+    assert out["aa"]["count"] == 2
+
+    out = await sheet.event(ACK_DP, True)
+    assert out["aa"]["acked"] is True and out["aa"]["unacked"] is False
+    sheet.backdate(5)
+    await sheet.run(TICK)
+    assert len(sheet.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_held_acknowledgement_object_does_not_swallow_the_next_alarm():
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False})
+    await sheet.event(ALARM_DP, True)
+    await sheet.event(ACK_DP, True)
+    await sheet.event(ALARM_DP, False)
+    # The acknowledgement object still reads true when the next alarm comes.
+    out = await sheet.event(ALARM_DP, True)
+    assert out["aa"]["unacked"] is True
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+
+
+@pytest.mark.asyncio
+async def test_ack_and_end_messages_go_out_through_the_same_notification():
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(ack_message="Quittiert", end_message="Wieder trocken"))
+    await sheet.event(ALARM_DP, True)
+    await sheet.event(ACK_DP, True)
+    await sheet.event(ALARM_DP, False)
+    assert sheet.sent == ["Leckage Keller", "Quittiert", "Wieder trocken"]
+
+
+@pytest.mark.asyncio
+async def test_a_save_does_not_send_a_new_first_report():
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False})
+    await sheet.event(ALARM_DP, True)
+    assert sheet.sent == ["Leckage Keller"]
+
+    # Save: invalidate + reload + initialization pass, with the alarm still standing.
+    sheet.manager._db.fetchall = AsyncMock(
+        return_value=[{"id": GRAPH, "name": "Alarm", "enabled": 1, "flow_data": sheet.flow.model_dump_json(), "node_state": "{}"}]
+    )
+    with patch.object(LogicManager, "_start_cron_tasks"):
+        await sheet.manager.reinitialize_graph(GRAPH)
+    await sheet.run({"ra": {"value": True, "changed": True}})
+    assert sheet.sent == ["Leckage Keller"]
+    assert sheet.state["unacked"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_open_alarm_survives_a_restart_without_a_new_first_report():
+    first = Sheet({ALARM_DP: True, ACK_DP: False})
+    await first.event(ALARM_DP, True)
+    persisted = dict(first.state)
+
+    # A new manager after the restart, its node state restored from the database.
+    restarted = Sheet({ALARM_DP: True, ACK_DP: False})
+    restarted.manager._hysteresis[GRAPH] = {"aa": persisted}
+    await restarted.run({"ra": {"value": True, "changed": True}})
+    assert restarted.sent == []
+    # A repetition that fell due during the downtime goes out once, without catching up.
+    restarted.backdate(30)
+    await restarted.run(TICK)
+    await restarted.run(TICK)
+    assert restarted.sent == ["Leckage Keller"]
+
+
+@pytest.mark.asyncio
+async def test_a_save_publishes_nothing_derived_from_a_throwaway_state():
+    """The initialization pass runs on a state copy: a write behind the block would
+    publish an alarm that the real state never had, and again on the next run."""
+    target = str(uuid.uuid4())
+    flow = _flow([node("w", "datapoint_write", {"datapoint_id": target})], [edge("aa", "w", "active", "value")])
+    sheet = Sheet({ALARM_DP: True, ACK_DP: False}, flow)
+    await sheet.manager.initialize_graph(GRAPH)
+    assert sheet.sent == []
+    assert sheet.manager._event_bus.publish.await_count == 0
+    assert "aa" not in sheet.manager._hysteresis.get(GRAPH, {})
+
+
+def test_event_outputs_between_reports_are_no_failed_producer():
+    """A Change Filter downstream must not see the absent event outputs as an error."""
+    flow = FlowData.model_validate(
+        {
+            "nodes": [
+                node("aa", "alarm_ack", {}),
+                node("cf", "change_filter", {}),
+                node("not", "not", {}),
+            ],
+            "edges": [edge("aa", "not", "notify", "in1"), edge("not", "cf", "out", "in")],
+        }
+    )
+    outputs = GraphExecutor(flow, {}).execute({"aa": {"alarm": False}})
+    assert "__error__" not in outputs["not"]
+
+
+# ── Scheduler ────────────────────────────────────────────────────────────────
+
+
+def _sleeps(limit: int) -> tuple[list[float], object]:
+    """Patch asyncio.sleep in the manager to record the waits and stop after ``limit``."""
+    waits: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) >= limit:
+            raise asyncio.CancelledError
+
+    return waits, fake_sleep
+
+
+async def _loop(manager: LogicManager, limit: int) -> list[float]:
+    waits, fake_sleep = _sleeps(limit)
+    with patch("obs.logic.manager.asyncio.sleep", fake_sleep), pytest.raises(asyncio.CancelledError):
+        await manager._alarm_ack_loop(GRAPH, "aa")
+    return waits
+
+
+@pytest.mark.asyncio
+async def test_loop_idles_without_an_open_alarm():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", True, _flow())
+    manager._execute_graph = AsyncMock()
+    waits = await _loop(manager, 2)
+    assert waits == [30.0, 30.0]
+    manager._execute_graph.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_loop_sleeps_until_the_planned_repetition():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", True, _flow())
+    manager._hysteresis[GRAPH] = {"aa": {"next_due": (datetime.now(UTC) + timedelta(seconds=12)).isoformat()}}
+    manager._execute_graph = AsyncMock()
+    waits = await _loop(manager, 1)
+    assert 10 < waits[0] <= 12
+
+
+@pytest.mark.asyncio
+async def test_loop_runs_the_due_repetition_with_its_tick():
+    manager = _manager({})
+    flow = _flow()
+    manager._graphs[GRAPH] = ("Alarm", True, flow)
+    due = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    manager._hysteresis[GRAPH] = {"aa": {"next_due": due}}
+
+    async def take(graph_id, name, flow_, overrides):
+        manager._hysteresis[GRAPH]["aa"]["next_due"] = None
+        return {}
+
+    manager._execute_graph = AsyncMock(side_effect=take)
+    waits = await _loop(manager, 1)
+    manager._execute_graph.assert_awaited_once_with(GRAPH, "Alarm", flow, TICK)
+    assert waits == [30.0]
+
+
+@pytest.mark.asyncio
+async def test_loop_backs_off_when_the_run_did_not_take_the_repetition():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", True, _flow())
+    manager._hysteresis[GRAPH] = {"aa": {"next_due": (datetime.now(UTC) - timedelta(seconds=1)).isoformat()}}
+    manager._execute_graph = AsyncMock(return_value={})
+    waits = await _loop(manager, 2)
+    assert manager._execute_graph.await_count == 2
+    assert waits == [30.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_loop_waits_while_the_sheet_is_disabled():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", False, _flow())
+    manager._hysteresis[GRAPH] = {"aa": {"next_due": (datetime.now(UTC) - timedelta(seconds=1)).isoformat()}}
+    manager._execute_graph = AsyncMock()
+    waits = await _loop(manager, 1)
+    assert waits == [30.0]
+    manager._execute_graph.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_loop_backs_off_after_an_error():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", True, _flow())
+    manager._hysteresis[GRAPH] = {"aa": {"next_due": (datetime.now(UTC) - timedelta(seconds=1)).isoformat()}}
+    manager._execute_graph = AsyncMock(side_effect=RuntimeError("boom"))
+    waits = await _loop(manager, 1)
+    assert waits == [60]
+
+
+@pytest.mark.asyncio
+async def test_loop_ignores_a_state_that_is_no_dict():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", True, _flow())
+    manager._hysteresis[GRAPH] = {"aa": "garbage"}
+    manager._execute_graph = AsyncMock()
+    waits = await _loop(manager, 1)
+    assert waits == [30.0]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_is_started_once_per_block():
+    manager = _manager({})
+    manager._graphs[GRAPH] = ("Alarm", True, _flow())
+    started: list[tuple[str, str]] = []
+
+    async def fake_loop(graph_id: str, node_id: str) -> None:
+        started.append((graph_id, node_id))
+        await asyncio.Event().wait()
+
+    manager._alarm_ack_loop = fake_loop
+    manager._start_cron_tasks()
+    manager._start_cron_tasks()  # already running: not started twice
+    await asyncio.sleep(0)
+    assert started == [(GRAPH, "aa")]
+    task = manager._cron_tasks[(GRAPH, "aa")]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_change_filters_no_pulse_placeholder_does_not_end_the_alarm():
+    """Issue #1090 for this block: on a run started by an unrelated event, a Change
+    Filter on another branch reports changed=False because it was not re-evaluated,
+    not because the alarm cleared. That placeholder must not end an auto alarm."""
+    other = str(uuid.uuid4())
+    flow = FlowData.model_validate(
+        {
+            "nodes": [
+                node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}),
+                node("cf", "change_filter"),
+                node("aa", "alarm_ack", {"clear_mode": "auto"}),
+                node("rb", "datapoint_read", {"datapoint_id": other}),
+            ],
+            "edges": [edge("ra", "cf", "value", "in"), edge("cf", "aa", "changed", "alarm")],
+        }
+    )
+    sheet = Sheet({}, flow)
+    await sheet.run({"ra": {"value": 1, "changed": True}})
+    assert sheet.state["active"] is True and sheet.state["alarm_level"] is True
+
+    await sheet.run({"rb": {"value": 9, "changed": True}})
+
+    assert sheet.state["active"] is True and sheet.state["alarm_level"] is True

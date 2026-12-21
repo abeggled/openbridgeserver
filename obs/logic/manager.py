@@ -41,7 +41,7 @@ import httpx
 
 from obs.core.json import jsonable
 from obs.core.url_values import encode_url_value
-from obs.logic import hems_surplus
+from obs.logic import alarm_ack, hems_surplus
 from obs.logic.executor import (
     GraphExecutor,
     NotWholeFloat,
@@ -311,6 +311,7 @@ _INIT_EXCLUDED_NODE_TYPES = frozenset(
         "statistics",
         "avg_multi",
         "sensor_watchdog",
+        "alarm_ack",
         "min_max_tracker",
         "consumption_counter",
         "heating_circuit",
@@ -3077,6 +3078,21 @@ class LogicManager:
                         name,
                         node.id[:8],
                     )
+                elif node.type == "alarm_ack":
+                    key = (graph_id, node.id)
+                    if key in self._cron_tasks and not self._cron_tasks[key].done():
+                        continue  # already running
+                    task = asyncio.create_task(
+                        self._alarm_ack_loop(graph_id, node.id),
+                        name=f"alarm-ack-{graph_id[:8]}-{node.id[:8]}",
+                    )
+                    self._cron_tasks[key] = task
+                    logger.info(
+                        "Alarm acknowledgement scheduled: graph=%s (%s) node=%s",
+                        graph_id[:8],
+                        name,
+                        node.id[:8],
+                    )
                 elif node.type == "hems_surplus":
                     key = (graph_id, node.id)
                     if key in self._cron_tasks and not self._cron_tasks[key].done():
@@ -3204,6 +3220,45 @@ class LogicManager:
                 raise
             except Exception:
                 logger.exception("Sensor watchdog loop error graph=%s node=%s", graph_id[:8], node_id[:8])
+                await asyncio.sleep(60)  # back-off on unexpected errors
+
+    async def _alarm_ack_loop(self, graph_id: str, node_id: str) -> None:
+        """Sends the repetitions of an alarm_ack node until its alarm is acknowledged (#1588).
+
+        The block plans its next repetition in its node state (``next_due``,
+        see ``obs.logic.alarm_ack``); this loop sleeps until then and runs the
+        sheet with the block's ``_tick`` override, the only run in which a
+        repetition is sent. Without an open alarm it only looks again every
+        ``_IDLE_S`` seconds: an alarm starts with an event of its own. The plan
+        is read anew on every wake, so an acknowledgement or a changed interval
+        applies without a reload, and a plan restored after a restart that lies
+        in the past fires once at once, without catching up.
+        """
+        _IDLE_S = 30.0
+        while True:
+            try:
+                state = self._hysteresis.get(graph_id, {}).get(node_id, {})
+                due = alarm_ack.next_due(state) if isinstance(state, dict) else None
+                wait_s = _IDLE_S if due is None else min(_IDLE_S, (due - datetime.now(UTC)).total_seconds())
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                    continue
+                entry = self._graphs.get(graph_id)
+                if entry and entry[1]:  # still exists and enabled
+                    g_name, _, flow = entry
+                    await self._execute_graph(graph_id, g_name, flow, {node_id: {"_tick": True}})
+                    logger.debug("Alarm acknowledgement graph %s (%s) node %s repeated", graph_id[:8], g_name, node_id[:8])
+                    after = self._hysteresis.get(graph_id, {}).get(node_id, {})
+                    if alarm_ack.next_due(after) == due:
+                        # The run did not take the repetition (failed or held back): no busy loop.
+                        await asyncio.sleep(_IDLE_S)
+                else:
+                    await asyncio.sleep(_IDLE_S)
+
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Alarm acknowledgement loop error graph=%s node=%s", graph_id[:8], node_id[:8])
                 await asyncio.sleep(60)  # back-off on unexpected errors
 
     async def _hems_loop(self, graph_id: str, node_id: str) -> None:
@@ -4965,6 +5020,7 @@ class LogicManager:
                 "datapoint_write",
                 "edge_detect",
                 "hems_surplus",
+                "alarm_ack",
             }
         }
         # Keyed on every pulse origin, not just change_filter: the correction
@@ -5907,6 +5963,7 @@ class LogicManager:
                         ("statistics", "value"),
                         ("memory", "in"),
                         ("edge_detect", "in"),
+                        ("alarm_ack", "alarm"),
                         ("min_max_tracker", "value"),
                         ("consumption_counter", "value"),
                         ("heating_circuit", "value"),

@@ -823,6 +823,7 @@ Delay and Pulse remember the level of their trigger, also across a save and a re
 
 | Block | Inputs | Outputs | Description |
 |---|---|---|---|
+| **Alarm with acknowledgement** | Alarm, Acknowledge, Message, Interval (min) | Report, Text, Active, Unacknowledged, Count, Acknowledged | Reports an alarm again at the set interval until it is acknowledged; connect Report/Text to a Notification block. Configuration: message text, repeat interval, maximum repetitions, behaviour when the alarm ends before it is acknowledged, messages on acknowledgement and on alarm end. An open alarm survives a restart and a save. |
 | **Pushover** | Trigger, Message | Sent | Sends a push notification to the phone via [Pushover](https://pushover.net). Configuration: app token, user key, title, priority. |
 | **SMS (seven.io)** | Trigger, Message | Sent | Sends an SMS via [seven.io](https://seven.io). Configuration: API key, recipient, sender. |
 

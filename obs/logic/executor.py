@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
-from obs.logic import hems_surplus
+from obs.logic import alarm_ack, hems_surplus
 from obs.logic.booleans import to_bool
 from obs.logic.graph_analysis import TICK_BOUNDARY_NODE_TYPES, analyze_topology
 from obs.logic.models import FlowData, LogicNode
@@ -408,6 +408,10 @@ class GraphExecutor:
         # must treat it as a normal missing input instead of reporting the
         # producer as broken on every single run.
         retained_boundary_handles = {node.id: {"out"} for node in self.flow.nodes if node.type in ("memory", "edge_detect")}
+        # alarm_ack: its event outputs exist only on the run that sent them (#1588).
+        for node in self.flow.nodes:
+            if node.type == "alarm_ack":
+                retained_boundary_handles[node.id] = set(alarm_ack.TRIGGER_HANDLES)
         # Which hems_surplus handles are levels: only an absent level counts as
         # a failed producer (see the unresolved filter below).
         hems_levels = {node.id: hems_surplus.level_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
@@ -2977,6 +2981,13 @@ class GraphExecutor:
                     result["fault_text"] = f"Keine Daten von {fault_label}"
                     result["fault_trigger"] = True
                 return result
+
+            case "alarm_ack":
+                # State machine in obs/logic/alarm_ack.py (#1588). Repetitions go
+                # out only on the block's own scheduler run ("_tick", set by
+                # LogicManager._alarm_ack_loop), where its notification is fresh.
+                state = self.hysteresis_state.setdefault(node.id, {})
+                return alarm_ack.evaluate(d, inputs, state, _datetime.now(_UTC), tick=bool(inputs.get("_tick")))
 
             case "consumption_counter":
                 state = self.hysteresis_state.setdefault(

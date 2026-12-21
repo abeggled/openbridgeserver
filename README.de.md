@@ -803,6 +803,7 @@ Verzögerung und Impuls merken sich den Pegel ihres Triggers, auch über Speiche
 
 | Block | Eingänge | Ausgänge | Beschreibung |
 |---|---|---|---|
+| **Alarm mit Quittierung** | Alarm, Quittierung, Nachricht, Intervall (min) | Melden, Text, Aktiv, Unquittiert, Anzahl, Quittiert | Meldet einen Alarm im eingestellten Intervall wiederholt, bis er quittiert ist; den Ausgang Melden/Text mit einer Benachrichtigung verbinden. Konfiguration: Meldungstext, Wiederholintervall, maximale Wiederholungen, Verhalten bei Alarmende vor der Quittierung, Meldungen bei Quittierung und Alarmende. Ein offener Alarm übersteht Neustart und Speichern. |
 | **Pushover** | Trigger, Nachricht | Gesendet | Sendet eine Push-Benachrichtigung auf das Handy via [Pushover](https://pushover.net). Konfiguration: App-Token, User-Key, Titel, Priorität. |
 | **SMS (seven.io)** | Trigger, Nachricht | Gesendet | Sendet eine SMS via [seven.io](https://seven.io). Konfiguration: API-Schlüssel, Empfänger, Absender. |
 
