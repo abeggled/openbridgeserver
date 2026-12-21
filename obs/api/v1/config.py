@@ -705,6 +705,7 @@ async def import_db(
     audit_context = build_audit_context(request, _admin)
     db_disconnected = False
     operation_succeeded = False
+    knx_health_suspended = False
 
     # Hochgeladene Datei in temporäre Datei speichern
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
@@ -733,6 +734,15 @@ async def import_db(
         except Exception:
             logger.exception("Logic engine stop before DB restore failed — continuing restore anyway")
 
+        # KNX diagnostics (#1474): its loaded monitoring and check states belong to the replaced DB
+        try:
+            from obs.knx_health.service import suspend_knx_health
+
+            await suspend_knx_health()
+            knx_health_suspended = True
+        except Exception:
+            logger.exception("KNX diagnostics stop before DB restore failed — continuing restore anyway")
+
         # Keep private transactions blocked until the replacement connection
         # and its in-memory registry snapshot are consistent again.
         async with db.exclusive_lifecycle() as lifecycle:
@@ -757,6 +767,15 @@ async def import_db(
             reg = get_registry()
             reg.forget()
             await reg.load_from_db()
+
+        # KNX-Diagnose aus der wiederhergestellten DB aufbauen, bevor die Adapter sie wieder nutzen
+        try:
+            from obs.knx_health.service import resume_knx_health
+
+            knx_health_suspended = False
+            await resume_knx_health()
+        except Exception:
+            logger.exception("KNX diagnostics reload after DB restore failed")
 
         # Logic Engine neu starten
         try:
@@ -802,6 +821,14 @@ async def import_db(
         if db_disconnected:
             await db.connect()
             db_disconnected = False
+        if knx_health_suspended:
+            # The restore failed: the diagnostics run on with the database that is back now.
+            try:
+                from obs.knx_health.service import resume_knx_health
+
+                await resume_knx_health()
+            except Exception:
+                logger.exception("KNX diagnostics restart after failed DB restore failed")
         writer = AuditLogWriter(db, audit_context)
         await writer.write_contract("POST", "/api/v1/config/import/db", resource_id="global", outcome=AuditOutcome.FAILED)
         raise
@@ -1656,6 +1683,20 @@ async def factory_reset(
 
     try:
         for table in ("knx_space_device_links", "knx_co_ga_links", "knx_comm_objects", "knx_devices", "knx_project", "knx_ga_merge_conflicts"):
+            await db.execute_and_commit(f"DELETE FROM {table}")
+        # KNX health (#1474): monitoring, check states and events; the per-instance tables went with the instances.
+        # Forget the in-memory state first: each DELETE awaits, and a service flush in between
+        # must find nothing dirty to write back.
+        from obs.knx_health.service import forget_all_knx_health
+
+        forget_all_knx_health()
+        for table in (
+            "knx_device_monitoring",
+            "knx_device_check_state",
+            "knx_ga_monitoring",
+            "knx_ga_check_state",
+            "knx_diagnostic_events",
+        ):
             await db.execute_and_commit(f"DELETE FROM {table}")
         row = await db.fetchone("SELECT COUNT(*) as n FROM knx_group_addresses")
         result.knx_group_addresses_deleted = row["n"] if row else 0

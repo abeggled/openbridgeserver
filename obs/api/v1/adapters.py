@@ -776,6 +776,10 @@ async def delete_instance(
         )
         await db.execute("DELETE FROM adapter_instances WHERE id=?", (str(instance_id),))
     _HA_IMPORT_LOCKS.pop(str(instance_id), None)
+    # Its KNX diagnostics went with the row (ON DELETE CASCADE, #1474); drop the in-memory copy.
+    from obs.knx_health.service import forget_knx_health_instance
+
+    forget_knx_health_instance(str(instance_id))
 
 
 @router.post(
