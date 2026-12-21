@@ -92,3 +92,36 @@ Wird er wahr, solange der vorherige Alarm noch unquittiert ist, bleibt es dersel
 Der Baustein plant die Wiederholungen selbst und braucht keinen Zeit-Baustein. Ein offener
 Alarm übersteht einen Neustart und ein erneutes Speichern des Logikblatts; dabei wird er nicht
 neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, folgt danach einmal.
+
+### Beispiel: Wassermelder mit Quittierung
+
+**Objekte anlegen.** Neben dem Alarmobjekt (z. B. der Wassermelder, BOOLEAN) braucht es ein
+Quittier-Objekt vom Typ BOOLEAN.
+
+**Logik bauen:**
+
+1. **Objekt lesen** mit dem Alarmobjekt: Ausgang **Wert** → Eingang **Alarm**.
+2. **Objekt lesen** mit dem Quittier-Objekt: Ausgang **Wert** → Eingang **Quittierung**.
+3. **Melden** → **Trigger** und **Text** → **Nachricht** einer
+   [Benachrichtigung](#logic-block-notify-message), dort Adapter und Ziele wählen.
+4. Optional **Unquittiert** oder **Aktiv** über **Objekt schreiben** auf ein Statusobjekt
+   legen, um den Zustand in der Visu anzuzeigen, oder **Quittiert** für eine Rückmeldung nutzen.
+
+**Quittieren.** Der Baustein quittiert nur beim Wechsel von falsch auf wahr. Jede Quelle muss das
+Objekt deshalb auf wahr und danach wieder auf falsch setzen:
+
+- **Visu:** Widget **Taster** auf das Quittier-Objekt, **Sendewert** `true`, **Rückfall**
+  einschalten, **Rückfallwert** `false`, **Verzögerung (ms)** z. B. `1000`. Ein Tippen quittiert,
+  danach steht das Objekt wieder auf falsch. Ein **Schalter** funktioniert auch, schaltet aber
+  bei jedem Tippen um, sodass manchmal zweimal getippt werden muss. Den Zustand zeigt eine
+  **Wertanzeige** auf dem Statusobjekt aus Schritt 4.
+- **KNX-Taster:** in der ETS so parametrieren, dass Drücken `1` und Loslassen `0` sendet. Sendet
+  der Taster nur `1`, quittiert er nur einmal; dann das Objekt nach der Quittierung
+  zurücksetzen: ein **Objekt schreiben** auf das Quittier-Objekt, **Festwert** `false` am
+  Eingang **Wert** und **Quittiert** am Eingang **Trigger**.
+- **MQTT, Home Assistant, ioBroker, API:** zuerst `true`, danach `false` schreiben, z. B. zweimal
+  `POST /api/v1/datapoints/{id}/value`. Über den MQTT-Alias schreiben andere Clients nur, wenn
+  beim Objekt **Externes Schreiben erlauben** gesetzt ist.
+
+Die Quittierung in einer Push-App (z. B. Pushover mit Priorität 2) gelangt nicht zurück zu OBS
+und quittiert den Alarm hier nicht.

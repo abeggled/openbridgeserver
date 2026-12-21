@@ -89,3 +89,35 @@ alarm.
 The block schedules its repetitions itself and needs no timer block. An open alarm survives a
 restart and a new save of the logic sheet without being reported again. A repetition that fell
 due during a restart follows once afterwards.
+
+### Example: water detector with acknowledgement
+
+**Create the objects.** Besides the alarm object (e.g. the water detector, BOOLEAN) you need an
+acknowledgement object of type BOOLEAN.
+
+**Build the logic:**
+
+1. **Read Object** with the alarm object: output **Value** → input **Alarm**.
+2. **Read Object** with the acknowledgement object: output **Value** → input **Acknowledge**.
+3. **Report** → **Trigger** and **Text** → **Message** of a
+   [Notification](#logic-block-notify-message); choose the adapter and targets there.
+4. Optionally write **Unacknowledged** or **Active** to a status object with **Write Object** to
+   show the state in the Visu, or use **Acknowledged** for a confirmation.
+
+**Acknowledging.** The block acknowledges only on a change from false to true. Every source must
+therefore set the object to true and afterwards back to false:
+
+- **Visu:** a **Button group** widget on the acknowledgement object, **Send value** `true`, turn
+  on **Reset**, **Reset value** `false`, **Delay (ms)** e.g. `1000`. One tap acknowledges, and
+  the object is false again afterwards. A **Switch** works too, but it toggles on every tap, so it
+  sometimes needs two taps. A **Value display** on the status object from step 4 shows the state.
+- **KNX push button:** set it in ETS to send `1` on press and `0` on release. A button that only
+  sends `1` acknowledges only once; then reset the object after the acknowledgement: a **Write
+  Object** on the acknowledgement object, a **Constant** `false` on its **Value** input and
+  **Acknowledged** on its **Trigger** input.
+- **MQTT, Home Assistant, ioBroker, API:** write `true` first, then `false`, e.g. two calls to
+  `POST /api/v1/datapoints/{id}/value`. Other clients write through the MQTT alias only if
+  **Allow external write** is set on the object.
+
+Acknowledging in a push app (e.g. Pushover with priority 2) does not reach OBS and does not
+acknowledge the alarm here.
