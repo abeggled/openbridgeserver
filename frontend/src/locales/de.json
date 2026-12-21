@@ -501,7 +501,15 @@
       "dirToHouse": "Nur vom Knoten zum Haus",
       "dirBidir": "Bidirektional (Vorzeichen entscheidet)",
       "dirFromHouse": "Nur vom Haus zum Knoten",
-      "invertSign": "Vorzeichen umkehren"
+      "invertSign": "Vorzeichen umkehren",
+      "titlePlaceholder": "z.B. Energiefluss",
+      "icon": "Icon",
+      "labelPlaceholder": "Bezeichnung (z.B. PV-Anlage)",
+      "emptyLine1": "Keine Energieknoten konfiguriert.",
+      "emptyLine2": "Bitte Widget konfigurieren.",
+      "secondary": "Zweite Wertzeile (optional, z.B. Ladezustand)",
+      "secondaryLabelPlaceholder": "Bezeichnung (z.B. SoC)",
+      "secondaryLine": "{label} {value}"
     },
     "fenster": {
       "title": "Fenster / Türe",

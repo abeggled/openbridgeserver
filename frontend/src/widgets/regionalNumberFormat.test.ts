@@ -6,6 +6,7 @@
  */
 import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { createI18n } from 'vue-i18n'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DataPointValue } from '@/types'
 import { useFormatStore } from '@/stores/format'
@@ -128,6 +129,8 @@ describe('Energiefluss widget (#1073)', () => {
         value: null,
         editorMode: false,
       },
+      // The widget translates its second value line (#1565).
+      global: { plugins: [createI18n({ legacy: false, locale: 'de', messages: { de: {} } })] },
     })
 
     expect(wrapper.find('[data-testid="ef-house-value"]').text()).toContain(expected)
