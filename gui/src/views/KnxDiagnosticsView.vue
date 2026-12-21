@@ -341,13 +341,19 @@ async function loadInstances() {
   }
 }
 
+// Latest request wins: a late response for a previously selected instance, range or
+// refresh must not overwrite what a newer request shows.
+let historyRequest = 0
+let sideDataRequest = 0
+
 async function loadHistory() {
+  const request = ++historyRequest
   if (!selectedId.value) {
     history.value = []
     return
   }
   const { data } = await knxHealthApi.history(selectedId.value, historyMinutes.value)
-  history.value = data.buckets ?? []
+  if (request === historyRequest) history.value = data.buckets ?? []
 }
 
 async function loadGroupAddresses() {
@@ -356,11 +362,13 @@ async function loadGroupAddresses() {
 }
 
 async function loadSideData() {
+  const request = ++sideDataRequest
   const [unknown, eventList] = await Promise.all([
     knxHealthApi.unknownSources(),
     knxHealthApi.events(selectedId.value ? { instance_id: selectedId.value, limit: 100 } : { limit: 100 }),
     loadGroupAddresses(),
   ])
+  if (request !== sideDataRequest) return
   unknownSources.value = unknown.data ?? []
   events.value = eventList.data ?? []
 }

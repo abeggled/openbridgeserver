@@ -159,6 +159,36 @@ describe('KnxDiagnosticsView (#1474)', () => {
     expect(wrapper.find('[data-testid="knx-diag-talkers-frames"]').exists()).toBe(false)
   })
 
+  it('discards a late history response of a previously selected instance', async () => {
+    const wrapper = await mountView()
+    let finish
+    knxHealthApi.history.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ data: { buckets: [] } }) }))
+    await wrapper.find('[data-testid="knx-diag-refresh"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="knx-diag-instance-b"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="knx-bus-trend-empty"]').exists()).toBe(false)
+    finish()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="knx-bus-trend-empty"]').exists()).toBe(false)
+  })
+
+  it('discards a late event list of a previously selected instance', async () => {
+    const wrapper = await mountView()
+    let finish
+    knxHealthApi.events.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ data: [] }) }))
+    await wrapper.find('[data-testid="knx-diag-refresh"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="knx-diag-instance-b"]').trigger('click')
+    await flushPromises()
+    expect(knxHealthApi.events).toHaveBeenLastCalledWith({ instance_id: 'b', limit: 100 })
+    const shown = wrapper.text()
+    expect(shown).toContain('15.15.1')
+    finish()
+    await flushPromises()
+    expect(wrapper.text()).toBe(shown)
+  })
+
   it('copes with an instance without capabilities or distributions', async () => {
     knxHealthApi.instances.mockResolvedValue({
       data: [instance('a', { capabilities: undefined, evidence: {}, summary_5m: summary({ hop_counts: undefined, top_sources_frames: undefined }) })],
