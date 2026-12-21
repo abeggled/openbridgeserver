@@ -189,6 +189,36 @@ describe('KnxDiagnosticsView (#1474)', () => {
     expect(wrapper.text()).toBe(shown)
   })
 
+  it('keeps a late group address list out of the reload after a monitoring change', async () => {
+    const wrapper = await mountView()
+    let finish
+    knxHealthApi.groupAddresses.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ data: [gaHealth()] }) }))
+    await wrapper.find('[data-testid="knx-diag-refresh"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="knx-ga-health-edit"]').trigger('click')
+    await wrapper.find('[data-testid="knx-ga-health-method-select"]').setValue('ga_read')
+    knxHealthApi.groupAddresses.mockResolvedValue({ data: [gaHealth({ monitoring: { ...gaHealth().monitoring, method: 'ga_read' } })] })
+    await wrapper.find('[data-testid="knx-ga-health-form"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="knx-ga-health-method"]').text()).toBe('Aktiv lesen (GroupValueRead)')
+    finish()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="knx-ga-health-method"]').text()).toBe('Aktiv lesen (GroupValueRead)')
+  })
+
+  it('says so when group addresses fall back to three-level notation', async () => {
+    const { knxprojApi } = await import('@/api/client')
+    knxprojApi.listGA.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="ga-style-notice"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="knx-diag-ga-1/2/3"]').text()).toContain('1/2/3')
+  })
+
+  it('shows no style notice when the project style is known', async () => {
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="ga-style-notice"]').exists()).toBe(false)
+  })
+
   it('copes with an instance without capabilities or distributions', async () => {
     knxHealthApi.instances.mockResolvedValue({
       data: [instance('a', { capabilities: undefined, evidence: {}, summary_5m: summary({ hop_counts: undefined, top_sources_frames: undefined }) })],

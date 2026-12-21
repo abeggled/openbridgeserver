@@ -26,6 +26,9 @@
       </button>
     </div>
 
+    <!-- #1296: group addresses below (monitoring, talkers, events) fall back to three-level notation -->
+    <GaStyleNotice />
+
     <template v-if="selected">
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
         <section class="card p-4" data-testid="knx-diag-capabilities">
@@ -223,6 +226,7 @@ import { knxHealthApi } from '@/api/client'
 import KnxBusTrendChart from '@/components/knx/KnxBusTrendChart.vue'
 import KnxGroupAddressHealth from '@/components/knx/KnxGroupAddressHealth.vue'
 import Badge from '@/components/ui/Badge.vue'
+import GaStyleNotice from '@/components/ui/GaStyleNotice.vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
 import { useTz } from '@/composables/useTz'
 import { useKnxProjectStore } from '@/stores/knxProject'
@@ -345,6 +349,7 @@ async function loadInstances() {
 // refresh must not overwrite what a newer request shows.
 let historyRequest = 0
 let sideDataRequest = 0
+let groupAddressRequest = 0
 
 async function loadHistory() {
   const request = ++historyRequest
@@ -357,8 +362,10 @@ async function loadHistory() {
 }
 
 async function loadGroupAddresses() {
+  // Own counter: the reload after a monitoring change runs outside a refresh.
+  const request = ++groupAddressRequest
   const { data } = await knxHealthApi.groupAddresses()
-  groupAddresses.value = data ?? []
+  if (request === groupAddressRequest) groupAddresses.value = data ?? []
 }
 
 async function loadSideData() {
