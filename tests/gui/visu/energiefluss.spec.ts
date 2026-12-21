@@ -12,15 +12,19 @@ import { apiPost, apiPut, apiDelete, apiUploadIcon, apiDeleteIcons, getToken } f
  *      (keyPoints="0;1"), unabhängig vom Vorzeichen
  *   4. Flussrichtung «Nur vom Haus» → keyPoints="1;0" immer
  *   5. Flussrichtung «Bidirektional» → keyPoints hängt vom Vorzeichen ab
+ *   6. Importiertes SVG-Icon wird als <image> gerendert
+ *   7. Zweite Wertzeile (#1565) erscheint auf einer öffentlichen Seite und
+ *      bleibt mit allen Beschriftungen innerhalb der SVG
  */
 
 // ─── Hilfsfunktionen ────────────────────────────────────────────────────────
 
-async function createDataPoint(nameSuffix: string) {
+async function createDataPoint(nameSuffix: string, unit?: string) {
   return await apiPost('/api/v1/datapoints', {
     name: `E2E-EF-${nameSuffix}-${Date.now()}`,
     data_type: 'FLOAT',
     tags: [],
+    ...(unit ? { unit } : {}),
   }) as { id: string }
 }
 
@@ -46,6 +50,10 @@ interface EntityConfig {
   unit: string
   decimals: number
   invert: boolean
+  secondary_dp_id?: string
+  secondary_label?: string
+  secondary_unit?: string
+  secondary_decimals?: number
 }
 
 async function buildPage(
@@ -279,5 +287,88 @@ test('Energiefluss: importiertes SVG-Icon wird als <image> im SVG-Canvas gerende
     await apiDelete(`/api/v1/visu/nodes/${pageId}`)
     await apiDelete(`/api/v1/datapoints/${dp.id}`)
     await apiDeleteIcons([iconName])
+  }
+})
+
+// ─── Test 7: Zweite Wertzeile bleibt innerhalb der SVG (#1565) ──────────────
+
+test('Energiefluss: zweite Wertzeile erscheint und alle Beschriftungen passen in die SVG', async ({ page }) => {
+  const dpNetz = await createDataPoint('netz2')
+  const dpBat = await createDataPoint('batterie2')
+  const dpSoc = await createDataPoint('soc', '%')
+  const dpPv = await createDataPoint('pv2')
+  const dpAuto = await createDataPoint('auto2')
+  const visuNode = await createVisuPage()
+  const pageId = visuNode.id
+  const widgetId = randomUUID()
+
+  // Vier Knoten: oben, rechts, unten, links. Die Batterie liegt rechts, wo die
+  // Beschriftung nur bis zum Rand der 280er-SVG Platz hat.
+  const base = { icon: '⚡', color: '#60a5fa', direction: 'bidirectional' as const, unit: 'W', decimals: 1, invert: false }
+  await buildPage(pageId, widgetId, [
+    { ...base, id: dpNetz.id, label: 'Netz', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
+    // Lange Bezeichnung wie im Review: ihr Überstand bestimmt den Rahmen und
+    // damit den Massstab, der in Chromium ohne geometricPrecision wiederum die
+    // Textbreite verändert.
+    { ...base, id: dpBat.id, label: 'Batterie', secondary_dp_id: dpSoc.id, secondary_label: 'Ladezustand der Hauptbatterie', secondary_decimals: 0 },
+    { ...base, id: dpPv.id, label: 'PV', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
+    { ...base, id: dpAuto.id, label: 'Wallbox', secondary_dp_id: dpSoc.id, secondary_label: 'SoC', secondary_decimals: 0 },
+  ])
+
+  try {
+    await page.goto(`/visu/${pageId}`)
+    await page.waitForLoadState('networkidle')
+
+    const widget = page.locator(`[data-widget-id="${widgetId}"]`)
+    await expect(widget).toBeVisible()
+
+    for (const dp of [dpNetz, dpBat, dpPv, dpAuto]) await pushValue(dp.id, -1200)
+    await pushValue(dpSoc.id, 78)
+
+    // Die Seite ist öffentlich: das Zweitobjekt muss im Seiten-Scope liegen.
+    const secondary = widget.locator('[data-testid="ef-secondary-1"]')
+    await expect(secondary).toHaveText(/^Ladezustand der Hauptbatterie 78\s%$/, { timeout: 3_000 })
+    await expect(widget.locator('[data-testid="ef-secondary-3"]')).toHaveText(/^SoC 78\s%$/)
+    await expect(widget.locator('[data-testid="ef-value-1"]')).toContainText('kW')
+
+    // Jeder Text muss vollständig im sichtbaren Bereich (viewBox) liegen.
+    const outside = () => widget.locator('svg').evaluate((svg: SVGSVGElement) => {
+      const vb = svg.viewBox.baseVal
+      return Array.from(svg.querySelectorAll('text'))
+        .map((t) => ({ text: t.textContent ?? '', b: t.getBBox() }))
+        .filter(({ b }) => b.x < vb.x || b.y < vb.y
+          || b.x + b.width > vb.x + vb.width || b.y + b.height > vb.y + vb.height)
+        .map(({ text, b }) => `${text} [${b.x.toFixed(1)}, ${b.y.toFixed(1)}, ${(b.x + b.width).toFixed(1)}, ${(b.y + b.height).toFixed(1)}] outside [${vb.x}, ${vb.y}, ${vb.x + vb.width}, ${vb.y + vb.height}]`)
+    })
+    await expect.poll(outside, { timeout: 3_000 }).toEqual([])
+
+    // Spät geladene Schrift (Inter mit display=swap): der Text wird breiter,
+    // ohne dass sich ein Wert ändert. Ein breiterer Schriftsatz bildet das
+    // nach; der Rahmen muss trotzdem nachziehen.
+    const before = await widget.locator('svg').getAttribute('viewBox')
+    await page.addStyleTag({
+      content: `[data-widget-id="${widgetId}"] svg text { font-family: monospace; letter-spacing: 1.5px; }`,
+    })
+    await expect.poll(() => widget.locator('svg').getAttribute('viewBox'), { timeout: 3_000 }).not.toBe(before)
+    await expect.poll(outside, { timeout: 3_000 }).toEqual([])
+
+    // Bei unverändertem Wert muss der Rahmen danach stehen bleiben. Ein
+    // pendelnder Rahmen fiele bei einer einzelnen Prüfung nicht auf, wenn sie
+    // gerade in eine breite Phase trifft.
+    const changes = await widget.locator('svg').evaluate(async (svg: SVGSVGElement) => {
+      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+      for (let i = 0; i < 10; i++) await frame()
+      const seen: string[] = []
+      const observer = new MutationObserver(() => seen.push(svg.getAttribute('viewBox') ?? ''))
+      observer.observe(svg, { attributes: true, attributeFilter: ['viewBox'] })
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+      observer.disconnect()
+      return seen
+    })
+    expect(changes).toEqual([])
+    expect(await outside()).toEqual([])
+  } finally {
+    await apiDelete(`/api/v1/visu/nodes/${pageId}`)
+    for (const dp of [dpNetz, dpBat, dpSoc, dpPv, dpAuto]) await apiDelete(`/api/v1/datapoints/${dp.id}`)
   }
 })
