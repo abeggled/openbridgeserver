@@ -124,6 +124,7 @@ _RESERVED_PREFIX_SEGMENTS = frozenset(
         "help",
         "history",
         "knx-devices",
+        "knx-diagnostics",
         "login",
         "logic",
         "logs",

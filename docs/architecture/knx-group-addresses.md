@@ -168,8 +168,9 @@ Four layers, from strongest to weakest:
 4. **GUI template guardrail** (`gui/tests/guardrails/gaDisplay.spec.js`). In every Admin GUI
    template, any read of a group address field fails, in whatever form (member, bracket access,
    method or function call, concatenation, template literal), unless it sits in the arguments of
-   an allowed call: `formatGa(...)`, or the lookups by address `knxGaLabel(...)` and
-   `knxGaContext(...)`, which return a name or a context, not the address. Fields are the API's
+   an allowed call: `formatGa(...)`, or the lookups by address `knxGaLabel(...)`,
+   `knxGaContext(...)` and `knxGaHealth(...)`, which return a name, a context or a health object
+   (#1474), not the address. Fields are the API's
    names `address`, `group_address`, `state_group_address`, `ga_address`, `ga_addresses`,
    `group_addresses`, plus the alias of a `v-for` over such a list (also destructured). Checked are
    text interpolations and every directive except those that never display: `v-on`, `v-model`,
