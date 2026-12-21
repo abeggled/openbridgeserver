@@ -27,6 +27,11 @@ export default defineConfig({
       '/visu': {
         target: 'http://localhost:5174',
         changeOrigin: true,
+        // Forward WebSocket upgrades too: the Visu's own Vite HMR client connects
+        // through /visu/. Unanswered, it hangs in CONNECTING, and Chrome queues
+        // every later socket to this host behind it, so the Visu's data socket
+        // (/api/v1/ws) never opens and values only change on reload (#1592).
+        ws: true,
       },
       '/help': {
         target: 'http://localhost:8080',
