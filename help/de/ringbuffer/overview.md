@@ -85,8 +85,13 @@ Adapter. Der CSV/TSV-Export enthält die Herkunft in den Spalten `source_kind`,
 `source_address` und `source_label`.
 
 Im Filter-Set filtert das Feld **Quelle (Adresse/ID)** nach genau diesen Adressen, z. B.
-`1.1.42` für alle Werte, die das Gerät 1.1.42 gesendet hat. Mehrere Werte werden mit
-Komma getrennt und mit ODER verknüpft. Verglichen wird die ganze Adresse ohne
+`1.1.42` für alle Werte, die das Gerät 1.1.42 gesendet hat. Jede Adresse steht in einem
+eigenen Feld (**+ Quelle** fügt eines hinzu); mehrere Adressen werden mit ODER verknüpft.
+Verglichen wird die ganze Adresse ohne
 Gross-/Kleinschreibung, auch bei Umlauten. Für ein KNX-Gerät darf die physikalische Adresse
 führende Nullen haben (`01.01.042`); bei allen anderen Quellen, etwa einem MQTT-Topic, gilt
-die Eingabe so, wie sie dasteht.
+die Eingabe so, wie sie dasteht, auch mit Komma oder Leerzeichen am Rand.
+
+Bei einem 1-Wire-Sensor, den OWFS unter einem Alias anbietet (z. B. `/boiler/`), ist die
+Quelle trotzdem die ROM-ID des Sensors; der OWFS-Alias erscheint als Name, solange in OBS
+kein Alias gepflegt ist.

@@ -4,7 +4,7 @@ import {
   eventSource,
   eventSourceParts,
   normalizeIndividualAddress,
-  parseSourceList,
+  cleanSourceList,
   sourceFilterKeys,
   sourceMatchKey,
   sourceMatches,
@@ -76,7 +76,8 @@ describe('source filter helpers (#1472)', () => {
   })
 
   it('keys a filter value as typed, plus its PA form when it reads as one', () => {
-    expect(sourceFilterKeys(' 01.01.042 ')).toEqual(['raw:01.01.042', 'pa:1.1.42'])
+    // Surrounding spaces stay in the raw key; only the PA reading ignores them.
+    expect(sourceFilterKeys(' 01.01.042 ')).toEqual(['raw: 01.01.042 ', 'pa:1.1.42'])
     expect(sourceFilterKeys('Haus/KÜCHE')).toEqual(['raw:haus/küche'])
     expect(sourceFilterKeys('  ')).toEqual([])
     expect(sourceFilterKeys(undefined)).toEqual([])
@@ -88,9 +89,9 @@ describe('source filter helpers (#1472)', () => {
     expect(sourceMatchKey({ source_adapter: 'MQTT' })).toBeNull()
   })
 
-  it('splits comma-separated input and drops empty items', () => {
-    expect(parseSourceList(' 1.1.42 , ,sensor.temp,')).toEqual(['1.1.42', 'sensor.temp'])
-    expect(parseSourceList(undefined)).toEqual([])
+  it('keeps each source as typed and drops blank or non-text items', () => {
+    expect(cleanSourceList(['1.1.42', 'site/a,b', '  ', '', 'site/a ', null])).toEqual(['1.1.42', 'site/a,b', 'site/a '])
+    expect(cleanSourceList(undefined)).toEqual([])
   })
 
   it('matches only an entry with a concrete address', () => {
@@ -103,6 +104,14 @@ describe('source filter helpers (#1472)', () => {
     const entry = { source: { adapter: 'MQTT', kind: 'mqtt_topic', address: 'Haus/KÜCHE/Temperatur' } }
     expect(sourceMatches(entry, ['Haus/KÜCHE/Temperatur'])).toBe(true)
     expect(sourceMatches(entry, ['haus/küche/temperatur'])).toBe(true)
+  })
+
+  it('tells a topic with a trailing space apart from the one without', () => {
+    const spaced = { source: { adapter: 'MQTT', kind: 'mqtt_topic', address: 'site/a ' } }
+    const plain = { source: { adapter: 'MQTT', kind: 'mqtt_topic', address: 'site/a' } }
+    expect(sourceMatches(spaced, ['site/a '])).toBe(true)
+    expect(sourceMatches(plain, ['site/a '])).toBe(false)
+    expect(sourceMatches(spaced, ['site/a'])).toBe(false)
   })
 
   it('applies the PA form only to KNX sources, keeping leading zeros for others', () => {

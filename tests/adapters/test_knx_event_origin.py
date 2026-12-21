@@ -37,6 +37,14 @@ from tests.adapters.conftest import make_binding
         ("1.-1.2", None),
         ("١.1.1", None),
         ("1/2/3", None),
+        # Leading zeros do not count against a part's length (#1472) ...
+        ("0000000000000001.000.0000000255", "1.0.255"),
+        ("00.00.000", "0.0.0"),
+        # ... but an over-long part is rejected by its length, before int()
+        # would raise past Python's 4300-digit limit.
+        ("9" * 4301 + ".1.2", None),
+        ("100.1.2", None),
+        ("1.1.1000", None),
     ],
 )
 def test_try_normalize_pa(value, expected):

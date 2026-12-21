@@ -966,7 +966,8 @@ async def _query_v2_entries(
     metadata_entity_ids = [value.strip() for value in (metadata_filter.entity_ids_any_of if metadata_filter else []) if value.strip()]
     metadata_register_types = [value.strip() for value in (metadata_filter.register_types_any_of if metadata_filter else []) if value.strip()]
     metadata_register_addresses = [value.strip() for value in (metadata_filter.register_addresses_any_of if metadata_filter else []) if value.strip()]
-    metadata_source_addresses = [value.strip() for value in (metadata_filter.source_addresses_any_of if metadata_filter else []) if value.strip()]
+    # Source addresses are kept as typed: an MQTT topic may begin or end with a space (#1472).
+    metadata_source_addresses = [value for value in (metadata_filter.source_addresses_any_of if metadata_filter else []) if value.strip()]
 
     if body.filters.adapters and not adapters:
         raise HTTPException(

@@ -89,6 +89,19 @@ def _normalize_sensor_id(sensor_id: str) -> str:
     return f"{m.group(1)}.{m.group(2)}" if m else sensor_id
 
 
+def _dotted_rom_id(address: str) -> str | None:
+    """The dotted ROM ID (``28.4B057F0A1C10``) of an OWFS "address" value, else None.
+
+    owserver reports the raw 16-hex code (family + serial + crc8) or, in some
+    builds, the dotted family.serial shape.
+    """
+    if _ROM_ID_SHAPE_RE.fullmatch(address):
+        return address
+    if _RAW_ADDRESS_RE.fullmatch(address):
+        return f"{address[:2]}.{address[2:14]}"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Config schemas
 # ---------------------------------------------------------------------------
@@ -280,12 +293,14 @@ class OneWireAdapter(AdapterBase):
             logger.warning("Invalid 1-Wire binding config %s — skipped", binding.id)
             return
         # The sensor's ROM ID is the concrete source of every value of this loop,
-        # its maintained alias the display name (#1472).
-        rom_id = _normalize_sensor_id(bc.sensor_id)
-        origin = EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address=rom_id, label=self._cfg.aliases.get(rom_id) or None)
+        # its maintained alias the display name (#1472). For an OWFS alias it is
+        # read from the device once; until then the fallback names the path.
+        origin: EventOrigin | None = None
 
         while True:
             try:
+                if origin is None:
+                    origin = await self._source_origin(bc.sensor_id)
                 value = await self._read_property(bc.sensor_id, bc.property)
                 quality = "good" if value is not None else "bad"
                 if quality == "good":
@@ -343,10 +358,42 @@ class OneWireAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
-                        origin=origin,
+                        origin=origin or self._path_origin(bc.sensor_id),
                     ),
                 )
             await asyncio.sleep(self._cfg.poll_interval)
+
+    def _path_origin(self, sensor_id: str, rom_id: str | None = None) -> EventOrigin:
+        """Origin of a sensor: its ROM ID as address, the maintained alias as label."""
+        path = _normalize_sensor_id(sensor_id)
+        address = rom_id or path
+        label = self._cfg.aliases.get(address) or self._cfg.aliases.get(path) or (path if address != path else None)
+        return EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address=address, label=label)
+
+    async def _source_origin(self, sensor_id: str) -> EventOrigin:
+        """Origin of the values of ``sensor_id``; resolves an OWFS alias to its ROM ID (#1472).
+
+        A connection-level failure propagates, so the poll loop retries on its
+        next round. A path without a readable ROM address keeps the path name.
+        """
+        path = _normalize_sensor_id(sensor_id)
+        if _ROM_ID_SHAPE_RE.fullmatch(path):
+            return self._path_origin(sensor_id)
+        try:
+            async with self._owlock:
+                raw = await asyncio.get_event_loop().run_in_executor(
+                    self._executor,
+                    lambda: self._proxy.read(f"/{path}/address", timeout=self._cfg.request_timeout),
+                )
+        except Exception as exc:
+            if self._owprotocol is not None and isinstance(
+                exc,
+                (self._owprotocol.ConnError, self._owprotocol.OwnetTimeout, self._owprotocol.ProtocolError),
+            ):
+                raise
+            logger.debug("1-Wire: no ROM address for %s, keeping the path as source", path)
+            return self._path_origin(sensor_id)
+        return self._path_origin(sensor_id, _dotted_rom_id(raw.decode("utf-8", errors="replace").strip()))
 
     # ------------------------------------------------------------------
     # Read / Write

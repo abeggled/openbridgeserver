@@ -25,7 +25,12 @@ def try_normalize_pa(value: Any) -> str | None:
     parts = str(value).strip().split(".")
     if len(parts) != len(_PART_LIMITS) or not all(part.isdigit() and part.isascii() for part in parts):
         return None
-    numbers = [int(part) for part in parts]
+    # Leading zeros go first, so an over-long part is rejected by its length
+    # before int() could hit Python's digit limit for numeric strings.
+    digits = [part.lstrip("0") or "0" for part in parts]
+    if any(len(part) > len(str(limit)) for part, limit in zip(digits, _PART_LIMITS, strict=True)):
+        return None
+    numbers = [int(part) for part in digits]
     if any(number > limit for number, limit in zip(numbers, _PART_LIMITS, strict=True)):
         return None
     return ".".join(str(number) for number in numbers)

@@ -2798,15 +2798,17 @@ def normalize_source_address_filters(values: list[str] | None) -> list[str]:
     """Filter values for the concrete source address (#1472), as match keys.
 
     Case-insensitive with Python's Unicode lowercasing, the same rule as the
-    Monitor's live filter. A value that reads as a KNX individual address also
-    yields the key of its stored form, which only KNX sources compare against.
+    Monitor's live filter. The value is compared as typed, surrounding spaces
+    included, since an MQTT topic may carry them. A value that reads as a KNX
+    individual address also yields the key of its stored form, which only KNX
+    sources compare against.
     """
     from obs.adapters.knx.individual_address import try_normalize_pa
 
     keys: list[str] = []
     for value in values or []:
-        token = str(value).strip()
-        if not token:
+        token = str(value)
+        if not token.strip():
             continue
         pa = try_normalize_pa(token)
         for key in (_SOURCE_KEY_RAW + token.lower(), _SOURCE_KEY_PA + pa if pa else None):

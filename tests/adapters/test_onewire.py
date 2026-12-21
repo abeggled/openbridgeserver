@@ -85,14 +85,14 @@ class TestInit:
                 "port": 4305,
                 "poll_interval": 5.0,
                 "request_timeout": 2.5,
-                "aliases": {"28.AA": "Gästebad"},
+                "aliases": {"28.0000000000AA": "Gästebad"},
             },
         )
         assert adapter._cfg.host == "owserver.local"
         assert adapter._cfg.port == 4305
         assert adapter._cfg.poll_interval == 5.0
         assert adapter._cfg.request_timeout == 2.5
-        assert adapter._cfg.aliases == {"28.AA": "Gästebad"}
+        assert adapter._cfg.aliases == {"28.0000000000AA": "Gästebad"}
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +340,7 @@ class TestDisconnect:
         adapter._proxy.read.side_effect = blocking_read
         adapter._proxy.close_connection.side_effect = lambda: events.append("close_called")
 
-        task = asyncio.create_task(adapter._read_property("28.AA", "temperature"))
+        task = asyncio.create_task(adapter._read_property("28.0000000000AA", "temperature"))
         await asyncio.sleep(0.02)  # let the worker thread start blocking_read
         task.cancel()
 
@@ -376,7 +376,7 @@ class TestOnBindingsReloaded:
     @pytest.mark.asyncio
     async def test_returns_early_when_not_connected(self, mock_bus):
         adapter = OneWireAdapter(event_bus=mock_bus, config={})
-        adapter._bindings = [make_binding({"sensor_id": "28.AA"})]
+        adapter._bindings = [make_binding({"sensor_id": "28.0000000000AA"})]
 
         await adapter._on_bindings_reloaded()
 
@@ -386,7 +386,7 @@ class TestOnBindingsReloaded:
     async def test_creates_tasks_for_source_and_both_only(self, mock_bus):
         adapter = _connected_adapter(mock_bus)
         adapter._bindings = [
-            make_binding({"sensor_id": "28.AA"}, direction="SOURCE"),
+            make_binding({"sensor_id": "28.0000000000AA"}, direction="SOURCE"),
             make_binding({"sensor_id": "28.BB"}, direction="BOTH"),
             make_binding({"sensor_id": "28.CC"}, direction="DEST"),
         ]
@@ -415,7 +415,7 @@ class TestPollLoop:
     @pytest.mark.asyncio
     async def test_publishes_good_quality_event_on_valid_read(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
-        binding = make_binding({"sensor_id": "28.AA", "property": "temperature"})
+        binding = make_binding({"sensor_id": "28.0000000000AA", "property": "temperature"})
 
         published = asyncio.Event()
 
@@ -437,12 +437,12 @@ class TestPollLoop:
         assert event.value == pytest.approx(21.5)
         assert event.quality == "good"
         # #1472: the ROM ID is the concrete source; no alias maintained → no label.
-        assert event.origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.AA")
+        assert event.origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.0000000000AA")
 
     @pytest.mark.asyncio
     async def test_publishes_bad_quality_when_read_raises(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
 
         published = asyncio.Event()
 
@@ -451,7 +451,9 @@ class TestPollLoop:
 
         mock_bus.publish.side_effect = track
 
-        with mock.patch.object(adapter, "_read_property", mock.AsyncMock(side_effect=owprotocol.OwnetError(1, "no such path", "/28.AA/temperature"))):
+        with mock.patch.object(
+            adapter, "_read_property", mock.AsyncMock(side_effect=owprotocol.OwnetError(1, "no such path", "/28.0000000000AA/temperature"))
+        ):
             task = asyncio.create_task(adapter._poll_loop(binding))
             await asyncio.wait_for(published.wait(), timeout=2.0)
             task.cancel()
@@ -467,7 +469,7 @@ class TestPollLoop:
     @pytest.mark.asyncio
     async def test_formula_applied_when_set(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
-        binding = make_binding({"sensor_id": "28.AA"}, value_formula="x * 2")
+        binding = make_binding({"sensor_id": "28.0000000000AA"}, value_formula="x * 2")
 
         published = asyncio.Event()
 
@@ -491,7 +493,7 @@ class TestPollLoop:
     @pytest.mark.asyncio
     async def test_value_map_applied_when_set(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
-        binding = make_binding({"sensor_id": "28.AA"}, value_map={"21.5": "warm"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"}, value_map={"21.5": "warm"})
 
         published = asyncio.Event()
 
@@ -515,7 +517,7 @@ class TestPollLoop:
     @pytest.mark.asyncio
     async def test_cancelled_error_inside_try_exits_loop_cleanly(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
 
         async def raise_cancelled(ev):
             raise asyncio.CancelledError()
@@ -532,7 +534,7 @@ class TestPollLoop:
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
         adapter._owprotocol = owprotocol
         await adapter._publish_status(True, "connected", code="connectedTo", params={"host": "h", "port": 1})
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
 
         published = asyncio.Event()
 
@@ -561,7 +563,7 @@ class TestPollLoop:
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
         adapter._owprotocol = owprotocol
         await adapter._publish_status(True, "connected", code="connectedTo", params={"host": "h", "port": 1})
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
 
         published = asyncio.Event()
 
@@ -573,7 +575,7 @@ class TestPollLoop:
         with mock.patch.object(
             adapter,
             "_read_property",
-            mock.AsyncMock(side_effect=owprotocol.OwnetError(1, "no such path", "/28.AA/temperature")),
+            mock.AsyncMock(side_effect=owprotocol.OwnetError(1, "no such path", "/28.0000000000AA/temperature")),
         ):
             task = asyncio.create_task(adapter._poll_loop(binding))
             await asyncio.wait_for(published.wait(), timeout=2.0)
@@ -590,7 +592,7 @@ class TestPollLoop:
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
         adapter._owprotocol = owprotocol
         await adapter._publish_status(False, "lost", code="couldNotConnectTo", params={"host": "h", "port": 1})
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
         assert adapter.connected is False
 
         published = asyncio.Event()
@@ -624,10 +626,10 @@ class TestReadProperty:
         adapter = _connected_adapter(mock_bus)
         adapter._proxy.read.return_value = b"    21.312"
 
-        result = await adapter._read_property("28.AA", "temperature")
+        result = await adapter._read_property("28.0000000000AA", "temperature")
 
         assert result == pytest.approx(21.312)
-        adapter._proxy.read.assert_called_once_with("/28.AA/temperature", timeout=adapter._cfg.request_timeout)
+        adapter._proxy.read.assert_called_once_with("/28.0000000000AA/temperature", timeout=adapter._cfg.request_timeout)
 
     @pytest.mark.asyncio
     async def test_normalizes_legacy_hyphenated_sensor_id(self, mock_bus):
@@ -645,16 +647,16 @@ class TestReadProperty:
         adapter = _connected_adapter(mock_bus, request_timeout=2.5)
         adapter._proxy.read.return_value = b"21.5"
 
-        await adapter._read_property("28.AA", "temperature")
+        await adapter._read_property("28.0000000000AA", "temperature")
 
-        adapter._proxy.read.assert_called_once_with("/28.AA/temperature", timeout=2.5)
+        adapter._proxy.read.assert_called_once_with("/28.0000000000AA/temperature", timeout=2.5)
 
     @pytest.mark.asyncio
     async def test_non_numeric_property_returned_as_string(self, mock_bus):
         adapter = _connected_adapter(mock_bus)
         adapter._proxy.read.return_value = b"DS18B20"
 
-        result = await adapter._read_property("28.AA", "type")
+        result = await adapter._read_property("28.0000000000AA", "type")
 
         assert result == "DS18B20"
 
@@ -677,7 +679,7 @@ class TestReadProperty:
         adapter = _connected_adapter(mock_bus)
         adapter._proxy.read.return_value = b"1"
 
-        result = await adapter._read_property("28.AA", "temperature")
+        result = await adapter._read_property("28.0000000000AA", "temperature")
 
         assert result == pytest.approx(1.0)
         assert not isinstance(result, bool)
@@ -730,7 +732,7 @@ class TestRead:
     @pytest.mark.asyncio
     async def test_returns_none_when_not_connected(self, mock_bus):
         adapter = OneWireAdapter(event_bus=mock_bus, config={})
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
 
         result = await adapter.read(binding)
 
@@ -739,7 +741,7 @@ class TestRead:
     @pytest.mark.asyncio
     async def test_returns_sensor_value_when_connected(self, mock_bus):
         adapter = _connected_adapter(mock_bus)
-        binding = make_binding({"sensor_id": "28.AA"})
+        binding = make_binding({"sensor_id": "28.0000000000AA"})
 
         with mock.patch.object(adapter, "_read_property", mock.AsyncMock(return_value=22.5)):
             result = await adapter.read(binding)
@@ -863,8 +865,8 @@ class TestWrite:
     @pytest.mark.asyncio
     async def test_write_error_is_caught_and_logged(self, mock_bus):
         adapter = _connected_adapter(mock_bus)
-        adapter._proxy.write.side_effect = owprotocol.OwnetError(1, "read-only", "/28.AA/temperature")
-        binding = make_binding({"sensor_id": "28.AA", "property": "temperature"})
+        adapter._proxy.write.side_effect = owprotocol.OwnetError(1, "read-only", "/28.0000000000AA/temperature")
+        binding = make_binding({"sensor_id": "28.0000000000AA", "property": "temperature"})
 
         await adapter.write(binding, 1)  # should not raise
 
@@ -1097,3 +1099,104 @@ class TestBrowseSensors:
 
         rom_ids = {s["rom_id"] for s in result}
         assert rom_ids == {"28.4B057F0A1C10", "29.1122334455AA"}
+
+
+# ---------------------------------------------------------------------------
+# Source of an OWFS alias (#1472): the ROM ID, not the path name
+# ---------------------------------------------------------------------------
+
+
+class TestSourceOrigin:
+    @pytest.mark.parametrize("address", [b"28.4B057F0A1C10", b"284B057F0A1C10E3\n"])
+    @pytest.mark.asyncio
+    async def test_owfs_alias_resolves_to_dotted_rom_id(self, mock_bus, address):
+        adapter = _connected_adapter(mock_bus)
+        adapter._proxy.read.return_value = address
+
+        origin = await adapter._source_origin("boiler")
+
+        adapter._proxy.read.assert_called_once_with("/boiler/address", timeout=10.0)
+        # The OWFS alias stays visible as the name while no alias is maintained.
+        assert origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label="boiler")
+
+    @pytest.mark.parametrize(
+        "aliases, label",
+        [({"28.4B057F0A1C10": "Kessel"}, "Kessel"), ({"boiler": "Boiler Keller"}, "Boiler Keller")],
+    )
+    @pytest.mark.asyncio
+    async def test_maintained_alias_is_the_label(self, mock_bus, aliases, label):
+        adapter = _connected_adapter(mock_bus, aliases=aliases)
+        adapter._proxy.read.return_value = b"28.4B057F0A1C10"
+
+        origin = await adapter._source_origin("boiler")
+
+        assert origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label=label)
+
+    @pytest.mark.asyncio
+    async def test_rom_id_sensor_reads_no_address(self, mock_bus):
+        adapter = _connected_adapter(mock_bus)
+
+        origin = await adapter._source_origin("28.4B057F0A1C10")
+
+        adapter._proxy.read.assert_not_called()
+        assert origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10")
+
+    @pytest.mark.asyncio
+    async def test_unreadable_address_keeps_the_path(self, mock_bus):
+        adapter = _connected_adapter(mock_bus)
+        adapter._proxy.read.return_value = b"not-a-rom"
+
+        origin = await adapter._source_origin("boiler")
+
+        assert origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler")
+
+    @pytest.mark.parametrize("protocol", [owprotocol, None])
+    @pytest.mark.asyncio
+    async def test_path_error_keeps_the_path(self, mock_bus, protocol):
+        adapter = _connected_adapter(mock_bus)
+        adapter._owprotocol = protocol
+        adapter._proxy.read.side_effect = owprotocol.OwnetError(1, "no such path", "/boiler/address")
+
+        origin = await adapter._source_origin("boiler")
+
+        assert origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler")
+
+    @pytest.mark.asyncio
+    async def test_connection_error_propagates(self, mock_bus):
+        adapter = _connected_adapter(mock_bus)
+        adapter._owprotocol = owprotocol
+        adapter._proxy.read.side_effect = owprotocol.ConnError("gone")
+
+        with pytest.raises(owprotocol.ConnError):
+            await adapter._source_origin("boiler")
+
+    @pytest.mark.asyncio
+    async def test_poll_loop_retries_resolution_after_connection_error(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        adapter._proxy.read.side_effect = [owprotocol.ConnError("gone"), b"28.4B057F0A1C10", b"21.5", b"21.6"]
+        events = []
+        done = asyncio.Event()
+
+        async def track(ev):
+            if hasattr(ev, "quality"):
+                events.append(ev)
+                if len(events) == 3:
+                    done.set()
+
+        mock_bus.publish.side_effect = track
+
+        task = asyncio.create_task(adapter._poll_loop(make_binding({"sensor_id": "boiler"})))
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+        assert (events[0].quality, events[0].origin) == ("bad", EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler"))
+        assert (events[1].quality, events[1].value) == ("good", 21.5)
+        assert events[1].origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label="boiler")
+        # Resolved once: the third round reads only the value, under the same origin.
+        assert (events[2].value, events[2].origin) == (21.6, events[1].origin)
+        assert [c.args[0] for c in adapter._proxy.read.call_args_list].count("/boiler/address") == 2

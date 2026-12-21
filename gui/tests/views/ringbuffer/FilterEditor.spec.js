@@ -536,32 +536,61 @@ describe('FilterEditor (#436)', () => {
     expect(payload.filter.value_filter == null).toBe(true)
   })
 
-  it('a source alone is a criterion and is submitted as a trimmed list (#1472)', async () => {
+  it('a source alone is a criterion; each field is submitted as typed, blank ones dropped (#1472)', async () => {
     const ringbufferApi = makeRingbufferApi()
     const { wrapper } = await mountEditor({ props: { setId: null }, ringbufferApi, leaveEmpty: true })
     await wrapper.find('[data-testid="filter-editor-name"]').setValue('Taster')
     expect(wrapper.find('[data-testid="filter-editor-save-topbar"]').element.disabled).toBe(true)
-    await wrapper.find('[data-testid="filter-editor-sources"]').setValue(' 1.1.42 , ,sensor.temp')
+    await wrapper.find('[data-testid="filter-editor-source-0"]').setValue('1.1.42')
     expect(wrapper.find('[data-testid="filter-editor-save-topbar"]').element.disabled).toBe(false)
+    for (let i = 0; i < 3; i++) await wrapper.find('[data-testid="filter-editor-source-add"]').trigger('click')
+    await wrapper.find('[data-testid="filter-editor-source-1"]').setValue('site/a,b')
+    await wrapper.find('[data-testid="filter-editor-source-2"]').setValue('  ')
+    await wrapper.find('[data-testid="filter-editor-source-3"]').setValue('site/a ')
     await wrapper.find('[data-testid="filter-editor-save-topbar"]').trigger('click')
     await flushPromises()
-    expect(ringbufferApi.createFilterset.mock.calls[0][0].filter.sources).toEqual(['1.1.42', 'sensor.temp'])
+    expect(ringbufferApi.createFilterset.mock.calls[0][0].filter.sources).toEqual(['1.1.42', 'site/a,b', 'site/a '])
   })
 
-  it('hydrates saved sources into the source field and keeps them on save (#1472)', async () => {
+  it('hydrates saved sources one per field and keeps them unchanged on save (#1472)', async () => {
+    const sources = ['1.1.42', 'site/a,b', 'site/a ']
     const ringbufferApi = makeRingbufferApi({
-      getFilterset: vi.fn().mockResolvedValue({ data: makeSampleSet({ filter: { ...makeSampleSet().filter, sources: ['1.1.42', 'sensor.temp'] } }) }),
+      getFilterset: vi.fn().mockResolvedValue({ data: makeSampleSet({ filter: { ...makeSampleSet().filter, sources } }) }),
     })
     const { wrapper } = await mountEditor({ props: { setId: 'fs-1' }, ringbufferApi })
-    expect(wrapper.find('[data-testid="filter-editor-sources"]').element.value).toBe('1.1.42, sensor.temp')
+    expect(sources.map((_, i) => wrapper.find(`[data-testid="filter-editor-source-${i}"]`).element.value)).toEqual(sources)
     await wrapper.find('[data-testid="filter-editor-save-topbar"]').trigger('click')
     await flushPromises()
-    expect(ringbufferApi.updateFilterset.mock.calls[0][1].filter.sources).toEqual(['1.1.42', 'sensor.temp'])
+    expect(ringbufferApi.updateFilterset.mock.calls[0][1].filter.sources).toEqual(sources)
   })
 
-  it('a saved set without sources hydrates an empty source field (#1472)', async () => {
+  it('removes a source field and keeps one empty field after removing the last (#1472)', async () => {
+    const ringbufferApi = makeRingbufferApi({
+      getFilterset: vi.fn().mockResolvedValue({ data: makeSampleSet({ filter: { ...makeSampleSet().filter, sources: ['1.1.42', 'site/a,b'] } }) }),
+    })
+    const { wrapper } = await mountEditor({ props: { setId: 'fs-1' }, ringbufferApi })
+    await wrapper.find('[data-testid="filter-editor-source-remove-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="filter-editor-source-0"]').element.value).toBe('site/a,b')
+    expect(wrapper.find('[data-testid="filter-editor-source-1"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="filter-editor-source-remove-0"]').trigger('click')
+    expect(wrapper.find('[data-testid="filter-editor-source-0"]').element.value).toBe('')
+    await wrapper.find('[data-testid="filter-editor-save-topbar"]').trigger('click')
+    await flushPromises()
+    expect(ringbufferApi.updateFilterset.mock.calls[0][1].filter.sources).toEqual([])
+  })
+
+  it('a saved set without sources hydrates one empty source field (#1472)', async () => {
     const { wrapper } = await mountEditor({ props: { setId: 'fs-1' } })
-    expect(wrapper.find('[data-testid="filter-editor-sources"]').element.value).toBe('')
+    expect(wrapper.find('[data-testid="filter-editor-source-0"]').element.value).toBe('')
+    expect(wrapper.find('[data-testid="filter-editor-source-1"]').exists()).toBe(false)
+  })
+
+  it('a saved set with an empty source list hydrates one empty source field (#1472)', async () => {
+    const ringbufferApi = makeRingbufferApi({
+      getFilterset: vi.fn().mockResolvedValue({ data: makeSampleSet({ filter: { ...makeSampleSet().filter, sources: [] } }) }),
+    })
+    const { wrapper } = await mountEditor({ props: { setId: 'fs-1' }, ringbufferApi })
+    expect(wrapper.find('[data-testid="filter-editor-source-0"]').element.value).toBe('')
   })
 
   it('uses updateFilterset when editing an existing set', async () => {

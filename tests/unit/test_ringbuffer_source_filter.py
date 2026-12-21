@@ -53,11 +53,15 @@ async def _fill(rb: RingBuffer) -> None:
 
 
 def test_filter_values_become_match_keys():
-    assert normalize_source_address_filters(["01.01.042", " Sensor.Temp ", "sensor.temp", "", "1.1.42", "Haus/KÜCHE"]) == [
+    assert normalize_source_address_filters(["01.01.042", " Sensor.Temp ", "sensor.temp", "", "  ", "1.1.42", " 1.1.42", "Haus/KÜCHE"]) == [
         "raw:01.01.042",
         "pa:1.1.42",
+        # Surrounding spaces stay in the raw key: an MQTT topic may carry them.
+        "raw: sensor.temp ",
         "raw:sensor.temp",
         "raw:1.1.42",
+        # Only the PA reading ignores them.
+        "raw: 1.1.42",
         "raw:haus/küche",
     ]
     assert normalize_source_address_filters(None) == []
@@ -187,6 +191,12 @@ async def test_legacy_segment_store_query_filters_by_source(tmp_path: Path):
         ("mqtt_topic", "01.01.042", "01.01.042", True),
         ("mqtt_topic", "1.1.42", "01.01.042", False),
         ("knx_individual_address", "1.1.42", "01.01.042", True),
+        # A topic with a trailing space is a topic of its own.
+        ("mqtt_topic", "site/a ", "site/a ", True),
+        ("mqtt_topic", "site/a", "site/a ", False),
+        ("mqtt_topic", "site/a ", "site/a", False),
+        # A numeric topic too long for a PA stays findable as typed.
+        ("mqtt_topic", "9" * 4301 + ".1.2", "9" * 4301 + ".1.2", True),
     ],
 )
 async def test_query_matches_the_displayed_address(tmp_path: Path, segmented, windowed, kind, address, typed, found):
@@ -237,7 +247,8 @@ async def test_v2_query_passes_source_addresses_to_the_ringbuffer(monkeypatch):
     )
 
     assert await rb_api._query_v2_entries(body) == []
-    assert seen["metadata_source_addresses_any_of"] == ["1.1.42"]
+    # Kept as typed (an MQTT topic may carry spaces); blank values are dropped.
+    assert seen["metadata_source_addresses_any_of"] == [" 1.1.42 "]
     assert seen["metadata_tags_any_of"] is None
 
 
@@ -277,3 +288,58 @@ async def test_filterset_multi_query_matches_entries_by_source(tmp_path: Path, m
         await rb.stop()
 
     assert [(row.datapoint_id, row.source["label"]) for row in rows] == [("dp-knx", "Taster Küche")]
+
+
+@pytest.mark.asyncio
+async def test_recorded_sources_are_found_as_shown():
+    """Review of #1589: adapters → EventBus → ring buffer → v2 query, per source filter.
+
+    An MQTT topic with a comma, a trailing space or 4301 digits, and a 1-Wire
+    sensor offered under an OWFS alias, are each found by their own address.
+    """
+    import asyncio
+    from unittest.mock import Mock, patch
+
+    from obs.adapters.mqtt.adapter import MqttAdapter, MqttAdapterConfig
+    from obs.core.event_bus import DataValueEvent, EventBus
+    from tests.adapters.conftest import make_binding
+    from tests.adapters.test_onewire import _connected_adapter
+
+    bus, rb = EventBus(), RingBuffer(storage="memory")
+    await rb.start()
+    bus.subscribe(DataValueEvent, rb.handle_value_event)
+    mqtt = MqttAdapter(event_bus=bus)
+    mqtt._cfg = MqttAdapterConfig(host="broker.invalid")
+    topics = ["site/a,b", "site/a", "b", "site/a ", "9" * 4300 + ".1.2", "9" * 4301 + ".1.2"]
+    onewire = _connected_adapter(bus)
+    rom = "28.4B057F0A1C10"
+    onewire._proxy.dir.side_effect = [["/boiler/"], ["/boiler/temperature"]]
+    onewire._proxy.read.side_effect = [rom.encode(), rom.encode(), b"21.5"]
+    try:
+        await mqtt.reload_bindings([make_binding({"topic": t}) for t in topics])
+        for i, t in enumerate(topics):
+            await mqtt._on_message(t, str(i).encode())
+        (sensor,) = await onewire.browse_sensors()
+        await onewire.reload_bindings([make_binding({"sensor_id": sensor["rom_id"]})])
+        async with asyncio.timeout(2):
+            while len(await rb.query(limit=7)) < 7:
+                await asyncio.sleep(0.01)
+
+        async def values(ids: list[str]) -> list[Any]:
+            q = rb_api.RingBufferQueryV2(filters={"metadata": {"source_addresses_any_of": ids}})
+            with (
+                patch.object(rb_api, "get_ringbuffer", return_value=rb),
+                patch("obs.core.registry.get_registry", return_value=Mock(**{"all.return_value": []})),
+            ):
+                return [row.new_value for row in await rb_api.query_ringbuffer_v2(q, _user="admin", db=None)]
+
+        assert await values([topics[0]]) == [0]
+        assert sorted(await values(topics[1:3])) == [1, 2]
+        assert await values([topics[3]]) == [3]
+        assert await values([rom]) == [21.5]
+        assert await values(["boiler"]) == []
+        assert await values([topics[4]]) == [4]
+        assert await values([topics[5]]) == [5]
+    finally:
+        await onewire.disconnect()
+        await rb.stop()

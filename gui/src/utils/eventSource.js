@@ -47,8 +47,9 @@ export function normalizeIndividualAddress(value) {
  * only KNX sources compare against.
  */
 export function sourceFilterKeys(value) {
-  const text = String(value ?? '').trim()
-  if (!text) return []
+  // Kept as typed, surrounding spaces included: an MQTT topic may carry them.
+  const text = String(value ?? '')
+  if (!text.trim()) return []
   const pa = normalizeIndividualAddress(text)
   return pa ? [`raw:${text.toLowerCase()}`, `pa:${pa}`] : [`raw:${text.toLowerCase()}`]
 }
@@ -60,12 +61,12 @@ export function sourceMatchKey(entry) {
   return `${kind === ORIGIN_KNX_INDIVIDUAL_ADDRESS ? 'pa' : 'raw'}:${address.toLowerCase()}`
 }
 
-/** Comma-separated input → list of source addresses, empty items dropped. */
-export function parseSourceList(text) {
-  return String(text ?? '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean)
+/**
+ * Source addresses of the editor's fields, blank ones dropped. Each address is
+ * kept as typed: a topic may contain a comma or begin/end with a space.
+ */
+export function cleanSourceList(values) {
+  return (Array.isArray(values) ? values : []).filter((value) => typeof value === 'string' && value.trim() !== '')
 }
 
 /** True when the entry's concrete source address is one of `addresses`. */
