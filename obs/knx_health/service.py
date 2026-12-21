@@ -102,11 +102,15 @@ class InstanceDiagnostics:
         self.check_lock = asyncio.Lock()
         # Diagnostic group reads queued but not yet sent: id → (telegram, waiter, marking duration).
         self.diag_telegrams: dict[int, tuple[Any, GroupReadWaiter, float]] = {}
-        # Reads being sent, with the marking of their address before: restored if the send fails.
+        # Check reads being sent, with the marking of their address before: restored if the send fails.
         self.diag_reads_sending: dict[int, tuple[Any, GroupReadWaiter, float | None]] = {}
-        self.regular_reads_sending: dict[int, tuple[Any, str, float | None]] = {}
+        # Regular reads being sent: id → (telegram, group address). Only a completed send ends a marking.
+        self.regular_reads_sending: dict[int, tuple[Any, str]] = {}
         # Responses classified as diagnostic on receipt, until the adapter takes them: id → (telegram, expiry).
         self.diagnostic_responses: dict[int, tuple[Any, float]] = {}
+        # Responses on a marked address received while a regular read of it was being sent:
+        # id → (telegram, group address, expiry). The outcome of that send decides what they answer.
+        self.undecided_responses: dict[int, tuple[Any, str, float]] = {}
         self.diag_pa_pending: set[str] = set()
         # Descriptor responses of a pending PA check that are no repetition (cEMI repeat flag).
         self.pa_original_responses: Counter = Counter()
@@ -205,26 +209,27 @@ class InstanceDiagnostics:
             return False
         if type(destination).__name__ == "GroupAddress":
             if type(getattr(telegram, "payload", None)).__name__ == "GroupValueRead":
-                # A regular read of the address goes on the bus: a response answers it too.
-                ga = group_address_text(destination)
-                self.regular_reads_sending[key] = (telegram, ga, self.diag_read_until.pop(ga, None))
+                # A regular read of the address is being sent: once it is out, a response answers it too.
+                self.regular_reads_sending[key] = (telegram, group_address_text(destination))
             return False
         return type(destination).__name__ == "IndividualAddress" and str(destination) in self.diag_pa_pending
 
     def on_send_done(self, telegram: Any, error: str | None) -> None:
         """Called by the observer once the send of ``telegram`` ended; ``error`` if it failed.
 
-        A read that was never sent cannot be answered: the marking of its address
-        goes back to what it was before, and a failed check read ends its check.
+        A regular read that went out ends the marking of its address; one that was
+        never sent cannot be answered, so the marking stays. Responses received
+        during the send are decided accordingly. A failed check read restores the
+        marking from before and ends its check.
         """
         key = id(telegram)
         regular = self.regular_reads_sending.pop(key, None)
-        if regular is not None and regular[0] is telegram and error is not None:
-            _, ga, before = regular
-            if before is not None and ga not in self.diag_read_until:
-                if not self.ga_waiters.get(ga):  # the check ended meanwhile
-                    before = min(before, time.monotonic() + DIAGNOSTIC_RESPONSE_GRACE_S)
-                self.diag_read_until[ga] = before
+        if regular is not None and regular[0] is telegram:
+            ga = regular[1]
+            if error is None:
+                self.diag_read_until.pop(ga, None)
+            if not any(other_ga == ga for _, other_ga in self.regular_reads_sending.values()):
+                self._decide_responses(ga, diagnostic=error is not None)
         diagnostic = self.diag_reads_sending.pop(key, None)
         if diagnostic is not None and diagnostic[0] is telegram and error is not None:
             _, waiter, before = diagnostic
@@ -245,13 +250,29 @@ class InstanceDiagnostics:
         destination = getattr(telegram, "destination_address", None)
         if type(getattr(telegram, "payload", None)).__name__ != "GroupValueResponse" or type(destination).__name__ != "GroupAddress":
             return
-        if not self.diagnostic_response_window(group_address_text(destination)):
+        ga = group_address_text(destination)
+        if not self.diagnostic_response_window(ga):
             return
         now = time.monotonic()
         for key, (_, expiry) in list(self.diagnostic_responses.items()):
             if expiry < now:  # never taken by the adapter
                 del self.diagnostic_responses[key]
+        for key, (_, _, expiry) in list(self.undecided_responses.items()):
+            if expiry < now:
+                del self.undecided_responses[key]
+        if any(sending_ga == ga for _, sending_ga in self.regular_reads_sending.values()):
+            # A regular read of the address is on its way out: whether it got there decides.
+            self.undecided_responses[id(telegram)] = (telegram, ga, now + CLASSIFIED_RESPONSE_TTL_S)
+            return
         self.diagnostic_responses[id(telegram)] = (telegram, now + CLASSIFIED_RESPONSE_TTL_S)
+
+    def _decide_responses(self, group_address: str, *, diagnostic: bool) -> None:
+        for key, (telegram, ga, expiry) in list(self.undecided_responses.items()):
+            if ga != group_address:
+                continue
+            del self.undecided_responses[key]
+            if diagnostic:
+                self.diagnostic_responses[key] = (telegram, expiry)
 
     # -- diagnostic responses --------------------------------------------------
 
@@ -265,6 +286,10 @@ class InstanceDiagnostics:
         """
         classified = self.diagnostic_responses.pop(id(telegram), None)
         if classified is not None and classified[0] is telegram:
+            return True
+        undecided = self.undecided_responses.pop(id(telegram), None)
+        if undecided is not None and undecided[0] is telegram:
+            # Taken before the regular read's send ended: it may answer the check, so it starts no logic.
             return True
         if self.observer_installed:
             return False

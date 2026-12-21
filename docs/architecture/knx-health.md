@@ -114,8 +114,11 @@ Methods:
   classification until the adapter takes it (`is_diagnostic_response`). A diagnostic response is
   published without write propagation and without action triggers
   (`KnxAdapter._is_diagnostic_response`), so a check never starts logic. A regular read of OBS on
-  the address (binding or periodic read) ends the marking once it is sent; should its send fail,
-  the marking comes back, so a failed poll releases no diagnostic response. Without the observer
+  the address (binding or periodic read) ends the marking only once its send completed
+  (`on_send_done`); a failed poll leaves it in place. A response received while such a read is
+  still being sent is held undecided and settled by that send's outcome — diagnostic if it
+  failed, regular if it went out — so a failed poll releases no diagnostic response. Should the
+  adapter take it before the send ended, it is treated as diagnostic. Without the observer
   neither send nor receipt is seen: the marking starts when the check's read is queued, ends when
   a regular read is queued (`regular_read_queued`), and the adapter asks the time window.
 - **`ga_passive`** (group address) — no telegram: was a frame seen on the group address within

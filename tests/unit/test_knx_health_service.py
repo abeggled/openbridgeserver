@@ -1033,7 +1033,10 @@ async def test_a_regular_read_ends_the_diagnostic_marking_once_sent(service, mon
     assert diag.is_diagnostic_outgoing(Telegram(destination_address=GroupAddress("1/2/4"), payload=GroupValueRead())) is False
     assert diag.is_diagnostic_outgoing(Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueWrite(DPTBinary(1)))) is False
     assert diag.diagnostic_response_window("1/2/3") is True  # another address or a write keeps the marking
-    assert diag.is_diagnostic_outgoing(Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueRead())) is False
+    read = Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueRead())
+    assert diag.is_diagnostic_outgoing(read) is False
+    assert diag.diagnostic_response_window("1/2/3") is True  # being sent: not out yet
+    diag.on_send_done(read, None)
     assert diag.diagnostic_response_window("1/2/3") is False
 
 
@@ -1070,7 +1073,9 @@ async def test_the_marking_is_kept_when_a_regular_read_ended_it_meanwhile(servic
         from xknx.telegram.apci import GroupValueRead
 
         await send_next(diag, xknx)
-        diag.is_diagnostic_outgoing(Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueRead()))
+        read = Telegram(destination_address=GroupAddress("1/2/3"), payload=GroupValueRead())
+        diag.is_diagnostic_outgoing(read)
+        diag.on_send_done(read, None)
         diag.on_frame_in(frame("1.1.5", "1/2/3", apci="GroupValueResponse"))
 
     responder = asyncio.ensure_future(answer())
@@ -1307,7 +1312,7 @@ async def test_a_descriptor_response_to_another_recipient_is_no_conflict(service
     assert outcome.code == "ok", (outcome.code, len(outcome.responders))
 
 
-@pytest.mark.parametrize("case", ["poll_fails", "poll_after_reply", "reply_before_diagnostic_send"])
+@pytest.mark.parametrize("case", ["poll_fails", "reply_while_poll_fails", "poll_after_reply", "reply_before_diagnostic_send"])
 async def test_responses_are_classified_at_receipt(service, monkeypatch, case):
     """Overlapping diagnostic and regular reads of one address, through the real xknx send and receive path."""
     from unittest.mock import AsyncMock
@@ -1340,7 +1345,10 @@ async def test_responses_are_classified_at_receipt(service, monkeypatch, case):
     async def send_cemi(_):
         nonlocal sent
         sent += 1
-        if sent == 2 and case == "poll_fails":
+        if sent == 2 and case == "reply_while_poll_fails":
+            # The check's response arrives while the poll is still being sent, and that send fails.
+            handler.handle_raw_cemi(_raw(payload=response))
+        if sent == 2 and case in ("poll_fails", "reply_while_poll_fails"):
             raise CommunicationError("test interface refused to send")
         handler.handle_raw_cemi(_raw(CEMIMessageCode.L_DATA_CON))
 
@@ -1371,10 +1379,11 @@ async def test_responses_are_classified_at_receipt(service, monkeypatch, case):
         incoming = await asyncio.wait_for(xknx.telegrams.get(), 1)
     await adapter._send_group_value_read("1/2/3")
     poll = await asyncio.wait_for(xknx.telegrams.get(), 1)
-    if case == "poll_fails":
+    if case in ("poll_fails", "reply_while_poll_fails"):
         with pytest.raises(CommunicationError):
             await xknx.telegram_queue.process_telegram_outgoing(poll)
-        handler.handle_raw_cemi(_raw(payload=response))
+        if case == "poll_fails":
+            handler.handle_raw_cemi(_raw(payload=response))
         incoming = await asyncio.wait_for(xknx.telegrams.get(), 1)
     else:
         await xknx.telegram_queue.process_telegram_outgoing(poll)
@@ -1399,46 +1408,61 @@ def group_response(ga="1/2/3"):
     return Telegram(destination_address=GroupAddress(ga), payload=GroupValueResponse(DPTBinary(1)))
 
 
-async def test_a_failed_regular_read_restores_the_marking(service, monkeypatch):
-    from obs.knx_health.checks import GroupReadWaiter
-
+async def test_only_a_completed_regular_read_ends_the_marking(service):
     diag, _, _ = attach(service)
-    monkeypatch.setattr(service_mod.time, "monotonic", lambda: 100.0)
-    # The check still runs: the marking comes back unchanged.
-    diag.ga_waiters["1/2/3"] = [GroupReadWaiter("1/2/3", None, 0.0)]
-    diag.diag_read_until["1/2/3"] = 130.0
+    diag.diag_read_until["1/2/3"] = until = time_after(30)
     read = regular_read()
     diag.is_diagnostic_outgoing(read)
-    assert "1/2/3" not in diag.diag_read_until
+    assert diag.diag_read_until["1/2/3"] == until  # being sent: the marking stays
     diag.on_send_done(read, "down")
-    assert diag.diag_read_until["1/2/3"] == 130.0
-    # The check ended meanwhile: only the grace period comes back.
+    assert diag.diag_read_until["1/2/3"] == until and diag.regular_reads_sending == {}
     read = regular_read()
     diag.is_diagnostic_outgoing(read)
-    diag.ga_waiters.clear()
-    diag.on_send_done(read, "down")
-    assert diag.diag_read_until["1/2/3"] == 100.0 + service_mod.DIAGNOSTIC_RESPONSE_GRACE_S
-    # A new check marked the address meanwhile: its marking stays.
-    read = regular_read()
-    diag.is_diagnostic_outgoing(read)
-    diag.diag_read_until["1/2/3"] = 140.0
-    diag.on_send_done(read, "down")
-    assert diag.diag_read_until["1/2/3"] == 140.0
+    diag.on_send_done(read, None)  # it went out: a response answers it too
+    assert diag.diag_read_until == {}
+    diag.on_send_done(regular_read(), None)  # a telegram never seen going out changes nothing
+    diag.diag_read_until["1/2/3"] = until
+    diag.on_send_done(regular_read(), None)
+    assert diag.diag_read_until["1/2/3"] == until
 
 
-async def test_a_sent_or_unmarked_regular_read_restores_nothing(service):
+@pytest.mark.parametrize("error,diagnostic", [("down", True), (None, False)])
+async def test_a_response_during_a_regular_send_is_decided_by_its_outcome(service, error, diagnostic):
     diag, _, _ = attach(service)
-    read = regular_read()
-    diag.is_diagnostic_outgoing(read)  # nothing marked
-    diag.on_send_done(read, "down")
-    assert diag.diag_read_until == {} and diag.regular_reads_sending == {}
-    diag.diag_read_until["1/2/3"] = time_after(5)
+    diag.diag_read_until["1/2/3"] = time_after(30)
+    diag.diag_read_until["1/2/4"] = time_after(30)
+    first, second = regular_read(), regular_read()
+    diag.is_diagnostic_outgoing(first)
+    diag.is_diagnostic_outgoing(second)  # two reads of the address on their way out
+    reply = received(diag, group_response())
+    other = received(diag, group_response("1/2/4"))  # nothing being sent there: decided at once
+    assert id(reply) in diag.undecided_responses and id(other) in diag.diagnostic_responses
+    diag.is_diagnostic_outgoing(regular_read("1/2/4"))
+    waiting = received(diag, group_response("1/2/4"))
+    diag.on_send_done(first, error)
+    assert id(reply) in diag.undecided_responses  # the other read is still on its way
+    diag.on_send_done(second, error)
+    assert list(diag.undecided_responses) == [id(waiting)]  # another address waits for its own read
+    assert diag.is_diagnostic_response(reply, "1/2/3") is diagnostic
+
+
+async def test_a_response_taken_before_the_send_ended_starts_no_logic(service, monkeypatch):
+    diag, _, _ = attach(service)
+    now = {"value": 100.0}
+    monkeypatch.setattr(service_mod.time, "monotonic", lambda: now["value"])
+    diag.diag_read_until["1/2/3"] = 1000.0
     read = regular_read()
     diag.is_diagnostic_outgoing(read)
-    diag.on_send_done(read, None)  # it went out: the marking stays ended
-    assert diag.diag_read_until == {}
-    diag.on_send_done(regular_read(), "down")  # a telegram never seen going out
-    assert diag.diag_read_until == {}
+    early = received(diag, group_response())
+    assert diag.is_diagnostic_response(early, "1/2/3") is True
+    assert diag.is_diagnostic_response(early, "1/2/3") is False  # taken
+    stale = received(diag, group_response())
+    kept = received(diag, group_response())
+    assert set(diag.undecided_responses) == {id(stale), id(kept)}  # both within their lifetime
+    del diag.undecided_responses[id(kept)]
+    now["value"] += service_mod.CLASSIFIED_RESPONSE_TTL_S + 1
+    fresh = received(diag, group_response())  # never taken: the stale one is dropped
+    assert list(diag.undecided_responses) == [id(fresh)]
 
 
 def time_after(seconds: float) -> float:
