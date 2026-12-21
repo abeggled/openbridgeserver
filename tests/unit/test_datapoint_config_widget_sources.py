@@ -29,3 +29,20 @@ def test_terminliste_sources_are_collected() -> None:
     collect_datapoint_ids_from_config(config, found)
 
     assert found == {DP_A, DP_B}
+
+
+def test_energiefluss_secondary_objects_are_collected() -> None:
+    """Energiefluss nodes carry an optional second object (#1565) as
+    ``entities[].secondary_dp_id``; it needs the page scope like the power object."""
+    config = {
+        "house_dp": None,
+        "entities": [
+            {"id": DP_A, "label": "Batterie", "secondary_dp_id": DP_B, "secondary_label": "SoC"},
+            {"id": DP_A, "label": "PV"},
+        ],
+    }
+    found: set[str] = set()
+
+    collect_datapoint_ids_from_config(config, found)
+
+    assert found == {DP_A, DP_B}
