@@ -799,11 +799,7 @@ class KnxHealthService:
 
     async def _run_scheduled(self, target: Target, config: MonitoringConfig, diag: InstanceDiagnostics) -> None:
         started_with = self._monitoring.get(target)
-        try:
-            outcome = await self._execute(target, config.method, config, diag)
-        except Exception as exc:
-            logger.exception("KNX diagnostics: check of %s %s failed", *target)
-            outcome = CheckOutcome(kind=OutcomeKind.BLOCKED, method=config.method, code="internalError", params={"error": str(exc)})
+        outcome = await self._execute_guarded(target, config.method, config, diag)
         if self._monitoring.get(target) is started_with:
             self._apply(target, config, outcome, self.now(), diag.instance_id)
 
@@ -902,12 +898,20 @@ class KnxHealthService:
             outcome = self._passive_outcome(target[1], config, diag, now)
         else:
             diag.rate_limiter.note(now)
-            outcome = await self._execute(target, method, config, diag)
+            outcome = await self._execute_guarded(target, method, config, diag)
         # A result is only taken over while it still answers the current configuration:
         # monitoring changed or removed during the wait asks another question.
         if outcome.code not in _PRECHECK_CODES and self._monitoring.get(target) is started_with:
             self._apply(target, config, outcome, self.now(), diag.instance_id)
         return outcome, self.check_state_out(target)
+
+    async def _execute_guarded(self, target: Target, method: MonitoringMethod, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
+        """Run a check; an unexpected failure is a blocked ``internalError``, never an exception for the caller."""
+        try:
+            return await self._execute(target, method, config, diag)
+        except Exception as exc:
+            logger.exception("KNX diagnostics: check of %s %s failed", *target)
+            return CheckOutcome(kind=OutcomeKind.BLOCKED, method=method, code="internalError", params={"error": str(exc)})
 
     async def _execute(self, target: Target, method: MonitoringMethod, config: MonitoringConfig, diag: InstanceDiagnostics) -> CheckOutcome:
         async with diag.check_lock:

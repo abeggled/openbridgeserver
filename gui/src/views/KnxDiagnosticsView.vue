@@ -336,20 +336,24 @@ function fillSettings(settings) {
   Object.assign(settingsForm, settings || {})
 }
 
+// Latest request wins: a late response for a previously selected instance, range or
+// refresh must not overwrite what a newer request shows.
+let instancesRequest = 0
+let historyRequest = 0
+let sideDataRequest = 0
+let groupAddressRequest = 0
+
 async function loadInstances() {
+  // A refresh still pending from before a save would otherwise bring back the old settings.
+  const request = ++instancesRequest
   const { data } = await knxHealthApi.instances()
+  if (request !== instancesRequest) return
   instances.value = data ?? []
   if (!instances.value.some((instance) => instance.adapter_instance_id === selectedId.value)) {
     selectedId.value = instances.value[0]?.adapter_instance_id ?? null
     fillSettings(selected.value?.settings)
   }
 }
-
-// Latest request wins: a late response for a previously selected instance, range or
-// refresh must not overwrite what a newer request shows.
-let historyRequest = 0
-let sideDataRequest = 0
-let groupAddressRequest = 0
 
 async function loadHistory() {
   const request = ++historyRequest

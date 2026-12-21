@@ -625,6 +625,19 @@ async def test_check_now_of_a_device_is_always_a_pa_check(service):
     assert outcome.method is MonitoringMethod.PA_CHECK and outcome.code == "ok"
 
 
+async def test_check_now_failure_is_blocked_not_raised(service, monkeypatch):
+    attach(service)
+
+    async def broken(*args, **kwargs):
+        raise AttributeError("'Management' object has no attribute 'connectionless'")
+
+    monkeypatch.setattr(service, "_execute", broken)
+    outcome, check = await service.check_now("1.1.5")
+    assert outcome.kind is OutcomeKind.BLOCKED and outcome.code == "internalError"
+    assert "connectionless" in outcome.params["error"]
+    assert check.state is ActiveState.BLOCKED and check.last_error_code == "internalError"
+
+
 async def test_execute_while_disconnected_is_not_applied(service):
     diag, _adapter, _ = attach(service)
     diag.xknx = None
@@ -699,8 +712,8 @@ async def test_group_read_send_failure_cleans_up(service):
         raise RuntimeError("queue closed")
 
     xknx.telegrams.put = broken_put
-    with pytest.raises(RuntimeError):
-        await service.check_ga_now("1/2/3")
+    outcome, _ = await service.check_ga_now("1/2/3")
+    assert outcome.code == "internalError" and outcome.params == {"error": "queue closed"}
     assert diag.ga_waiters == {} and diag.diag_telegrams == {}
 
 

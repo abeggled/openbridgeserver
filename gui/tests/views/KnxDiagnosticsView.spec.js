@@ -309,6 +309,27 @@ describe('KnxDiagnosticsView (#1474)', () => {
     expect(knxHealthApi.setSettings.mock.calls.at(-1)).toEqual(['b', expect.objectContaining({ maintenance: false })])
   })
 
+  it('discards a late instance list from a refresh that started before a save', async () => {
+    const wrapper = await mountView()
+    let finish
+    knxHealthApi.instances.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ data: [instance('a'), instance('b')] }) }))
+    await wrapper.find('[data-testid="knx-diag-refresh"]').trigger('click')
+    await flushPromises()
+    const saved = instance('a')
+    saved.settings = { ...saved.settings, maintenance: true }
+    knxHealthApi.instances.mockResolvedValue({ data: [saved, instance('b')] })
+    await wrapper.find('[data-testid="knx-diag-maintenance"]').setValue(true)
+    await wrapper.find('[data-testid="knx-diag-settings"] form').trigger('submit')
+    await flushPromises()
+    await wrapper.find('[data-testid="knx-diag-instance-b"]').trigger('click')
+    await flushPromises()
+    finish()
+    await flushPromises()
+    await wrapper.find('[data-testid="knx-diag-instance-a"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="knx-diag-maintenance"]').element.checked).toBe(true)
+  })
+
   it.each([
     [{ response: { data: { detail: 'Invalid' } } }, 'Invalid'],
     [{ response: { data: { detail: [] } } }, 'Einstellungen konnten nicht gespeichert werden.'],
