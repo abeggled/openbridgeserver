@@ -81,6 +81,9 @@ class WebSocketManager:
             str,
             tuple[WebSocket, set[str], asyncio.Lock, set[str] | None, bool, LogAccessCheck | None, bool],
         ] = {}
+        # dp_id → lock keeping its ringbuffer entries in arrival order: only some
+        # events wait for a source name lookup (#1472).
+        self._ringbuffer_entry_locks: dict[str, asyncio.Lock] = {}
         self._datapoint_scope_checks: dict[str, DatapointScopeCheck] = {}
         self._datapoint_scope_refreshed_at: dict[str, float] = {}
         # Tracks which connections may receive non-DP action broadcasts (e.g. logic_run).
@@ -448,10 +451,6 @@ class WebSocketManager:
         if not is_ringbuffer_enabled():
             return
 
-        from obs.ringbuffer.ringbuffer import resolve_event_source
-
-        # The very snapshot the persisted query entry carries (#1472).
-        source = await resolve_event_source(event)
         base_rb_entry = {
             "ts": ts_str,
             "datapoint_id": dp_id_str,
@@ -460,19 +459,22 @@ class WebSocketManager:
             "old_value": jsonable(state.old_value) if state else None,
             "quality": event.quality,
             "source_adapter": event.source_adapter,
-            "source": source,
             "unit": dp.unit if dp else None,
         }
+        source: dict[str, Any] | None = None
         metadata: dict[str, Any] | None = None
         if any(entry[6] for entry in self._connections.values()):
-            from obs.ringbuffer.ringbuffer import build_ringbuffer_metadata_snapshot
+            from obs.ringbuffer.ringbuffer import build_ringbuffer_metadata_snapshot, resolve_event_source
 
-            metadata = await build_ringbuffer_metadata_snapshot(
-                dp_id=dp_id_str,
-                source_adapter=str(event.source_adapter),
-                datapoint=dp,
-                source=source,
-            )
+            # The very snapshot the persisted query entry carries (#1472).
+            async with self._ringbuffer_entry_locks.setdefault(dp_id_str, asyncio.Lock()):
+                source = await resolve_event_source(event)
+                metadata = await build_ringbuffer_metadata_snapshot(
+                    dp_id=dp_id_str,
+                    source_adapter=str(event.source_adapter),
+                    datapoint=dp,
+                    source=source,
+                )
         dead = []
         for conn_id in list(self._connections):
             await self._refresh_datapoint_scope(conn_id)
@@ -486,6 +488,9 @@ class WebSocketManager:
             if entry[6] and metadata is not None:
                 rb_entry = {
                     **base_rb_entry,
+                    # Like the metadata only for authenticated connections: it names
+                    # hosts, topics and devices, which a public Visu page must not leak.
+                    "source": source,
                     "metadata_version": 1,
                     "metadata": metadata,
                 }

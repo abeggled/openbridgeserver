@@ -268,12 +268,13 @@ async def test_persisted_and_live_entries_carry_the_same_source(monkeypatch, ori
 
 
 @pytest.mark.asyncio
-async def test_live_entry_without_metadata_subscription_still_carries_source(monkeypatch):
+async def test_live_entry_for_anonymous_connection_names_no_source(monkeypatch):
+    """A public Visu page must not leak hosts, topics or device names."""
     _stored, live = await _persist_and_push(monkeypatch, _event(KNX_PA), ringbuffer_metadata=False)
 
     assert "metadata" not in live
-    assert live["source"]["address"] == "1.1.42"
-    assert live["source"]["label"] == "Taster Küche"
+    assert "source" not in live
+    assert live["source_adapter"] == "KNX"
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +296,42 @@ async def test_source_is_resolved_once_per_event(monkeypatch):
     # Every consumer gets its own copy of the shared snapshot.
     first["label"] = "changed"
     assert (await resolve_event_source(event))["label"] == "Taster Küche"
+
+
+@pytest.mark.asyncio
+async def test_event_without_name_lookup_does_not_overtake(monkeypatch):
+    """Only KNX senders need a name lookup; the next event of the object must wait for it."""
+    import asyncio
+
+    from obs.core.event_bus import EventBus
+
+    class SlowLookupDb(_DbStub):
+        async def fetchone(self, query, params):
+            await asyncio.sleep(0.02)
+            return await super().fetchone(query, params)
+
+    _use_db(monkeypatch, SlowLookupDb())
+    monkeypatch.setattr("obs.core.registry.get_registry", lambda: _Registry())
+    monkeypatch.setattr("obs.ringbuffer.ringbuffer.is_ringbuffer_enabled", lambda: True)
+    first, second = _event(KNX_PA), _event(EventOrigin(kind=ORIGIN_LOCAL))
+    second.datapoint_id = first.datapoint_id
+    first.value, second.value = "A", "B"
+    ws = _FakeWebSocket()
+    manager = WebSocketManager()
+    await manager.connect(ws, ringbuffer_metadata=True)
+    rb = RingBuffer(storage="memory", max_entries=10)
+    await rb.start()
+    bus = EventBus()
+    bus.subscribe(DataValueEvent, rb.handle_value_event)
+    bus.subscribe(DataValueEvent, manager.handle_value_event)
+    try:
+        await asyncio.gather(bus.publish(first), bus.publish(second))
+        stored = await rb.query(limit=2)
+    finally:
+        await rb.stop()
+
+    assert [(e.old_value, e.new_value) for e in stored] == [("A", "B"), (None, "A")]
+    assert [m["entry"]["new_value"] for m in ws.messages if m.get("action") == "ringbuffer_entry"] == ["A", "B"]
 
 
 @pytest.mark.asyncio
@@ -326,7 +363,7 @@ async def test_live_and_history_keep_same_name_during_ets_update(monkeypatch):
     event = _event(KNX_PA)
     manager = WebSocketManager()
     ws = DelayedSocket()
-    conn = await manager.connect(ws)
+    conn = await manager.connect(ws, ringbuffer_metadata=True)
     await manager.subscribe(conn, [str(event.datapoint_id)])
     rb = RingBuffer(storage="memory", max_entries=10)
     await rb.start()

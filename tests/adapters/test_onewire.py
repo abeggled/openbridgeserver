@@ -1172,7 +1172,7 @@ class TestSourceOrigin:
     async def test_poll_loop_retries_resolution_after_connection_error(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
         adapter._owprotocol = owprotocol
-        adapter._proxy.read.side_effect = [owprotocol.ConnError("gone"), b"28.4B057F0A1C10", b"21.5", b"21.6"]
+        adapter._proxy.read.side_effect = [owprotocol.ConnError("gone"), b"28.4B057F0A1C10", b"21.5", b"28.4B057F0A1C10", b"21.6"]
         events = []
         done = asyncio.Event()
 
@@ -1195,9 +1195,7 @@ class TestSourceOrigin:
         assert (events[0].quality, events[0].origin) == ("bad", EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler"))
         assert (events[1].quality, events[1].value) == ("good", 21.5)
         assert events[1].origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label="boiler")
-        # Resolved once: the third round reads only the value, under the same origin.
         assert (events[2].value, events[2].origin) == (21.6, events[1].origin)
-        assert [c.args[0] for c in adapter._proxy.read.call_args_list].count("/boiler/address") == 2
 
     @staticmethod
     async def _poll_events(adapter, read, count):
@@ -1242,7 +1240,7 @@ class TestSourceOrigin:
         assert events[1].origin == EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label="boiler")
 
     @pytest.mark.asyncio
-    async def test_path_without_address_is_fixed_once_it_reads_a_value(self, mock_bus):
+    async def test_path_without_address_is_the_source_of_its_values(self, mock_bus):
         adapter = _connected_adapter(mock_bus, poll_interval=0.0)
         adapter._owprotocol = owprotocol
         values = iter([b"21.5", b"21.6"])
@@ -1256,8 +1254,6 @@ class TestSourceOrigin:
 
         path_origin = EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler")
         assert [(e.quality, e.value, e.origin) for e in events] == [("good", 21.5, path_origin), ("good", 21.6, path_origin)]
-        # Fixed after the first good value: the address is not asked again.
-        assert [c.args[0] for c in adapter._proxy.read.call_args_list].count("/boiler/address") == 1
 
     @pytest.mark.asyncio
     async def test_bad_value_without_address_names_the_path(self, mock_bus):
@@ -1278,3 +1274,126 @@ class TestSourceOrigin:
 
         event = mock_bus.publish.call_args[0][0]
         assert (event.quality, event.origin) == ("bad", EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="boiler"))
+
+    @pytest.mark.parametrize(
+        "error",
+        [owprotocol.ConnError("owserver restart"), owprotocol.OwnetError(2, "No such file or directory", "/boiler/temperature")],
+    )
+    @pytest.mark.asyncio
+    async def test_alias_is_resolved_again_after_a_failed_round(self, mock_bus, error):
+        """Review of #1589: after the failure /boiler/ names a replacement sensor."""
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        rom = {"id": b"28.000000000001"}
+        values = iter([b"21.5", error, b"23.0"])
+
+        def read(path, timeout=None):
+            if path == "/boiler/address":
+                return rom["id"]
+            value = next(values)
+            if isinstance(value, Exception):
+                rom["id"] = b"28.000000000002"
+                raise value
+            return value
+
+        events = await self._poll_events(adapter, read, 3)
+
+        assert [(e.quality, e.value, e.origin.address) for e in events] == [
+            ("good", 21.5, "28.000000000001"),
+            ("bad", None, "28.000000000001"),  # the sensor resolved in the failed round
+            ("good", 23.0, "28.000000000002"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_failed_value_read_names_the_resolved_sensor(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+
+        def read(path, timeout=None):
+            if path == "/boiler/address":
+                return b"28.4B057F0A1C10"
+            raise owprotocol.OwnetError(2, "No such file or directory", path)
+
+        events = await self._poll_events(adapter, read, 1)
+
+        expected = EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address="28.4B057F0A1C10", label="boiler")
+        assert (events[0].quality, events[0].origin) == ("bad", expected)
+
+    @pytest.mark.asyncio
+    async def test_alias_moved_without_any_error_names_the_new_sensor(self, mock_bus):
+        """pyownet reconnects silently: a restart between two polls raises nothing."""
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        rounds = iter([(b"28.000000000001", b"21.5"), (b"28.000000000002", b"23.0")])
+        current = {}
+
+        def read(path, timeout=None):
+            if path == "/boiler/address":
+                current["rom"], current["value"] = next(rounds)
+                return current["rom"]
+            return current["value"]
+
+        events = await self._poll_events(adapter, read, 2)
+
+        assert [(e.value, e.origin.address) for e in events] == [(21.5, "28.000000000001"), (23.0, "28.000000000002")]
+
+    @pytest.mark.asyncio
+    async def test_transient_address_error_does_not_pin_the_path(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        addresses = iter([owprotocol.OwnetError(2, "No such file or directory", "/boiler/address"), b"28.4B057F0A1C10"])
+
+        def read(path, timeout=None):
+            result = next(addresses) if path == "/boiler/address" else b"21.5"
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        events = await self._poll_events(adapter, read, 2)
+
+        assert [(e.quality, e.origin.address) for e in events] == [("good", "boiler"), ("good", "28.4B057F0A1C10")]
+
+    @pytest.mark.asyncio
+    async def test_no_other_call_runs_between_address_and_value(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        paths = []
+
+        def read(path, timeout=None):
+            paths.append(path)
+            return b"28.4B057F0A1C10" if path == "/boiler/address" else b"21.5"
+
+        async def read_other():
+            while True:
+                await adapter.read(make_binding({"sensor_id": "28.0000000000FF"}))
+
+        other = asyncio.create_task(read_other())
+        try:
+            await self._poll_events(adapter, read, 5)
+        finally:
+            other.cancel()
+            await asyncio.gather(other, return_exceptions=True)
+
+        assert "/28.0000000000FF/temperature" in paths
+        followers = [paths[i + 1] for i, path in enumerate(paths[:-1]) if path == "/boiler/address"]
+        assert set(followers) == {"/boiler/temperature"}
+
+    @pytest.mark.asyncio
+    async def test_rom_id_binding_reads_no_address_after_a_connection_error(self, mock_bus):
+        adapter = _connected_adapter(mock_bus, poll_interval=0.0)
+        adapter._owprotocol = owprotocol
+        adapter._proxy.read.side_effect = [owprotocol.ConnError("gone"), b"21.5", b"21.6"]
+        done = asyncio.Event()
+
+        async def track(ev):
+            if getattr(ev, "quality", None) == "good":
+                done.set()
+
+        mock_bus.publish.side_effect = track
+        task = asyncio.create_task(adapter._poll_loop(make_binding({"sensor_id": "28.4B057F0A1C10"})))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert {c.args[0] for c in adapter._proxy.read.call_args_list} == {"/28.4B057F0A1C10/temperature"}

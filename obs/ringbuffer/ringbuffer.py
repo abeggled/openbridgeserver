@@ -267,6 +267,9 @@ class RingBuffer:
         self._legacy_migration_starting = False
         self._legacy_migration_progress: dict[str, Any] = {"phase": "idle"}
         self._last_values: dict[str, Any] = {}  # dp_id → last recorded value
+        # dp_id → lock keeping its events in arrival order: only some of them wait
+        # for a source name lookup, and later ones must not overtake (#1472).
+        self._record_locks: dict[str, asyncio.Lock] = {}
         self._last_recovery_at: str | None = None
         self._last_recovery_files: list[str] = []
         self._lock = asyncio.Lock()
@@ -1821,6 +1824,10 @@ class RingBuffer:
             return
 
         dp_id = str(event.datapoint_id)
+        async with self._record_locks.setdefault(dp_id, asyncio.Lock()):
+            await self._record_value_event(event, dp_id)
+
+    async def _record_value_event(self, event: Any, dp_id: str) -> None:
         dp = None
 
         # Capture old value from our own tracking (reliable in asyncio)

@@ -257,6 +257,12 @@ def test_filterset_sources_alone_are_a_criterion():
     assert rb_api._is_empty_criteria(rb_api.FilterCriteria()) is True
 
 
+def test_blank_filterset_sources_are_dropped():
+    assert rb_api._is_empty_criteria(rb_api.FilterCriteria(sources=["", " "])) is True
+    # A topic is kept as typed, including its trailing space.
+    assert rb_api.FilterCriteria(sources=[" ", "site/a "]).sources == ["site/a "]
+
+
 @pytest.mark.parametrize(
     ("criteria", "expected_metadata"),
     [

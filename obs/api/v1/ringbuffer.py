@@ -489,6 +489,14 @@ class FilterCriteria(BaseModel):
     q: str | None = None
     value_filter: RingBufferValueFilterV2 | None = None
 
+    @field_validator("sources")
+    @classmethod
+    def _drop_blank_sources(cls, values: list[str]) -> list[str]:
+        # The query ignores blank addresses, so they must not count as a
+        # criterion either. The others stay as typed: an MQTT topic may begin
+        # or end with a space.
+        return [value for value in values if value.strip()]
+
 
 def _is_empty_criteria(c: FilterCriteria | None) -> bool:
     """A FilterCriteria with no populated field. Used to skip ad-hoc sets

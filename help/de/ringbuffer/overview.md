@@ -85,7 +85,9 @@ Adapter. Der CSV/TSV-Export enthält die Herkunft in den Spalten `source_kind`,
 `source_address` und `source_label`.
 
 Im Filter-Set filtert das Feld **Quelle (Adresse/ID)** nach genau diesen Adressen, z. B.
-`1.1.42` für alle Werte, die das Gerät 1.1.42 gesendet hat. Jede Adresse steht in einem
+`1.1.42` für die Werte, die das Gerät 1.1.42 gesendet hat. Ohne Zeitfilter durchsucht der
+Monitor nur die neuesten Einträge (bis zu 10.000 je Speichersegment); für ein Gerät, das
+selten sendet, setzt du deshalb zusätzlich einen Zeitfilter mit Startzeit. Jede Adresse steht in einem
 eigenen Feld (**+ Quelle** fügt eines hinzu); mehrere Adressen werden mit ODER verknüpft.
 Verglichen wird die ganze Adresse ohne
 Gross-/Kleinschreibung, auch bei Umlauten. Für ein KNX-Gerät darf die physikalische Adresse
