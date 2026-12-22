@@ -931,6 +931,69 @@ def _fresh_input_handles(
     return fresh_inputs
 
 
+def _event_decides_level(
+    flow: FlowData,
+    edges: list[Any],
+    outs: dict[str, dict[str, Any]],
+    pinned: dict[str, dict[str, Any]],
+    fresh: dict[str, set[str]],
+    node_id: str,
+    handle: str,
+) -> bool:
+    """Could the high level at this input be low, had the event brought other values?
+
+    Not if a sibling input holds it, as in OR(NOT pulse, motion), or a closed
+    Gate that retains it. *fresh* are the inputs the event reached
+    (_fresh_input_handles), *pinned* the debug overrides, which are such events.
+    The logic gates in between are evaluated for every combination of the
+    values the event brought them; the output of any other block is taken as
+    able to be either level.
+    """
+    gates = {node.id: node for node in flow.nodes if node.type in _LEVEL_GATE_TYPES}
+    origins: dict[str, dict[str, tuple[str, str]]] = {}
+    for edge in edges:
+        origins.setdefault(edge.target, {})[edge.targetHandle or "in"] = (edge.source, edge.sourceHandle or "out")
+    actual: dict[tuple[str, str], Any] = {}
+    for target, ports in pinned.items():
+        for port, value in ports.items():
+            origins.setdefault(target, {})[port] = origin = (f"{target}.{port}", "pinned")
+            actual[origin] = value
+
+    def level(origin: tuple[str, str], results: dict[tuple[str, str], Any]) -> Any:
+        if origin in results:
+            return results[origin]
+        return actual[origin] if origin in actual else GraphExecutor._get_output_value(outs.get(origin[0], {}), origin[1])
+
+    def retains(node: Any) -> bool:
+        if node.type != "gate" or node.data.get("closed_behavior", "retain") != "retain":
+            return False
+        enable = origins.get(node.id, {}).get("enable")
+        return GraphExecutor._to_bool(level(enable, {}) if enable else None) == bool(node.data.get("negate_enable"))
+
+    free: set[tuple[str, str]] = set()
+    affected: set[str] = set()
+    pending = [origins[node_id][handle]]
+    while pending:
+        origin = pending.pop()
+        if (gate := gates.get(origin[0])) is None:
+            free.add(origin)
+        elif gate.id not in affected and not retains(gate):
+            affected.add(gate.id)
+            pending += [source for port, source in origins.get(gate.id, {}).items() if port in fresh.get(gate.id, ())]
+    if len(free) > _MAX_PROBED_VOLATILE_INPUTS:
+        return True
+    order = [node for node in GraphExecutor(flow)._topo_sort().order if node.id in affected]
+    for levels in itertools.product((False, True), repeat=len(free)):
+        results: dict[tuple[str, str], Any] = dict(zip(sorted(free), levels, strict=True))
+        probe = GraphExecutor(flow, {})  # a Gate notes its value: none may carry over
+        for node in order:
+            inputs = {port: level(origin, results) for port, origin in origins.get(node.id, {}).items()}
+            results[(node.id, "out")] = probe._eval_node(node, GraphExecutor._resolve_effective_inputs(node, inputs))["out"]
+        if not GraphExecutor._to_bool(level(origins[node_id][handle], results)):
+            return True
+    return False
+
+
 _ICAL_DEFAULT_MAX_PAYLOAD_SIZE_MB = 2
 _ICAL_MAX_PAYLOAD_SIZE_MB = 50
 _MIB_BYTES = 1_048_576
@@ -1718,6 +1781,8 @@ def init_logic_manager(db: Any, event_bus: Any, registry: Any) -> LogicManager:
 _PER_HANDLE_FAN_IN_TYPES = frozenset({"binary_stats"})
 # Stateless gates the probe evaluates to follow such a block's outputs downstream.
 _PROBE_TRANSPARENT_TYPES = frozenset({"not", "and", "or", "xor"})
+# Blocks whose output is a level decided by their inputs alone, but for what a closed Gate retains.
+_LEVEL_GATE_TYPES = _PROBE_TRANSPARENT_TYPES | {"gate"}
 # Upper bound on volatile inputs probed combinatorially (2**n evaluations), and
 # on the joint combinations of one probe once correlated groups are expanded.
 _MAX_PROBED_VOLATILE_INPUTS = 8
@@ -9354,7 +9419,16 @@ class LogicManager:
                 if node.type == "countdown":
                     output = outputs.setdefault(node.id, {})
                     fed, pulsed, reached = (inputs.get(node.id, set()) for inputs in (fed_inputs, pulsed_inputs, level_inputs))
-                    rests = {handle: "reached" if handle in reached else "rests" for handle in fed - pulsed}
+                    rests = {
+                        handle: "reached"
+                        if handle in reached
+                        and (
+                            not GraphExecutor._to_bool(output.get(f"_{handle}"))
+                            or _event_decides_level(flow, _effective_edges, outputs, debug_overrides, level_inputs, node.id, handle)
+                        )
+                        else "rests"
+                        for handle in (fed - pulsed) & {"start", "stop"}
+                    }
                     rests |= dict.fromkeys(pulsed & reached, "pulsed")
                     self._apply_countdown_inputs(graph_id, node, output, logic_depth, partial(_countdown_event, node.id), run_tag, rests)
                     self._note_countdown_writes(graph_id, node.id, run_tag, output)

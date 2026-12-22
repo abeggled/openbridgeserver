@@ -17,7 +17,7 @@ from obs.core.event_bus import DataValueEvent
 from obs.logic import countdown as engine
 from obs.logic.countdown import CountdownState
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import LogicManager, _countdown_now, _CountdownRun
+from obs.logic.manager import LogicManager, _countdown_now, _CountdownRun, _event_decides_level
 from obs.logic.models import FlowData
 from obs.logic.validation import validate_timer_durations
 from tests.unit.conftest import node
@@ -2911,3 +2911,160 @@ def test_a_save_forgets_the_resting_level_a_replay_begins_with(clock: _Clock) ->
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
+
+
+def _masked_flow(kind: str, mask: str, target: str = "start") -> tuple[FlowData, list[dict]]:
+    """A NOT of a pulse holds *target* high, whatever "other" brings."""
+    flow, events = _pulsed_flow(kind, through="not", target=target)
+    data = flow.model_dump()
+    held, other = ("relay", "out"), ("other", "value")
+    edges = [edge for edge in data["edges"] if edge["targetHandle"] != target]
+    if mask == "or":
+        data["nodes"].append(node("last", "or"))
+        edges += [_edge(*held[:1], "last", held[1], "in1"), _edge(other[0], "last", other[1], "in2")]
+    elif mask == "nested":  # AND(NOT pulse, OR(other, NOT other))
+        data["nodes"] += [node("inv", "not"), node("any", "or"), node("last", "and")]
+        edges += [
+            _edge(other[0], "inv", other[1], "in1"),
+            _edge(other[0], "any", other[1], "in1"),
+            _edge("inv", "any", "out", "in2"),
+            _edge("any", "last", "out", "in1"),
+            _edge(held[0], "last", held[1], "in2"),
+        ]
+    else:  # OR(NOT pulse, closed Gate)
+        data["nodes"] += [node("gate", "gate"), node("off", "const_value", {"value": "false", "data_type": "bool"}), node("last", "or")]
+        edges += [
+            _edge(other[0], "gate", other[1], "in"),
+            _edge("off", "gate", "value", "enable"),
+            _edge("gate", "last", "out", "in1"),
+            _edge(held[0], "last", held[1], "in2"),
+        ]
+    data["edges"] = [*edges, _edge("last", "cd", "out", target)]
+    return FlowData.model_validate(data), events or [_event("read", 1)]
+
+
+@pytest.mark.parametrize("value", [False, True])
+@pytest.mark.parametrize("mask", ["or", "nested", "gate"])
+@pytest.mark.parametrize("kind", ["cron", "filter", "edge"])
+def test_a_telegram_that_cannot_change_the_level_is_no_start(clock: _Clock, kind: str, mask: str, value: bool) -> None:
+    """OR(NOT pulse, motion) is high before the first telegram and stays so."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow, pulse = _masked_flow(kind, mask)
+        manager._graphs["g"] = ("G", True, flow)
+        for event in (_event("other", value), _event("other", not value), *pulse, _event("other", value)):
+            await manager._execute_graph("g", "G", flow, event)
+            await _settle(manager)
+            assert not manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_telegram_that_cannot_change_the_level_is_no_stop(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow, _pulse = _masked_flow("cron", "or", target="stop")
+        manager._graphs["g"] = ("G", True, flow)
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=600, target=clock.now + 600)}
+        await manager._execute_graph("g", "G", flow, _event("other", True))
+        assert manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_an_event_with_too_many_values_to_try_decides_the_level() -> None:
+    reads = [node(f"r{i}", "datapoint_read") for i in range(9)]
+    flow = FlowData.model_validate(
+        {
+            "nodes": [
+                *reads,
+                node("one", "const_value", {"value": "true", "data_type": "bool"}),
+                node("any", "or", {"input_count": 10}),
+                node("cd", "countdown"),
+            ],
+            "edges": [
+                *(_edge(f"r{i}", "any", "value", f"in{i + 1}") for i in range(9)),
+                _edge("one", "any", "value", "in10"),
+                _edge("any", "cd", "out", "start"),
+                _edge("gone", "any", "out", "in11"),
+            ],
+        }
+    )
+    outs = {"one": {"value": True}, "any": {"out": True}}
+
+    def decides(count: int) -> bool:
+        fresh = {"any": {f"in{i + 1}" for i in range(count)}, "cd": {"start"}}
+        return _event_decides_level(flow, flow.edges, outs, {}, fresh, "cd", "start")
+
+    assert decides(9) and not decides(8)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_a_value_set_by_hand_decides_the_level_like_an_event(masked: bool) -> None:
+    flow, _pulse = _masked_flow("cron", "or") if masked else _guarded_flow("cron")
+    last = "last" if masked else "both"
+    outs = {"relay": {"out": True}, "last": {"out": True}, "both": {"out": True}}
+    pinned = {last: {"in2": True}}
+    fresh = {last: set(pinned[last]), "cd": {"start"}}
+    assert _event_decides_level(flow, flow.edges, outs, pinned, fresh, "cd", "start") is not masked
+    assert _event_decides_level(flow, flow.edges, outs, {"cd": {"start": True}}, {"cd": {"start"}}, "cd", "start")
+
+
+@pytest.mark.parametrize(
+    ("config", "enable", "decides"),
+    [
+        ({}, True, True),
+        ({}, False, False),  # closed: it keeps a value from before
+        ({}, None, False),
+        ({"negate_enable": True}, False, True),
+        ({"negate_enable": True}, True, False),
+        ({"closed_behavior": "default", "default_value": "1"}, False, False),
+    ],
+)
+def test_only_an_open_gate_lets_an_event_decide_the_level(config: dict, enable: bool | None, decides: bool) -> None:
+    flow = FlowData.model_validate(
+        {
+            "nodes": [
+                node("motion", "datapoint_read"),
+                node("on", "const_value"),
+                node("gate", "gate", config),
+                node("cd", "countdown"),
+            ],
+            "edges": [
+                _edge("motion", "gate", "value", "in"),
+                *([] if enable is None else [_edge("on", "gate", "value", "enable")]),
+                _edge("gate", "cd", "out", "start"),
+            ],
+        }
+    )
+    outs = {"motion": {"value": True}, "on": {"value": enable}, "gate": {"out": True}}
+    fresh = {"gate": {"in"}, "cd": {"start"}}
+    assert _event_decides_level(flow, flow.edges, outs, {}, fresh, "cd", "start") is decides
+
+
+@pytest.mark.parametrize(
+    ("config", "enable", "level_in", "by_hand", "decides"),
+    [
+        ({"negate_enable": True}, False, True, False, True),  # it opened the Gate
+        ({}, True, True, True, True),
+        ({}, False, True, True, False),  # closing keeps the value
+        ({"closed_behavior": "default", "default_value": "1"}, False, False, False, True),
+    ],
+)
+def test_an_event_at_the_enable_input_decides_the_level_by_opening(config: dict, enable: bool, level_in: bool, by_hand: bool, decides: bool) -> None:
+    flow = FlowData.model_validate(
+        {
+            "nodes": [node("motion", "datapoint_read"), node("on", "const_value"), node("gate", "gate", config), node("cd", "countdown")],
+            "edges": [
+                _edge("on", "gate", "value", "in"),
+                _edge("motion", "gate", "value", "enable"),
+                _edge("gate", "cd", "out", "start"),
+            ],
+        }
+    )
+    outs = {"motion": {"value": not enable if by_hand else enable}, "on": {"value": level_in}, "gate": {"out": True}}
+    pinned = {"gate": {"enable": enable}} if by_hand else {}
+    assert _event_decides_level(flow, flow.edges, outs, pinned, {"gate": {"enable"}, "cd": {"start"}}, "cd", "start") is decides

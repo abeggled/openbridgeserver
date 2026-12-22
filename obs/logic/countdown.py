@@ -192,8 +192,8 @@ class Inputs:
     start_event: bool = False
     stop_event: bool = False
     # For an input that pulses feed: "rests" when none of them fired in this
-    # run, "reached" when an event reached it as a level then, and "pulsed" when
-    # an event did so together with a pulse. None: only a pulse, or none feeds it.
+    # run, "reached" when an event also decided its level then, and "pulsed" when
+    # an event reached it together with a pulse. None: only a pulse, or none feeds it.
     start_rest: str | None = None
     stop_rest: str | None = None
     duration: int = 0
@@ -207,9 +207,10 @@ def _level(state: CountdownState, handle: str, level: bool | None, rest: str | N
     Behind a NOT, pulses that do not fire rest an input at true. That is no
     start or stop, nor is its return there after a pulse. Only a rise of the
     resting level is (AND(NOT pulse, motion)), or a first level that an event
-    reached. A rise by an event counts even right after a pulse, when the input
-    is still high from it; without one, the pulse itself may have left the level
-    behind (a Gate it opened).
+    decided, not one a sibling input holds anyway (OR(NOT pulse, motion)). A
+    rise by an event counts even right after a pulse, when the input is still
+    high from it; without one, the pulse itself may have left the level behind
+    (a Gate it opened).
     """
     if rest is None:
         return level, False
