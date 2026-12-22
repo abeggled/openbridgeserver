@@ -14,7 +14,7 @@ hours, a target does not.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 RESTART_POLICIES = ("restart", "ignore", "extend", "restart_if_longer")
@@ -25,6 +25,8 @@ DEFAULT_IDLE_TEXT = "00:00:00"
 # An imported duration beyond this many seconds (about 31 years) is capped:
 # a target that far out is a typo, and a float that large loses the seconds.
 MAX_DURATION_S = 1_000_000_000
+# Pulses waiting for a run of their own; more than this is a runaway loop.
+MAX_PENDING_PULSES = 100
 
 
 @dataclass
@@ -43,9 +45,9 @@ class CountdownState:
     prev_stop: bool = False
     # The pause level seen last; a start while it is high starts paused.
     paused: bool = False
-    # Pulses still to publish in the next run the manager starts for the block.
-    finished: bool = False
-    aborted: bool = False
+    # Pulses still to publish, oldest first: ("finished" | "aborted", cascade
+    # depth of the run that sends it). The manager sends one per run.
+    pulses: list[tuple[str, int]] = field(default_factory=list)
 
     @property
     def active(self) -> bool:
@@ -55,7 +57,7 @@ class CountdownState:
     @property
     def idle(self) -> bool:
         """Nothing to keep: inactive, no pulse due and every input level low."""
-        return not (self.active or self.finished or self.aborted or self.prev_start or self.prev_stop or self.paused)
+        return not (self.active or self.pulses or self.prev_start or self.prev_stop or self.paused)
 
 
 def _number(raw: Any) -> float:
@@ -110,12 +112,17 @@ def _set_remaining(state: CountdownState, left: float, now: float) -> None:
         state.target, state.paused_left = now + left, None
 
 
-def start(state: CountdownState, duration: int, policy: str, now: float) -> None:
+def _owe(state: CountdownState, pulse: str, depth: int) -> None:
+    if len(state.pulses) < MAX_PENDING_PULSES:
+        state.pulses.append((pulse, depth))
+
+
+def start(state: CountdownState, duration: int, policy: str, now: float, depth: int = 0) -> None:
     """Apply a start with *duration* seconds under *policy* (see the block's help)."""
     left = remaining(state, now)
     if left is None:
         if duration <= 0:
-            state.finished = True  # nothing to count down: done at once, no run
+            _owe(state, "finished", depth)  # nothing to count down: done at once, no run
             return
         state.total_s = duration
         _set_remaining(state, float(duration), now)
@@ -130,24 +137,24 @@ def start(state: CountdownState, duration: int, policy: str, now: float) -> None
     if policy == "restart_if_longer" and duration <= left:
         return
     if duration <= 0:
-        finish(state)  # "restart" with nothing to count down ends the countdown
+        finish(state, depth)  # "restart" with nothing to count down ends the countdown
         return
     state.total_s = duration
     _set_remaining(state, float(duration), now)
 
 
-def stop(state: CountdownState) -> None:
+def stop(state: CountdownState, depth: int = 0) -> None:
     """Abort a running or paused countdown; an idle one stays idle."""
     if state.active:
         state.target = state.paused_left = None
         state.total_s = 0
-        state.aborted = True
+        _owe(state, "aborted", depth)
 
 
-def finish(state: CountdownState) -> None:
+def finish(state: CountdownState, depth: int = 0) -> None:
     state.target = state.paused_left = None
     state.total_s = 0
-    state.finished = True
+    _owe(state, "finished", depth)
 
 
 def set_pause(state: CountdownState, paused: bool, now: float) -> None:
@@ -264,8 +271,7 @@ def to_persisted(state: CountdownState) -> dict[str, Any]:
         "cd_prev_stop": state.prev_stop,
         "cd_paused": state.paused,
         # Pulses still owed when the server stopped before the run that sends them.
-        "cd_finished": state.finished,
-        "cd_aborted": state.aborted,
+        "cd_pulses": [pulse for pulse, _depth in state.pulses],
     }
 
 
@@ -285,6 +291,7 @@ def from_persisted(saved: dict[str, Any]) -> CountdownState:
         total = int(saved.get("cd_total_s") or 0)
     except (TypeError, ValueError, OverflowError):
         total = 0
+    owed = saved.get("cd_pulses")
     state = CountdownState(
         total_s=max(0, min(total, MAX_DURATION_S)),
         target=_finite_or_none(saved.get("cd_target")),
@@ -292,8 +299,7 @@ def from_persisted(saved: dict[str, Any]) -> CountdownState:
         prev_start=saved.get("cd_prev_start") is True,
         prev_stop=saved.get("cd_prev_stop") is True,
         paused=saved.get("cd_paused") is True,
-        finished=saved.get("cd_finished") is True,
-        aborted=saved.get("cd_aborted") is True,
+        pulses=[(pulse, 0) for pulse in owed if pulse in ("finished", "aborted")][:MAX_PENDING_PULSES] if isinstance(owed, list) else [],
     )
     if state.paused_left is not None:
         state.paused_left = min(max(0.0, state.paused_left), float(state.total_s))

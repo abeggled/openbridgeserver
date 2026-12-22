@@ -148,7 +148,8 @@ startet den Countdown; nicht verbundene Zeiteingänge zählen als 0.
   konfigurierten Ruhetext.
 - **Nach Server-Neustart:** **Fortsetzen** setzt den Countdown mit der richtigen
   Restzeit fort; ist er inzwischen abgelaufen, löst **Abgelaufen** einmal nach. **Abbrechen**
-  verwirft ihn. Ist **Zustand über Neustart erhalten** aus, wird sein Zustand nicht gespeichert.
+  verwirft ihn. Ist **Zustand über Neustart erhalten** aus, wird sein Zustand nicht gespeichert. In
+  beiden Fällen gibt der Block nach dem Neustart einmal den Ruhezustand aus.
 - **Deaktivieren oder Löschen** des Logikblatts verwirft den Countdown, ohne **Abgebrochen**
   auszulösen.
 

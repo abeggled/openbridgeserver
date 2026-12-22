@@ -135,7 +135,8 @@ time inputs that are not connected count as 0.
   input, otherwise the configured idle text.
 - **After server restart:** **Resume** continues with the correct remaining time; if the
   countdown has ended meanwhile, **Finished** fires once afterwards. **Cancel** discards it. With
-  **Keep state across restarts** off its state is not saved.
+  **Keep state across restarts** off its state is not saved. In both cases the block outputs its idle
+  state once after the restart.
 - **Disabling or deleting** the sheet discards the countdown without firing **Aborted**.
 
 ## Operating Hours {#logic-block-operating-hours}
