@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field, field_validator
 
 from obs.adapters.knx.group_address import try_normalize_ga
 from obs.api.audit import audit_payload_sha256
@@ -67,6 +67,7 @@ from obs.ringbuffer.ringbuffer import (
     derive_segment_max_age,
     derive_segment_max_bytes,
     derive_segment_max_rows,
+    entry_source,
     get_optional_ringbuffer,
     get_ringbuffer,
     init_ringbuffer,
@@ -105,6 +106,9 @@ _CSV_EXPORT_HEADERS = (
     "old_value_json",
     "new_value_json",
     "source_adapter",
+    "source_kind",
+    "source_address",
+    "source_label",
     "quality",
     "metadata_version",
     "metadata_json",
@@ -257,6 +261,12 @@ class RingBufferEntryOut(BaseModel):
     metadata: dict[str, Any]
     unit: str | None = None
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def source(self) -> dict[str, Any]:
+        """Concrete source (#1472), same structure as the live ``ringbuffer_entry``."""
+        return entry_source(self.source_adapter, self.metadata)
+
 
 class RingBufferMultiEntryOut(RingBufferEntryOut):
     """Entry plus the list of filterset IDs the entry matched in a multi-query.
@@ -401,6 +411,8 @@ class RingBufferMetadataFilterV2(BaseModel):
     entity_ids_any_of: list[str] = Field(default_factory=list)
     register_types_any_of: list[str] = Field(default_factory=list)
     register_addresses_any_of: list[str] = Field(default_factory=list)
+    # Concrete event source (#1472): exact raw address, case-insensitive.
+    source_addresses_any_of: list[str] = Field(default_factory=list)
 
 
 class RingBufferFiltersV2(BaseModel):
@@ -470,8 +482,20 @@ class FilterCriteria(BaseModel):
     devices: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     adapters: list[str] = Field(default_factory=list)
+    # Concrete event source (#1472): raw addresses of ``source.address`` — the
+    # actual sender/endpoint of each entry, unlike ``devices``, which resolves
+    # a projected KNX device to the group addresses it may use.
+    sources: list[str] = Field(default_factory=list)
     q: str | None = None
     value_filter: RingBufferValueFilterV2 | None = None
+
+    @field_validator("sources")
+    @classmethod
+    def _drop_blank_sources(cls, values: list[str]) -> list[str]:
+        # The query ignores blank addresses, so they must not count as a
+        # criterion either. The others stay as typed: an MQTT topic may begin
+        # or end with a space.
+        return [value for value in values if value.strip()]
 
 
 def _is_empty_criteria(c: FilterCriteria | None) -> bool:
@@ -481,7 +505,7 @@ def _is_empty_criteria(c: FilterCriteria | None) -> bool:
     """
     if c is None:
         return True
-    if c.hierarchy_nodes or c.datapoints or c.devices or c.tags or c.adapters:
+    if c.hierarchy_nodes or c.datapoints or c.devices or c.tags or c.adapters or c.sources:
         return False
     if c.q and c.q.strip():
         return False
@@ -856,8 +880,13 @@ def _filter_to_query_v2(filter_: FilterCriteria, time: RingBufferTimeFilterV2 | 
         filters["adapters"] = {"any_of": list(filter_.adapters)}
     if filter_.datapoints:
         filters["datapoints"] = {"ids": list(filter_.datapoints)}
+    metadata: dict[str, list[str]] = {}
     if filter_.tags:
-        filters["metadata"] = {"tags_any_of": list(filter_.tags)}
+        metadata["tags_any_of"] = list(filter_.tags)
+    if filter_.sources:
+        metadata["source_addresses_any_of"] = list(filter_.sources)
+    if metadata:
+        filters["metadata"] = metadata
     if filter_.value_filter is not None:
         filters["values"] = [filter_.value_filter.model_dump()]
     if time is not None:
@@ -890,6 +919,9 @@ def _entry_to_csv_row(entry: RingBufferEntryOut) -> dict[str, str]:
         "old_value_json": _csv_json(entry.old_value),
         "new_value_json": _csv_json(entry.new_value),
         "source_adapter": entry.source_adapter,
+        "source_kind": entry.source.get("kind", ""),
+        "source_address": entry.source.get("address", ""),
+        "source_label": entry.source.get("label", ""),
         "quality": entry.quality,
         "metadata_version": str(entry.metadata_version),
         "metadata_json": _csv_json(entry.metadata),
@@ -942,6 +974,8 @@ async def _query_v2_entries(
     metadata_entity_ids = [value.strip() for value in (metadata_filter.entity_ids_any_of if metadata_filter else []) if value.strip()]
     metadata_register_types = [value.strip() for value in (metadata_filter.register_types_any_of if metadata_filter else []) if value.strip()]
     metadata_register_addresses = [value.strip() for value in (metadata_filter.register_addresses_any_of if metadata_filter else []) if value.strip()]
+    # Source addresses are kept as typed: an MQTT topic may begin or end with a space (#1472).
+    metadata_source_addresses = [value for value in (metadata_filter.source_addresses_any_of if metadata_filter else []) if value.strip()]
 
     if body.filters.adapters and not adapters:
         raise HTTPException(
@@ -968,6 +1002,7 @@ async def _query_v2_entries(
             metadata_entity_ids,
             metadata_register_types,
             metadata_register_addresses,
+            metadata_source_addresses,
         )
     ):
         raise HTTPException(
@@ -1002,6 +1037,7 @@ async def _query_v2_entries(
             metadata_entity_ids_any_of=metadata_entity_ids or None,
             metadata_register_types_any_of=metadata_register_types or None,
             metadata_register_addresses_any_of=metadata_register_addresses or None,
+            metadata_source_addresses_any_of=metadata_source_addresses or None,
             datapoint_types=datapoint_types,
             from_ts=time_filter.from_ts if time_filter else None,
             to_ts=time_filter.to_ts if time_filter else None,
@@ -1509,7 +1545,7 @@ async def create_ringbuffer_filterset(
     if _is_empty_criteria(payload.filter):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, q, or value_filter)",
+            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, sources, q, or value_filter)",
         )
     return await _insert_filterset(
         db,
@@ -1559,7 +1595,7 @@ async def update_ringbuffer_filterset(
     if _is_empty_criteria(new_filter):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, q, or value_filter)",
+            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, sources, q, or value_filter)",
         )
     await _require_explicit_datapoint_scope(db, principal, new_filter)
 

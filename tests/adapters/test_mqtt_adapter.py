@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 from obs.adapters.mqtt.adapter import MqttAdapter, MqttAdapterConfig
+from obs.core.event_bus import ORIGIN_MQTT_TOPIC, EventOrigin
 from tests.adapters.conftest import make_binding
 
 # ---------------------------------------------------------------------------
@@ -54,6 +55,8 @@ class TestOnMessageAutoParse:
         assert event.value == 21.5
         assert event.quality == "good"
         assert event.datapoint_id == binding.datapoint_id
+        # #1472: the topic the message arrived on is the concrete source.
+        assert event.origin == EventOrigin(kind=ORIGIN_MQTT_TOPIC, address="sensor/temp")
 
     @pytest.mark.asyncio
     async def test_boolean_json_payload_true(self, adapter, mock_bus):

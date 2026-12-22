@@ -49,15 +49,17 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
 from obs.adapters.base import AdapterBase
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_ONEWIRE_SENSOR, DataValueEvent, EventOrigin
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +89,19 @@ def _normalize_sensor_id(sensor_id: str) -> str:
     """Convert a legacy hyphenated sysfs ROM ID to the dotted OWFS form, if needed."""
     m = _LEGACY_SYSFS_ID_RE.match(sensor_id)
     return f"{m.group(1)}.{m.group(2)}" if m else sensor_id
+
+
+def _dotted_rom_id(address: str) -> str | None:
+    """The dotted ROM ID (``28.4B057F0A1C10``) of an OWFS "address" value, else None.
+
+    owserver reports the raw 16-hex code (family + serial + crc8) or, in some
+    builds, the dotted family.serial shape.
+    """
+    if _ROM_ID_SHAPE_RE.fullmatch(address):
+        return address
+    if _RAW_ADDRESS_RE.fullmatch(address):
+        return f"{address[:2]}.{address[2:14]}"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -279,12 +294,27 @@ class OneWireAdapter(AdapterBase):
         except (ValidationError, TypeError):
             logger.warning("Invalid 1-Wire binding config %s — skipped", binding.id)
             return
+        # The sensor's ROM ID is the concrete source of every value of this loop,
+        # its maintained alias the display name (#1472). An OWFS alias can name
+        # another sensor at any time without a visible error (pyownet reconnects
+        # silently), so its ROM ID is read in every round along with the value.
+        # A failed round names the last known source, at first the path.
+        origin = self._path_origin(bc.sensor_id)
 
         while True:
             try:
-                value = await self._read_property(bc.sensor_id, bc.property)
+                # One lock for both: no other call can see the connection drop in
+                # between, so the value belongs to the sensor just resolved.
+                async with self._owlock:
+                    resolved = await self._source_origin(bc.sensor_id, locked=True)
+                    # Set before the read, so a failed one names this sensor too.
+                    origin = resolved or origin
+                    value = await self._read_property(bc.sensor_id, bc.property, locked=True)
                 quality = "good" if value is not None else "bad"
                 if quality == "good":
+                    # The sensor answers, yet its address could not be read: the
+                    # path is the only source known for this value.
+                    origin = resolved or self._path_origin(bc.sensor_id)
                     if not self.connected:
                         # Recovered after a connection-level failure below.
                         await self._publish_status(
@@ -309,6 +339,7 @@ class OneWireAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             except asyncio.CancelledError:
@@ -338,9 +369,47 @@ class OneWireAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             await asyncio.sleep(self._cfg.poll_interval)
+
+    def _path_origin(self, sensor_id: str, rom_id: str | None = None) -> EventOrigin:
+        """Origin of a sensor: its ROM ID as address, the maintained alias as label."""
+        path = _normalize_sensor_id(sensor_id)
+        address = rom_id or path
+        label = self._cfg.aliases.get(address) or self._cfg.aliases.get(path) or (path if address != path else None)
+        return EventOrigin(kind=ORIGIN_ONEWIRE_SENSOR, address=address, label=label)
+
+    async def _call_owserver(self, call: Callable[[], Any], *, locked: bool) -> Any:
+        """Run a blocking proxy call on the worker thread; ``locked``: the caller holds the lock."""
+        async with contextlib.nullcontext() if locked else self._owlock:
+            return await asyncio.get_event_loop().run_in_executor(self._executor, call)
+
+    async def _source_origin(self, sensor_id: str, *, locked: bool = False) -> EventOrigin | None:
+        """Origin of the values of ``sensor_id``; resolves an OWFS alias to its ROM ID (#1472).
+
+        A connection-level failure propagates and a per-path error gives None:
+        owserver knows an alias path only while its sensor is on the bus. An
+        address that is no ROM ID keeps the path name.
+        """
+        path = _normalize_sensor_id(sensor_id)
+        if _ROM_ID_SHAPE_RE.fullmatch(path):
+            return self._path_origin(sensor_id)
+        try:
+            raw = await self._call_owserver(
+                lambda: self._proxy.read(f"/{path}/address", timeout=self._cfg.request_timeout),
+                locked=locked,
+            )
+        except Exception as exc:
+            if self._owprotocol is not None and isinstance(
+                exc,
+                (self._owprotocol.ConnError, self._owprotocol.OwnetTimeout, self._owprotocol.ProtocolError),
+            ):
+                raise
+            logger.debug("1-Wire: no ROM address for %s in this round", path)
+            return None
+        return self._path_origin(sensor_id, _dotted_rom_id(raw.decode("utf-8", errors="replace").strip()))
 
     # ------------------------------------------------------------------
     # Read / Write
@@ -405,13 +474,12 @@ class OneWireAdapter(AdapterBase):
                 )
                 logger.exception("1-Wire adapter: connection to owserver lost")
 
-    async def _read_property(self, sensor_id: str, property_name: str) -> float | int | bool | str | None:
+    async def _read_property(self, sensor_id: str, property_name: str, *, locked: bool = False) -> float | int | bool | str | None:
         path = f"/{_normalize_sensor_id(sensor_id)}/{property_name}"
-        async with self._owlock:
-            raw = await asyncio.get_event_loop().run_in_executor(
-                self._executor,
-                lambda: self._proxy.read(path, timeout=self._cfg.request_timeout),
-            )
+        raw = await self._call_owserver(
+            lambda: self._proxy.read(path, timeout=self._cfg.request_timeout),
+            locked=locked,
+        )
         text = raw.decode("utf-8", errors="replace").strip()
         if _YESNO_PROPERTY_RE.match(property_name):
             try:
