@@ -3055,29 +3055,6 @@ class LogicManager:
             views[node.id] = shown
         return views
 
-    @staticmethod
-    def _countdown_fresh_edge(
-        node_id: str,
-        handle: str,
-        input_sources: dict[tuple[str, str], tuple[str, str]],
-        overrides: dict[str, dict[str, Any]],
-        node_types: dict[str, str],
-        discrete_pulses: Callable[[set[str]], set[tuple[str, str]]],
-    ) -> bool:
-        """Did a new event reach *handle* this run, even if its level stayed high?
-
-        A TRUE telegram a Read Object wired straight to it received in this run
-        (a push button repeating "1"), or a discrete pulse of the block feeding
-        it (a Change Filter's "changed", an edge, a delay firing).
-        """
-        source = input_sources.get((node_id, handle))
-        if source is None:
-            return False
-        source_id, source_handle = source
-        if node_types.get(source_id) == "datapoint_read":
-            return GraphExecutor._to_bool(overrides.get(source_id, {}).get("changed"))
-        return (source_id, source_handle) in discrete_pulses({source_id})
-
     def _apply_countdown_inputs(
         self,
         graph_id: str,
@@ -6895,13 +6872,13 @@ class LogicManager:
                 return False
             return event_reachable is None or node.id in event_reachable
 
-        def _trigger_input_pulsed(node_id: str) -> bool:
+        def _trigger_input_pulsed(node_id: str, handle: str = "trigger") -> bool:
             """Did a discrete pulse (cron or delay tick, change, edge) reach
-            *node_id*'s "trigger" this pass? Such a pulse fires again even
-            while the trigger is still high from the previous one."""
+            *node_id*'s trigger input *handle* this pass? Such a pulse fires
+            again even while the trigger is still high from the previous one."""
             cron_triggered = any(
                 edge.target == node_id
-                and (edge.targetHandle or "in") == "trigger"
+                and (edge.targetHandle or "in") == handle
                 and edge.source in cron_reachable
                 # A pulse reaching a Memory node (e.g. change_filter.changed
                 # -> memory.reset) puts memory itself in cron_reachable, but
@@ -6937,7 +6914,7 @@ class LogicManager:
                 if _node_type_by_id.get(target_id) == "memory" or (target_id != node_id and _node_type_by_id.get(target_id) in TIMER_NODE_TYPES):
                     continue  # the same boundary, for a timer upstream of node_id
                 for edge in _effective_edges:
-                    if edge.target != target_id:
+                    if edge.target != target_id or (target_id == node_id and (edge.targetHandle or "in") != handle):
                         continue
                     # Same trigger-aware filtering as _edge_carries_pulse: at
                     # the triggered node itself, only its "trigger" handle
@@ -9311,23 +9288,35 @@ class LogicManager:
             else:
                 timer = self._timers[graph_id][node.id]  # recorded high just above
                 pending_delays.append((node, was_triggered, triggered, timer, timer.level_changes))
+
         # ── Countdowns: the control inputs, read before the writes, which can
         # wait: a newer run must not read its inputs first, and the countdown
         # must not end late. Its task shows the change by a run of its own.
+        def _countdown_event(node_id: str, handle: str) -> bool:
+            """Did a new event reach this input, even if its level stayed high?
+
+            A TRUE telegram a Read Object wired straight to it received in this
+            run (a push button repeating "1"), or a discrete pulse, also through
+            relays — both as for the delay and pulse timers above.
+            """
+            for edge in _effective_edges:
+                if edge.target == node_id and edge.targetHandle == handle:
+                    if _node_type_by_id.get(edge.source) == "datapoint_read" and GraphExecutor._to_bool(
+                        overrides.get(edge.source, {}).get("changed")
+                    ):
+                        return True
+                    return _edge_carries_pulse(edge) and _trigger_input_pulsed(node_id, handle)
+            return False
+
         if timers_live:
             for node in flow.nodes:
                 if node.type == "countdown":
-                    self._apply_countdown_inputs(
-                        graph_id,
-                        node,
-                        outputs.get(node.id, {}),
-                        logic_depth,
-                        lambda handle, _node_id=node.id: self._countdown_fresh_edge(
-                            _node_id, handle, input_sources, overrides, _node_type_by_id, _discrete_pulse_handles
-                        ),
-                        run_tag,
-                    )
-                    self._note_countdown_writes(graph_id, node.id, run_tag, outputs.get(node.id, {}))
+                    output = outputs.setdefault(node.id, {})
+                    for handle, origins in _cf_changed_trigger_handle_origins.get(node.id, {}).items():
+                        if not any(_origin_pulsed(origin) for origin in origins):
+                            output[f"_{handle}"] = False  # a pulse that did not fire is no level (as for the timers)
+                    self._apply_countdown_inputs(graph_id, node, output, logic_depth, partial(_countdown_event, node.id), run_tag)
+                    self._note_countdown_writes(graph_id, node.id, run_tag, output)
         self._close_countdown_run(graph_id, run_tag)
 
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,

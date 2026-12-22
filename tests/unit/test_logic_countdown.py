@@ -519,7 +519,6 @@ def test_a_discrete_pulse_restarts_even_while_the_level_stays_high(clock: _Clock
         await manager._execute_graph("g", "G", flow, _event("src", 2))
         await _settle(manager)
         assert manager._countdowns["g"]["cd"].target == clock.now + 60
-        assert LogicManager._countdown_fresh_edge("cd", "stop", {}, {}, {}, lambda ids: set()) is False
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
@@ -2403,6 +2402,153 @@ def test_a_filter_behind_the_idle_text_waits_for_the_ping_that_sets_it(clock: _C
         await send(manager, flow, "pause", True)
         await _settle(manager)
         assert [value for value, _depth in _published_to(manager, target)] == ["7.0"]
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def _pulsed_flow(kind: str, *, through: str | None, target: str = "start", config: dict | None = None) -> tuple[FlowData, list[dict]]:
+    """A pulse source (*through* a relay block) → *target* of a 600 s countdown, and the events of one pulse."""
+    source, pulse_handle, events = {
+        "cron": (node("src", "timer_cron", {"cron": "0 0 1 1 *"}), "trigger", [{"src": {"trigger": True}}]),
+        "filter": (node("src", "change_filter"), "changed", []),
+        "edge": (node("src", "edge_detect"), "rising", [_event("read", False), _event("read", True)]),
+        "telegram": (node("src", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}), "changed", [_event("src", True)]),
+    }[kind]
+    last = ("relay", "out") if through else ("src", pulse_handle)
+    flow = FlowData.model_validate(
+        {
+            "nodes": [
+                source,
+                node("read", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                *([node("relay", through)] if through else []),
+                node("secs", "const_value", {"value": "600", "data_type": "number"}),
+                node("cd", "countdown", {"output_interval_s": 3600, **(config or {})}),
+                node("w_run", "datapoint_write", {"datapoint_id": str(TEXT_DP)}),
+            ],
+            "edges": [
+                *([_edge("read", "src", "value", "in")] if kind in ("filter", "edge") else []),
+                *([_edge("src", "relay", pulse_handle, "in1")] if through else []),
+                _edge(last[0], "cd", last[1], target),
+                _edge("secs", "cd", "value", "seconds"),
+                _edge("cd", "w_run", "running", "value"),
+            ],
+        }
+    )
+    return flow, events
+
+
+@pytest.mark.parametrize("through", [None, "or"])
+@pytest.mark.parametrize("kind", ["cron", "filter", "edge", "telegram"])
+def test_every_pulse_starts_even_without_a_run_in_between(clock: _Clock, kind: str, through: str | None) -> None:
+    """A start that changes nothing shows nothing, so no run lowers the input before the next pulse."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow, events = _pulsed_flow(kind, through=through, config={"restart_policy": "restart_if_longer"})
+        manager._graphs["g"] = ("G", True, flow)
+        begin = clock.now
+        for number, seconds in enumerate((0, 0, 10)):
+            clock.now += seconds
+            for event in events or [_event("read", number + 1)]:
+                await manager._execute_graph("g", "G", flow, event)
+            await _settle(manager)
+        assert manager._countdowns["g"]["cd"].target == begin + 610
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_every_pulse_of_a_burst_counts_while_a_write_is_pending(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow, events = _pulsed_flow("cron", through="or", config={"restart_policy": "extend"})
+        manager._graphs["g"] = ("G", True, flow)
+        release = asyncio.Event()
+
+        async def publish(_event: object) -> None:
+            await release.wait()
+
+        manager._event_bus.publish.side_effect = publish
+        runs = []
+        for _ in range(3):
+            runs.append(asyncio.create_task(manager._execute_graph("g", "G", flow, events[0])))
+            await _settle(manager)
+        release.set()
+        await asyncio.gather(*runs)
+        await _settle(manager)
+        assert manager._countdowns["g"]["cd"].total_s == 1800
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("target", ["start", "stop"])
+@pytest.mark.parametrize("kind", ["filter", "edge"])
+def test_a_pulse_that_did_not_fire_is_no_level_behind_a_not(clock: _Clock, kind: str, target: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow, _events = _pulsed_flow(kind, through="not", target=target)
+        manager._graphs["g"] = ("G", True, flow)
+        if target == "stop":
+            manager._countdowns["g"] = {"cd": CountdownState(total_s=600, target=clock.now + 600)}
+        await manager._execute_graph("g", "G", flow, _event("other", 1))
+        await _settle(manager)
+        assert manager._countdown_active("g", "cd") is (target == "stop")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("kind", ["cron", "filter"])
+def test_a_pulse_on_start_is_no_event_for_a_held_stop(clock: _Clock, kind: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow, events = _pulsed_flow(kind, through=None)
+        data = flow.model_dump()
+        data["edges"].append(_edge("other", "cd", "value", "stop"))
+        flow = FlowData.model_validate(data)
+        manager._graphs["g"] = ("G", True, flow)
+        manager._countdowns["g"] = {"cd": CountdownState(prev_stop=True)}
+        event = events[0] if events else _event("read", 1)
+        await manager._execute_graph("g", "G", flow, {**event, "other": {"value": True, "changed": False}})
+        await _settle(manager)
+        assert manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_held_value_behind_a_pulsed_filter_is_no_event(clock: _Clock) -> None:
+    """A pulse reaches the second filter, but its "out" is a level: held true, it starts once."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = FlowData.model_validate(
+            {
+                "nodes": [
+                    node("read", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                    node("first", "change_filter"),
+                    node("second", "change_filter"),
+                    node("secs", "const_value", {"value": "600", "data_type": "number"}),
+                    node("cd", "countdown", {"output_interval_s": 3600}),
+                ],
+                "edges": [
+                    _edge("read", "first", "value", "in"),
+                    _edge("first", "second", "changed", "in"),
+                    _edge("second", "cd", "out", "start"),
+                    _edge("secs", "cd", "value", "seconds"),
+                ],
+            }
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        begin = clock.now
+        for number in range(2):
+            await manager._execute_graph("g", "G", flow, _event("read", number))
+            await _settle(manager)
+            clock.now += 10
+        assert manager._countdowns["g"]["cd"].target == begin + 600
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
