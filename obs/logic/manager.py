@@ -1899,6 +1899,8 @@ class LogicManager:
         self._hems_waking: set[tuple[str, str]] = set()
         # The sheet run currently executing for each (graph id, node id).
         self._hems_runs: dict[tuple[str, str], asyncio.Future] = {}  # type: ignore[type-arg]
+        # alarm_ack repetition runs in flight; never cut short (see _alarm_ack_run).
+        self._alarm_runs: dict[tuple[str, str], asyncio.Future] = {}  # type: ignore[type-arg]
         # Runs (by run tag) that acted outside the graph; see _undo_hems_run.
         self._hems_acted_runs: set[object] = set()
         self._hems_run_ids = itertools.count(1)
@@ -2007,7 +2009,7 @@ class LogicManager:
         await asyncio.gather(*timer_tasks, return_exceptions=True)
         # A HEMS or timer run in flight is never cut short (see _hems_run): let
         # it finish before the bus goes away, within a bound.
-        if runs := [run for run in (*self._hems_runs.values(), *self._timer_runs.values()) if not run.done()]:
+        if runs := [run for run in (*self._hems_runs.values(), *self._timer_runs.values(), *self._alarm_runs.values()) if not run.done()]:
             _done, pending = await asyncio.wait(runs, timeout=_HEMS_STOP_TIMEOUT_S)
             for run in pending:
                 run.cancel()  # past the bound: it must not publish once the bus is gone
@@ -3246,7 +3248,7 @@ class LogicManager:
                 entry = self._graphs.get(graph_id)
                 if entry and entry[1]:  # still exists and enabled
                     g_name, _, flow = entry
-                    await self._execute_graph(graph_id, g_name, flow, {node_id: {"_tick": True}})
+                    await self._alarm_ack_run(graph_id, node_id, g_name, flow)
                     logger.debug("Alarm acknowledgement graph %s (%s) node %s repeated", graph_id[:8], g_name, node_id[:8])
                     after = self._hysteresis.get(graph_id, {}).get(node_id, {})
                     if alarm_ack.next_due(after) == due:
@@ -3260,6 +3262,30 @@ class LogicManager:
             except Exception:
                 logger.exception("Alarm acknowledgement loop error graph=%s node=%s", graph_id[:8], node_id[:8])
                 await asyncio.sleep(60)  # back-off on unexpected errors
+
+    async def _alarm_ack_run(self, graph_id: str, node_id: str, name: str, flow: FlowData) -> None:
+        """Run the sheet for an alarm_ack repetition — one run per node at a time, never cut short.
+
+        The block counts the repetition and plans the next one before the
+        notification goes out, so a reload that cancelled the run between the
+        two would lose that repetition: the last one of ``max_repeats`` would
+        never be sent. Like ``_hems_run``, the run is its own task: cancelling
+        the loop leaves it running to the end, and a loop restarted meanwhile
+        waits for it instead of repeating in parallel.
+        """
+        key = (graph_id, node_id)
+        while (previous := self._alarm_runs.get(key)) is not None and not previous.done():
+            await asyncio.wait({previous})
+        run = asyncio.ensure_future(self._execute_graph(graph_id, name, flow, {node_id: {"_tick": True}}))
+        self._alarm_runs[key] = run
+        run.add_done_callback(lambda done: self._alarm_ack_run_finished(key, done))
+        await asyncio.wait({run})  # never cancels the run; a failure is logged once, by the callback
+
+    def _alarm_ack_run_finished(self, key: tuple[str, str], run: asyncio.Future) -> None:  # type: ignore[type-arg]
+        if self._alarm_runs.get(key) is run:
+            del self._alarm_runs[key]
+        if not run.cancelled() and (exc := run.exception()) is not None:
+            logger.error("Alarm acknowledgement run error graph=%s node=%s", key[0][:8], key[1][:8], exc_info=exc)
 
     async def _hems_loop(self, graph_id: str, node_id: str) -> None:
         """Periodically re-evaluates a hems_surplus node so it regulates without any event.

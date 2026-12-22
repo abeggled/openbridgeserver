@@ -60,7 +60,7 @@ Den Ausgang **Melden** auf den Trigger und **Text** auf den Nachricht-Eingang ei
 | Eingang | Bedeutung |
 |---|---|
 | **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. |
-| **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. Hatte das Objekt bisher keinen Wert, gilt sein erster Wert nur als Ausgangswert und quittiert nicht. |
+| **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. Hatte das Objekt bisher keinen Wert, gilt sein erster Wert nur als Ausgangswert und quittiert nicht. Ein Impuls, z. B. von einem **Trigger**, quittiert jedes Mal. |
 | **Nachricht** | Ersetzt den eingestellten Meldungstext, solange er einen Wert hat. |
 | **Intervall (min)** | Ersetzt das eingestellte Wiederholintervall, solange er eine Zahl grösser 0 hat. |
 
@@ -93,7 +93,10 @@ Wird er wahr, solange der vorherige Alarm noch unquittiert ist, bleibt es dersel
 
 Der Baustein plant die Wiederholungen selbst und braucht keinen Zeit-Baustein. Ein offener
 Alarm übersteht einen Neustart und ein erneutes Speichern des Logikblatts; dabei wird er nicht
-neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, folgt danach einmal.
+neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, folgt danach einmal —
+außer **Alarm** ist inzwischen falsch: Mit *Alarm erlischt von selbst* endet der Alarm dann,
+statt wiederholt zu werden. Eine Wiederholung, die gerade versendet wird, geht auch beim Speichern
+des Logikblatts noch hinaus.
 
 ### Beispiel: Wassermelder mit Quittierung
 

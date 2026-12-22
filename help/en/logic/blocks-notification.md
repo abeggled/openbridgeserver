@@ -56,7 +56,7 @@ Connect **Report** to the trigger and **Text** to the message input of a
 | Input | Meaning |
 |---|---|
 | **Alarm** | True = the alarm condition is present. An empty value changes nothing. |
-| **Acknowledge** | Acknowledges on a change from false to true. An object that stays true does not acknowledge a later alarm; it has to become false first. If the object had no value so far, its first value is only a starting point and does not acknowledge. |
+| **Acknowledge** | Acknowledges on a change from false to true. An object that stays true does not acknowledge a later alarm; it has to become false first. If the object had no value so far, its first value is only a starting point and does not acknowledge. A pulse, e.g. from a **Trigger**, acknowledges every time. |
 | **Message** | Replaces the configured message text while it has a value. |
 | **Interval (min)** | Replaces the configured repeat interval while it holds a number greater than 0. |
 
@@ -90,7 +90,9 @@ alarm.
 
 The block schedules its repetitions itself and needs no timer block. An open alarm survives a
 restart and a new save of the logic sheet without being reported again. A repetition that fell
-due during a restart follows once afterwards.
+due during a restart follows once afterwards — unless **Alarm** is false by then: with *Alarm
+clears by itself* the alarm then ends instead of being repeated. A repetition being sent when the
+logic sheet is saved still goes out.
 
 ### Example: water detector with acknowledgement
 

@@ -14,9 +14,13 @@ once. A new episode starts only on a new rising edge of ``alarm``.
 
 Both edges count only on a value that arrived in the run itself (``arrived``):
 a run started by another object merely re-supplies cached values, and an edge
-taken there would be used up where its notification cannot go out. The first
-known ``ack`` level is only a baseline, and a cached value may set it; an
-acknowledgement needs an observed change from false to true.
+taken there would be used up where its notification cannot go out. Two cached
+levels count all the same: a false ``alarm`` on the block's own scheduler run
+(the sensor cleared while the server was down; that run sends the report) and a
+false ``ack`` on any run (a trigger output that did not fire supplies it, so
+every pulse acknowledges on its own). The first known ``ack`` level is only a
+baseline, and a cached value may set it; an acknowledgement needs an observed
+change from false to true.
 
 Repetitions are sent only on the block's own scheduler runs (``tick``): the
 manager passes a notification on only when its trigger is fresh in the run,
@@ -111,11 +115,19 @@ def evaluate(
     previous_alarm = state.get("alarm_level")
     previous_ack = state.get("ack_level")
 
-    alarm_in = inputs.get("alarm") if arrived is None or "alarm" in arrived else None
+    alarm_in = inputs.get("alarm")
+    if arrived is not None and "alarm" not in arrived and not (tick and alarm_in is not None and to_bool(alarm_in) is False):
+        # A cached level starts no episode. Only on the block's own run, whose
+        # report goes out, does a known false level count, e.g. a sensor that
+        # cleared while the server was down.
+        alarm_in = None
     alarm = previous_alarm if alarm_in is None else to_bool(alarm_in)
     ack_in = inputs.get("ack")
-    if arrived is not None and "ack" not in arrived and previous_ack is not None:
-        ack_in = None  # a cached value only sets a baseline that is still unknown
+    if arrived is not None and "ack" not in arrived and previous_ack is not None and to_bool(ack_in) is not False:
+        # A cached true only sets a baseline that is still unknown. A false
+        # always counts: a trigger output that did not fire supplies it, and
+        # a release never acknowledges, it only re-arms the next pulse.
+        ack_in = None
     ack = previous_ack if ack_in is None else to_bool(ack_in)
     state["alarm_level"] = alarm
     state["ack_level"] = ack
