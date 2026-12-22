@@ -122,6 +122,35 @@ im selben Lauf aus, der auch den Impuls startet, schreibt es noch den Zustand vo
 - **Löschen:** Wird das Logikblatt oder der Impuls-Block gelöscht, endet auch der Impuls; ein
   Datenpunkt, den er geschrieben hat, behält seinen letzten Wert.
 
+## Countdown {#logic-block-countdown}
+
+Zählt eine Restzeit herunter und gibt sie als Zahl und als fertigen Text aus — z. B. für
+„Bewässerung läuft noch 20 Minuten“ oder die Restlaufzeit der Sauna. Eine steigende Flanke oder ein
+erneutes Wahr-Telegramm am Eingang **Start** übernimmt **Stunden**, **Minuten** und **Sekunden** und
+startet den Countdown; nicht verbundene Zeiteingänge zählen als 0.
+
+- **Ausgänge:** **Stunden**, **Minuten** und **Sekunden** teilen die Restzeit auf, **Text** zeigt sie
+  formatiert, **Restzeit (s)** und **Fortschritt (%)** eignen sich für Balken und Vergleiche.
+  **Läuft** ist auch während einer Pause wahr.
+- **Ende und Abbruch:** Bei 0 löst **Abgelaufen** einmal aus. **Stopp** vor dem Ablauf löst
+  stattdessen **Abgebrochen** aus. Kommen Start und Stopp im selben Durchlauf, gewinnt Stopp. Ein
+  Start mit der Dauer 0 löst **Abgelaufen** sofort aus.
+- **Pause:** Solange der Eingang wahr ist, bleibt die Restzeit stehen; danach läuft sie ohne Verlust
+  weiter.
+- **Erneuter Start** (`restart_policy`): `restart` beginnt mit der vollen Zeit neu, `ignore` ignoriert
+  den Start, `extend` addiert die neue Zeit zur Restzeit, `restart_if_longer` startet nur neu, wenn
+  die neue Zeit länger ist als die Restzeit.
+- **Ausgabetakt** (`output_interval_s`): Abstand der Ausgaben in Sekunden, mindestens 0,5. Das
+  Logikblatt läuft nur, wenn sich die angezeigte Restzeit ändert.
+- **Textformat** (`text_format`): `hh:mm:ss`, `mm:ss` oder `auto` (Stunden nur, wenn nötig).
+- **Ruhetext:** Ohne laufenden Countdown zeigt **Text** den Wert des Eingangs **Ruhetext**, sonst den
+  konfigurierten Text (`idle_text`).
+- **Neustart des Servers** (`on_server_restart`): `resume` setzt den Countdown mit der richtigen
+  Restzeit fort; ist er inzwischen abgelaufen, löst **Abgelaufen** einmal nach. `cancel` verwirft
+  ihn. Mit `persist_state` = falsch wird sein Zustand nicht gespeichert.
+- **Deaktivieren oder Löschen** des Logikblatts verwirft den Countdown, ohne **Abgebrochen**
+  auszulösen.
+
 ## Betriebsstunden {#logic-block-operating-hours}
 
 Zählt Betriebsstunden, solange der **Aktiv**-Eingang wahr ist. Der **Reset**-Eingang setzt den

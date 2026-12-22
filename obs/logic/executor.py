@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
-from obs.logic import hems_surplus
+from obs.logic import countdown, hems_surplus
 from obs.logic.booleans import to_bool
 from obs.logic.graph_analysis import TICK_BOUNDARY_NODE_TYPES, analyze_topology
 from obs.logic.models import FlowData, LogicNode
@@ -332,6 +332,9 @@ class GraphExecutor:
         self.run_tag: object | None = None
         # Set by LogicManager per graph run: the timer_pulse blocks that are on.
         self.active_pulses: frozenset[str] = frozenset()
+        # Set by LogicManager per graph run: what each countdown block shows
+        # (obs.logic.countdown.view, plus the pulses of the run that sends them).
+        self.countdowns: dict[str, dict[str, Any]] = {}
         self.app_config = app_config or {}
         self.input_capture = input_capture
         # Parsed/filtered calendar results are runtime-only and intentionally
@@ -2662,6 +2665,23 @@ class GraphExecutor:
                 # The manager starts and ends the pulse and hands each run the
                 # pulses that are on, so every run in between sees the level.
                 return {"out": node.id in self.active_pulses}
+
+            case "countdown":
+                # The manager owns the countdown (issue #1165): it reads the
+                # control inputs below once the run is complete, ticks the
+                # block in runs of its own and hands every run what it shows.
+                result = countdown.outputs(self.countdowns.get(node.id), d, inputs.get("default_text"))
+                result.update(
+                    {
+                        "_start": inputs.get("start"),
+                        "_stop": inputs.get("stop"),
+                        "_pause": inputs.get("pause"),
+                        "_hours": inputs.get("hours"),
+                        "_minutes": inputs.get("minutes"),
+                        "_seconds": inputs.get("seconds"),
+                    }
+                )
+                return result
 
             case "value_sequence":
                 # The manager owns the async task; execution only exposes the

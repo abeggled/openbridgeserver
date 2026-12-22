@@ -33,6 +33,7 @@ from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
 from time import monotonic, perf_counter
+from time import time as wall_time
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -41,6 +42,7 @@ import httpx
 
 from obs.core.json import jsonable
 from obs.core.url_values import encode_url_value
+from obs.logic import countdown as countdown_engine
 from obs.logic import hems_surplus
 from obs.logic.executor import (
     GraphExecutor,
@@ -79,6 +81,11 @@ _run_logic_debug_serialization_in_worker = asyncio.to_thread
 # die asyncio.to_thread für das WoL-Paket ersetzen, sie nicht mit abfangen.
 _resolve_api_client_targets_in_worker = asyncio.to_thread
 _MISSING_STATE = object()
+
+
+def _countdown_now() -> float:
+    """The wall clock the countdown blocks run on (patched in tests)."""
+    return wall_time()
 
 
 @dataclass
@@ -305,6 +312,7 @@ _INIT_EXCLUDED_NODE_TYPES = frozenset(
         "timer_delay",
         "timer_pulse",
         "timer_cron",
+        "countdown",
         "ical",
         "missing_node",
         "python_script",
@@ -1961,6 +1969,16 @@ class LogicManager:
         self._timer_runs: dict[tuple[str, str], asyncio.Future] = {}  # type: ignore[type-arg]
         # A timer run in flight -> marks its timer due if stop() gives up on it before it acted.
         self._timer_cut_hooks: dict[asyncio.Future, Callable[[], None]] = {}  # type: ignore[type-arg]
+        # Countdown blocks (issue #1165): their state per graph and node; per
+        # (graph id, node id) the task ticking each, the cascade depth of a run
+        # still to publish, the event it waits on and the values a run last showed.
+        self._countdowns: dict[str, dict[str, countdown_engine.CountdownState]] = {}
+        self._countdown_tasks: dict[tuple[str, str], asyncio.Task] = {}  # type: ignore[type-arg]
+        self._countdown_pending: dict[tuple[str, str], int] = {}
+        self._countdown_wakes: dict[tuple[str, str], asyncio.Event] = {}
+        self._countdown_shown: dict[tuple[str, str], dict[str, Any]] = {}
+        # Sheets whose persisted countdown state has been taken over.
+        self._countdowns_adopted: set[str] = set()
         # application-level config (e.g. timezone) — loaded from app_settings table
         self._app_config: dict[str, Any] = {
             "timezone": "Europe/Zurich",
@@ -1984,6 +2002,8 @@ class LogicManager:
         self._start_cron_tasks()
         self._adopt_persisted_timer_state()
         self._resume_timers()
+        self._adopt_persisted_countdowns()
+        self._resume_countdowns()
         await self._persist_dirty_timers()
         logger.info("LogicManager started — %d graphs loaded", len(self._graphs))
 
@@ -2021,6 +2041,9 @@ class LogicManager:
                     if not run.done() and (cut := self._timer_cut_hooks.get(run)) is not None:
                         cut()
         self._cancel_sequence_tasks()
+        countdown_tasks = list(self._countdown_tasks.values())
+        self._cancel_countdown_tasks()
+        await asyncio.gather(*countdown_tasks, return_exceptions=True)
         # Pending timers resume after the restart only from what is saved.
         await self._persist_dirty_timers()
 
@@ -2114,6 +2137,8 @@ class LogicManager:
         self._start_cron_tasks()
         self._adopt_persisted_timer_state()
         self._resume_timers()
+        self._adopt_persisted_countdowns()
+        self._resume_countdowns()
         await self._persist_dirty_timers()
 
     # ── App Config ────────────────────────────────────────────────────────
@@ -2962,6 +2987,335 @@ class LogicManager:
                 # A retrigger during the end run set a new deadline: the loop starts it again.
         finally:
             self._release_timer_slot((graph_id, node_id))
+
+    # ── Countdowns (issue #1165) ──────────────────────────────────────────
+    #
+    # A countdown runs on a wall-clock target (obs.logic.countdown). Every run
+    # of its sheet shows the remaining time as it stands (_countdown_views); the
+    # manager reads the start / stop / pause inputs once a run is complete
+    # (_apply_countdown_inputs) and has a run of its own show a change. While
+    # it counts down, one task per block ticks it on whole output intervals
+    # before the target, running the sheet only when the shown values changed,
+    # and fires "finished" at the end. The state is persisted with the node
+    # state; after a restart on_server_restart decides whether it resumes.
+
+    def _countdown_views(self, graph_id: str, flow: FlowData, overrides: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """What every countdown of a sheet shows in a run with *overrides*.
+
+        The run a countdown's task started for it (its override) also carries
+        the pulses the task took along.
+        """
+        states = self._countdowns.get(graph_id, {})
+        if not states:
+            return {}
+        now = _countdown_now()
+        views: dict[str, dict[str, Any]] = {}
+        for node in flow.nodes:
+            if node.type != "countdown" or node.id not in states:
+                continue
+            shown = countdown_engine.view(states[node.id], now)
+            self._countdown_shown[(graph_id, node.id)] = dict(shown)
+            tick = overrides.get(node.id, {})
+            if tick.get("_countdown_tick"):
+                shown["finished"] = bool(tick.get("_finished"))
+                shown["aborted"] = bool(tick.get("_aborted"))
+            views[node.id] = shown
+        return views
+
+    @staticmethod
+    def _countdown_fresh_edge(
+        node_id: str,
+        handle: str,
+        input_sources: dict[tuple[str, str], tuple[str, str]],
+        overrides: dict[str, dict[str, Any]],
+        node_types: dict[str, str],
+        discrete_pulses: Callable[[set[str]], set[tuple[str, str]]],
+    ) -> bool:
+        """Did a new event reach *handle* this run, even if its level stayed high?
+
+        A TRUE telegram a Read Object wired straight to it received in this run
+        (a push button repeating "1"), or a discrete pulse of the block feeding
+        it (a Change Filter's "changed", an edge, a delay firing).
+        """
+        source = input_sources.get((node_id, handle))
+        if source is None:
+            return False
+        source_id, source_handle = source
+        if node_types.get(source_id) == "datapoint_read":
+            return GraphExecutor._to_bool(overrides.get(source_id, {}).get("changed"))
+        return (source_id, source_handle) in discrete_pulses({source_id})
+
+    def _apply_countdown_inputs(
+        self,
+        graph_id: str,
+        node: Any,
+        output: dict[str, Any],
+        logic_depth: int,
+        fresh_edge: Callable[[str], bool],
+    ) -> None:
+        """Apply what a completed run fed a countdown's control inputs.
+
+        Stop wins over a start in the same run. None (nothing arrived, a failed
+        producer) is no level and moves nothing.
+        """
+        if "__error__" in output:
+            return
+        current = self._current_timer_node(graph_id, node)
+        if current is None:
+            return
+        nodes = self._countdowns.setdefault(graph_id, {})
+        state = nodes.get(node.id) or countdown_engine.CountdownState()
+        before = countdown_engine.to_persisted(state)
+        now = _countdown_now()
+        shown_before = countdown_engine.view(state, now)
+
+        def edge(handle: str, previous: bool) -> tuple[bool, bool]:
+            raw = output.get(f"_{handle}")
+            if raw is None:
+                return previous, False
+            level = GraphExecutor._to_bool(raw)
+            return level, level and (not previous or fresh_edge(handle))
+
+        pause = output.get("_pause")
+        if pause is not None:
+            countdown_engine.set_pause(state, GraphExecutor._to_bool(pause), now)
+        state.prev_stop, stopped = edge("stop", state.prev_stop)
+        state.prev_start, started = edge("start", state.prev_start)
+        if stopped:
+            countdown_engine.stop(state)
+        elif started:
+            duration = countdown_engine.duration_s(output.get("_hours"), output.get("_minutes"), output.get("_seconds"))
+            countdown_engine.start(state, duration, countdown_engine.restart_policy(current.data.get("restart_policy")), now)
+        if countdown_engine.to_persisted(state) != before:
+            self._timer_dirty.add(graph_id)
+        if state.idle:
+            nodes.pop(node.id, None)
+            if not nodes:
+                self._countdowns.pop(graph_id, None)
+        else:
+            nodes[node.id] = state
+        if countdown_engine.view(state, now) != shown_before or state.finished or state.aborted:
+            self._request_countdown_run(graph_id, node.id, logic_depth + 1)
+        elif state.target != before["cd_target"]:
+            # Paused or resumed: the shown time is the same, but the ticking
+            # ends or has to start again.
+            self._ensure_countdown_task(graph_id, node.id)
+
+    def _request_countdown_run(self, graph_id: str, node_id: str, depth: int) -> None:
+        """Have the block's task run the sheet (at cascade *depth*) to show its state."""
+        key = (graph_id, node_id)
+        pending = self._countdown_pending.get(key)
+        self._countdown_pending[key] = depth if pending is None else min(pending, depth)
+        self._ensure_countdown_task(graph_id, node_id)
+
+    def _ensure_countdown_task(self, graph_id: str, node_id: str) -> None:
+        key = (graph_id, node_id)
+        if (wake := self._countdown_wakes.get(key)) is not None:
+            wake.set()
+        task = self._countdown_tasks.get(key)
+        if (task is None or task.done()) and not self._timers_stopping:
+            self._countdown_tasks[key] = asyncio.create_task(self._run_countdown(graph_id, node_id), name=f"countdown-{graph_id[:8]}-{node_id[:8]}")
+
+    def _countdown_states_to_persist(self, graph_id: str, node_ids: set[str] | None) -> dict[str, dict[str, Any]]:
+        """Countdown state of a sheet as node state; *node_ids* limits it to persisted nodes."""
+        return {
+            node_id: countdown_engine.to_persisted(state)
+            for node_id, state in self._countdowns.get(graph_id, {}).items()
+            if node_ids is None or node_id in node_ids
+        }
+
+    def _adopt_persisted_countdowns(self) -> None:
+        """Take the countdown state restored with the node state over — once per sheet.
+
+        Only at the first load of a sheet (a restart): later loads keep the
+        manager's own state. on_server_restart decides what a countdown that
+        was active does: "resume" goes on with the right remaining time and
+        fires "finished" once if the end passed meanwhile, "cancel" drops it.
+        """
+        now = _countdown_now()
+        for graph_id, (_name, _enabled, flow) in list(self._graphs.items()):
+            adopting = graph_id not in self._countdowns_adopted
+            self._countdowns_adopted.add(graph_id)
+            hyst = self._hysteresis.get(graph_id)
+            if not hyst:
+                continue
+            for node in flow.nodes:
+                saved = hyst.pop(node.id, None) if node.type == "countdown" else None
+                if not adopting or not isinstance(saved, dict) or node.data.get("persist_state") is False:
+                    if isinstance(saved, dict):
+                        self._timer_dirty.add(graph_id)  # rewritten without the row's stale entry
+                    continue
+                state = countdown_engine.from_persisted(saved)
+                if (state.active or state.finished or state.aborted) and node.data.get("on_server_restart") == "cancel":
+                    state.target = state.paused_left = None
+                    state.total_s = 0
+                    state.finished = state.aborted = False
+                    self._timer_dirty.add(graph_id)
+                elif state.active:
+                    countdown_engine.clamp_target(state, now)
+                    if countdown_engine.due(state, now):
+                        countdown_engine.finish(state)  # ended while the server was down
+                        self._timer_dirty.add(graph_id)
+                if state.idle:
+                    continue
+                self._countdowns.setdefault(graph_id, {})[node.id] = state
+                if state.active or state.finished or state.aborted:
+                    # Shown at once: the data points still hold what was written before the restart.
+                    self._countdown_pending[(graph_id, node.id)] = 0
+
+    def _resume_countdowns(self) -> None:
+        """Prune countdown state and tick every countdown without a task (save, restart, reactivation).
+
+        A countdown whose sheet is gone or disabled, or whose block a save
+        removed, is dropped; disabling a sheet aborts its countdowns silently.
+        """
+        now = _countdown_now()
+        for graph_id, nodes in list(self._countdowns.items()):
+            entry = self._graphs.get(graph_id)
+            types = {node.id: node.type for node in entry[2].nodes} if entry is not None else {}
+            enabled = entry is not None and entry[1]
+            for node_id, state in list(nodes.items()):
+                key = (graph_id, node_id)
+                if not enabled or types.get(node_id) != "countdown":
+                    del nodes[node_id]
+                    self._drop_countdown_runtime(key)
+                    self._timer_dirty.add(graph_id)
+                    continue
+                if countdown_engine.clamp_target(state, now):
+                    self._timer_dirty.add(graph_id)
+                if state.active or state.finished or state.aborted or key in self._countdown_pending:
+                    self._ensure_countdown_task(graph_id, node_id)
+            if not nodes:
+                del self._countdowns[graph_id]
+        for key in [key for key in self._countdown_pending if key[1] not in self._countdowns.get(key[0], {})]:
+            self._countdown_pending.pop(key, None)
+
+    def _drop_countdown_runtime(self, key: tuple[str, str]) -> None:
+        task = self._countdown_tasks.pop(key, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        self._countdown_pending.pop(key, None)
+        self._countdown_wakes.pop(key, None)
+        self._countdown_shown.pop(key, None)
+
+    def _cancel_countdown_tasks(self) -> None:
+        for key in list(self._countdown_tasks):
+            task = self._countdown_tasks.pop(key)
+            task.cancel()
+
+    def _forget_countdowns(self, graph_id: str) -> None:
+        """Cancel and drop every countdown of a deleted sheet."""
+        self._countdowns.pop(graph_id, None)
+        self._countdowns_adopted.discard(graph_id)
+        for key in {*self._countdown_tasks, *self._countdown_pending, *self._countdown_wakes, *self._countdown_shown}:
+            if key[0] == graph_id:
+                self._drop_countdown_runtime(key)
+
+    async def _run_countdown(self, graph_id: str, node_id: str) -> None:
+        """Tick one countdown: show its changes, end it on time, then sleep to the next tick."""
+        key = (graph_id, node_id)
+        wake = self._countdown_wakes.setdefault(key, asyncio.Event())
+        try:
+            while True:
+                state = self._countdowns.get(graph_id, {}).get(node_id)
+                if state is None:
+                    return
+                now = _countdown_now()
+                if countdown_engine.clamp_target(state, now):
+                    self._timer_dirty.add(graph_id)
+                if countdown_engine.due(state, now):
+                    countdown_engine.finish(state)
+                    self._timer_dirty.add(graph_id)
+                    self._countdown_pending[key] = min(self._countdown_pending.get(key, 0), 0)
+                depth = self._countdown_pending.pop(key, None)
+                if depth is None and (state.finished or state.aborted):
+                    depth = 0
+                if depth is None and state.target is not None and countdown_engine.view(state, now) != self._countdown_shown.get(key):
+                    depth = 0  # the next tick: a new remaining time to show
+                if depth is not None:
+                    wake.clear()
+                    if not await self._run_countdown_graph(graph_id, node_id, state, depth):
+                        return  # the sheet is disabled or lost the block: reload() drops it
+                    continue
+                if state.idle:
+                    self._drop_idle_countdown(graph_id, node_id, state)
+                    return
+                node = self._timer_node(graph_id, node_id)
+                wake_at = countdown_engine.next_wake(state, now, countdown_engine.interval_s(node.data.get("output_interval_s") if node else None))
+                if wake_at is None:
+                    return  # paused or idle: the run that changes that starts a task again
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), max(0.0, wake_at - now))
+                except TimeoutError:
+                    pass
+        finally:
+            if self._countdown_tasks.get(key) is asyncio.current_task():
+                del self._countdown_tasks[key]
+
+    def _drop_idle_countdown(self, graph_id: str, node_id: str, state: countdown_engine.CountdownState) -> None:
+        nodes = self._countdowns.get(graph_id, {})
+        if nodes.get(node_id) is state:
+            del nodes[node_id]
+            if not nodes:
+                self._countdowns.pop(graph_id, None)
+
+    async def _run_countdown_graph(self, graph_id: str, node_id: str, state: countdown_engine.CountdownState, depth: int) -> bool:
+        """Run the sheet to show a countdown, with the pulses it still owes.
+
+        A run at the cascade limit waits _TIMER_NEW_CASCADE_S and starts a new
+        cascade, so a loop through data points cannot spin. A run a save made
+        obsolete before it acted is tried again, pulses included. False when
+        the sheet is disabled or no longer has the block.
+        """
+        key = (graph_id, node_id)
+        if depth >= _MAX_LOGIC_CASCADE_DEPTH:
+            logger.warning("Logic cascade depth limit reached: countdown graph=%s node=%s shown later", graph_id[:8], node_id[:8])
+            await asyncio.sleep(_TIMER_NEW_CASCADE_S)
+            depth = 0
+        entry = self._graphs.get(graph_id)
+        if entry is None:
+            # A save briefly unloads the sheet: try again once it is back.
+            self._countdown_pending[key] = depth
+            await asyncio.sleep(_TIMER_RETRY_DELAY_S)
+            return True
+        name, enabled, flow = entry
+        if not enabled or not any(node.id == node_id and node.type == "countdown" for node in flow.nodes):
+            return False
+        finished, aborted = state.finished, state.aborted
+        state.finished = state.aborted = False
+        # Noted here too, not only by the run (_countdown_views): a run that never
+        # gets that far must not leave the task looping on the same value.
+        self._countdown_shown[key] = countdown_engine.view(state, _countdown_now())
+        report: dict[str, Any] = {}
+        result: dict[str, Any] = {}
+        try:
+            result = await self._execute_graph(
+                graph_id,
+                name,
+                flow,
+                {node_id: {"_countdown_tick": True, "_finished": finished, "_aborted": aborted}},
+                logic_depth=depth,
+                obsolete_report=report,
+            )
+        except asyncio.CancelledError:
+            if not report.get("acted"):
+                state.finished, state.aborted = state.finished or finished, state.aborted or aborted
+                self._timer_dirty.add(graph_id)
+            raise
+        except Exception:
+            # Possibly after it acted: not repeated. The pause keeps a run that
+            # fails at once from spinning the task.
+            logger.exception("Countdown run failed graph=%s node=%s", graph_id[:8], node_id[:8])
+            await asyncio.sleep(_TIMER_RETRY_DELAY_S)
+            return True
+        if not result and report.get("obsolete") and not report.get("acted"):
+            state.finished, state.aborted = state.finished or finished, state.aborted or aborted
+            self._countdown_pending[key] = depth
+            await asyncio.sleep(_TIMER_RETRY_DELAY_S)
+        elif graph_id in self._timer_dirty and graph_id in self._graphs:
+            await self._persist_node_state(graph_id)
+        return True
 
     async def _load_app_config(self) -> None:
         """Load app-level settings (e.g. timezone) from the database."""
@@ -4332,6 +4686,8 @@ class LogicManager:
         graph_state = self._node_state.setdefault(graph_id, {})
         # One level per pulse for every pass of this run.
         active_pulses = self._active_pulses(graph_id)
+        # What every countdown shows in all passes of this run.
+        countdown_views = self._countdown_views(graph_id, flow, overrides)
         timer_epoch = self._timer_epochs.setdefault(graph_id, object())
         timer_run_seq = next(self._timer_run_seqs)
         run_started_at = monotonic()
@@ -4475,6 +4831,7 @@ class LogicManager:
 
             executor.run_tag = run_tag
             executor.active_pulses = active_pulses
+            executor.countdowns = countdown_views
             if not ical_nodes or execution_ical_prepared:
                 return executor
 
@@ -8678,6 +9035,21 @@ class LogicManager:
             if (current := self._current_timer_node(graph_id, node)) is not None:
                 self._start_timer(graph_id, current, logic_depth, triggered_at=run_started_at)
 
+        # ── Countdowns: start / stop edges and the pause level, read once
+        # the run is complete. A change is shown by a run of its own.
+        if timers_live:
+            for node in flow.nodes:
+                if node.type == "countdown" and self._current_timer_node(graph_id, node) is not None:
+                    self._apply_countdown_inputs(
+                        graph_id,
+                        node,
+                        outputs.get(node.id, {}),
+                        logic_depth,
+                        lambda handle, _node_id=node.id: self._countdown_fresh_edge(
+                            _node_id, handle, input_sources, overrides, _node_type_by_id, _discrete_pulse_handles
+                        ),
+                    )
+
         for node in flow.nodes:
             if node.type == "gate":
                 graph_state.setdefault(node.id, {})["gate_prev_open"] = GraphExecutor._to_bool(_current_input_value(node.id, "enable")) != bool(
@@ -8786,14 +9158,16 @@ class LogicManager:
                     if node_id not in current_nodes or node_id in no_persist:
                         continue
                     state_to_save[node_id] = _without_ical_runtime(node_state)
-                # Delay/pulse timers keep their state in the manager.
+                # Delay/pulse timers and countdowns keep their state in the manager.
                 state_to_save.update(self._timer_states_to_persist(graph_id, set(current_nodes) - no_persist))
+                state_to_save.update(self._countdown_states_to_persist(graph_id, set(current_nodes) - no_persist))
             else:
                 # During a semantic save, invalidate_cache() briefly removes
                 # the graph entry before reload() restores it.  Never let that
                 # cache gap serialize large calendar bodies or attempt metadata.
                 state_to_save = {node_id: _without_ical_runtime(node_state) for node_id, node_state in hyst.items()}
                 state_to_save.update(self._timer_states_to_persist(graph_id, None))
+                state_to_save.update(self._countdown_states_to_persist(graph_id, None))
             # _persist_default covers values json can't natively encode
             # (e.g. a change_filter holding a datetime.time/date from a KNX
             # DPT10/11 object, or bytes from an UNKNOWN-type DataPoint) —
@@ -9213,6 +9587,7 @@ class LogicManager:
         self._hysteresis.pop(graph_id, None)
         self._forget_timers(graph_id)
         self._timer_epochs.pop(graph_id, None)
+        self._forget_countdowns(graph_id)
         self._ical_result_caches.pop(graph_id, None)
         self._ical_cache_generations.pop(graph_id, None)
         for key in [key for key in self._ical_fetch_locks if key[0] == graph_id]:
