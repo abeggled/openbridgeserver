@@ -93,10 +93,13 @@ Wird er wahr, solange der vorherige Alarm noch unquittiert ist, bleibt es dersel
 
 Der Baustein plant die Wiederholungen selbst und braucht keinen Zeit-Baustein. Ein offener
 Alarm übersteht einen Neustart und ein erneutes Speichern des Logikblatts; dabei wird er nicht
-neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, folgt danach einmal —
-außer **Alarm** ist inzwischen falsch: Mit *Alarm erlischt von selbst* endet der Alarm dann,
-statt wiederholt zu werden. Eine Wiederholung, die gerade versendet wird, geht auch beim Speichern
-des Logikblatts noch hinaus.
+neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, folgt danach einmal.
+Nach dem Start gleicht der Baustein einen offenen Alarm einmal mit dem Eingang **Alarm** ab:
+Meldet das Objekt inzwischen falsch, endet ein Alarm mit *Alarm erlischt von selbst* oder ein
+bereits quittierter Alarm, statt wiederholt zu werden. Das gilt nur, wenn **Alarm** aus Objekten
+oder festen Werten stammt; der Ruhewert eines **Triggers** zwischen zwei Impulsen ist keine
+Entwarnung. Eine Wiederholung, die gerade versendet wird, geht auch beim Speichern des
+Logikblatts noch hinaus.
 
 ### Beispiel: Wassermelder mit Quittierung
 

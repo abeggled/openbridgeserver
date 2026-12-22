@@ -15,8 +15,10 @@ once. A new episode starts only on a new rising edge of ``alarm``.
 Both edges count only on a value that arrived in the run itself (``arrived``):
 a run started by another object merely re-supplies cached values, and an edge
 taken there would be used up where its notification cannot go out. Two cached
-levels count all the same: a false ``alarm`` on the block's own scheduler run
-(the sensor cleared while the server was down; that run sends the report) and a
+levels count all the same: a false ``alarm`` on the block's own scheduler run,
+when it comes from an object level (the sensor cleared while the server was
+down; that run sends the report; a Trigger's resting value between two pulses
+says nothing about the alarm, see ``level_alarm``), and a
 false ``ack`` on any run (a trigger output that did not fire supplies it, so
 every pulse acknowledges on its own). The first known ``ack`` level is only a
 baseline, and a cached value may set it; an acknowledgement needs an observed
@@ -105,21 +107,24 @@ def evaluate(
     *,
     tick: bool,
     arrived: set[str] | None = None,
+    level_alarm: bool = True,
 ) -> dict[str, Any]:
     """Advance the alarm by one run and return the block's outputs.
 
     ``state`` is updated in place. ``None`` on an input means "nothing
     arrived" and leaves its last level untouched. ``arrived`` names the
     inputs whose value arrived in this run; ``None`` means all of them.
+    ``level_alarm`` tells whether a cached ``alarm`` value is an object's
+    level (true) or may be the resting value of a pulse source (false).
     """
     previous_alarm = state.get("alarm_level")
     previous_ack = state.get("ack_level")
 
     alarm_in = inputs.get("alarm")
-    if arrived is not None and "alarm" not in arrived and not (tick and alarm_in is not None and to_bool(alarm_in) is False):
+    if arrived is not None and "alarm" not in arrived and not (tick and level_alarm and alarm_in is not None and to_bool(alarm_in) is False):
         # A cached level starts no episode. Only on the block's own run, whose
-        # report goes out, does a known false level count, e.g. a sensor that
-        # cleared while the server was down.
+        # report goes out, does a known false object level count, e.g. a sensor
+        # that cleared while the server was down.
         alarm_in = None
     alarm = previous_alarm if alarm_in is None else to_bool(alarm_in)
     ack_in = inputs.get("ack")

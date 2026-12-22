@@ -622,3 +622,94 @@ async def test_stop_waits_for_a_repetition_in_flight():
     loop.cancel()
     await manager.stop()
     assert done == [True]
+
+
+# ── Review round 3 of #1591 ────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_restart_ends_an_auto_alarm_without_a_repetition_due(acknowledged):
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(clear_mode="auto", max_repeats=1, end_message="Ende"))
+    await before.event(ALARM_DP, True)
+    if acknowledged:
+        await before.event(ACK_DP, True)
+    else:
+        before.backdate(6)
+        await before.run(TICK)  # the last repetition: none is planned after it
+    assert before.state["active"] is True
+    assert before.state["next_due"] is None
+    after = _restarted(before, {ALARM_DP: False, ACK_DP: acknowledged})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        waits = await _loop(after.manager, 1)
+    assert waits == [30.0]  # one comparison at the start, then idle
+    assert after.state["active"] is False
+    assert after.sent == ["Ende"]
+
+
+@pytest.mark.asyncio
+async def test_restart_keeps_an_open_alarm_whose_input_is_still_true():
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(clear_mode="auto", max_repeats=1))
+    await before.event(ALARM_DP, True)
+    await before.event(ACK_DP, True)
+    after = _restarted(before, {ALARM_DP: True, ACK_DP: True})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        waits = await _loop(after.manager, 2)
+    assert waits == [30.0, 30.0]  # compared once only
+    assert after.state["active"] is True
+    assert after.sent == []
+
+
+@pytest.mark.asyncio
+async def test_an_auto_alarm_from_a_trigger_keeps_repeating_between_its_pulses():
+    flow = _flow(
+        [node("cron", "timer_cron", {"cron": "0 12 * * *"})],
+        [edge("cron", "aa", "trigger", "alarm")],
+        clear_mode="auto",
+    )
+    flow.edges.pop(0)  # the alarm comes from the Trigger only
+    sheet = Sheet({ACK_DP: False}, flow)
+    await sheet.run({"cron": {"trigger": True}})
+    sheet.backdate(6)
+    await sheet.run(TICK)  # the Trigger's resting false is no all-clear
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+    assert sheet.state["active"] is True
+
+
+def _level_flow(nodes: list[dict], edges: list[dict]) -> FlowData:
+    return FlowData.model_validate({"nodes": [node("aa", "alarm_ack", {}), *nodes], "edges": edges})
+
+
+@pytest.mark.parametrize(
+    ("nodes", "edges", "level"),
+    [
+        # A Read Object reached twice through a comparison: still one level source.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("and", "and", {})],
+            [edge("ra", "and", "value", "in1"), edge("ra", "and", "value", "in2"), edge("and", "aa", "out", "alarm")],
+            True,
+        ),
+        # A constant behind a comparison is a level as well.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("c", "const_value", {"value": 30}), node("cmp", "compare", {})],
+            [edge("ra", "cmp", "value", "a"), edge("c", "cmp", "value", "b"), edge("cmp", "aa", "result", "alarm")],
+            True,
+        ),
+        # One Trigger among the sources is enough to make it a pulse.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
+            [edge("ra", "or", "value", "in1"), edge("cron", "or", "trigger", "in2"), edge("or", "aa", "out", "alarm")],
+            False,
+        ),
+        # Only the alarm input counts; an unwired one has no level source.
+        ([node("ra", "datapoint_read", {"datapoint_id": ACK_DP})], [edge("ra", "aa", "value", "ack")], False),
+    ],
+)
+def test_the_alarm_input_is_a_level_only_behind_object_levels(nodes, edges, level):
+    assert GraphExecutor(_level_flow(nodes, edges), {})._alarm_input_is_level("aa") is level

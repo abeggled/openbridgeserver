@@ -102,6 +102,12 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
         return text[:_JSON_PREVIEW_MAX_CHARS] + "…", True
 
 
+# Source blocks whose outputs are object levels: a cached value of theirs is
+# still the object's state. Any other source, e.g. a Trigger, supplies a
+# resting value between its pulses that says nothing about an alarm (#1588).
+_ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
+
+
 class NotWholeFloat(float):
     """A numeric Festwert that must not be written to an INTEGER object as an int (#1551).
 
@@ -378,6 +384,26 @@ class GraphExecutor:
         issues.extend(f"unknown variable ###{name}###" for name in resolved.unknown)
         issues.extend(resolved.errors)
         return resolved
+
+    def _alarm_input_is_level(self, node_id: str) -> bool:
+        """Whether every source block upstream of an alarm_ack's ``alarm`` input supplies a level (#1588)."""
+        node_types = {node.id: node.type for node in self.flow.nodes}
+        incoming: dict[str, list[str]] = {}
+        for edge in self.flow.edges:
+            incoming.setdefault(edge.target, []).append(edge.source)
+        pending = [edge.source for edge in self.flow.edges if edge.target == node_id and (edge.targetHandle or "in") == "alarm"]
+        seen: set[str] = set()
+        sources: set[str | None] = set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current in incoming:
+                pending.extend(incoming[current])
+            else:
+                sources.add(node_types.get(current))
+        return bool(sources) and sources <= _ALARM_LEVEL_SOURCE_TYPES
 
     def _event_reached_handles(self, input_overrides: dict[str, dict[str, Any]], sources: frozenset[str]) -> dict[str, set[str]]:
         """Input handles fed, directly or through other blocks, by this run's events.
@@ -3024,7 +3050,15 @@ class GraphExecutor:
                 # object would use up the edge where no notification can go out.
                 state = self.hysteresis_state.setdefault(node.id, {})
                 arrived = self._event_input_handles.get(node.id, set()) if self._event_input_handles is not None else None
-                return alarm_ack.evaluate(d, inputs, state, _datetime.now(_UTC), tick=bool(inputs.get("_tick")), arrived=arrived)
+                return alarm_ack.evaluate(
+                    d,
+                    inputs,
+                    state,
+                    _datetime.now(_UTC),
+                    tick=bool(inputs.get("_tick")),
+                    arrived=arrived,
+                    level_alarm=self._alarm_input_is_level(node.id),
+                )
 
             case "consumption_counter":
                 state = self.hysteresis_state.setdefault(

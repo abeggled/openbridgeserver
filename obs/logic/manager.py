@@ -3235,14 +3235,22 @@ class LogicManager:
         ``_IDLE_S`` seconds: an alarm starts with an event of its own. The plan
         is read anew on every wake, so an acknowledgement or a changed interval
         applies without a reload, and a plan restored after a restart that lies
-        in the past fires once at once, without catching up.
+        in the past fires once at once, without catching up. An alarm restored as
+        open is compared with its input once at the start even without a
+        repetition due, so one that cleared by itself while the server was
+        down ends (with its end message) instead of staying active.
         """
         _IDLE_S = 30.0
+        reconcile = True
         while True:
             try:
                 state = self._hysteresis.get(graph_id, {}).get(node_id, {})
                 due = alarm_ack.next_due(state) if isinstance(state, dict) else None
                 wait_s = _IDLE_S if due is None else min(_IDLE_S, (due - datetime.now(UTC)).total_seconds())
+                if reconcile:
+                    reconcile = False
+                    if due is None and isinstance(state, dict) and state.get("active"):
+                        wait_s = 0
                 if wait_s > 0:
                     await asyncio.sleep(wait_s)
                     continue

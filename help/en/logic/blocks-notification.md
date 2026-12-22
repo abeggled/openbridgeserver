@@ -90,9 +90,11 @@ alarm.
 
 The block schedules its repetitions itself and needs no timer block. An open alarm survives a
 restart and a new save of the logic sheet without being reported again. A repetition that fell
-due during a restart follows once afterwards — unless **Alarm** is false by then: with *Alarm
-clears by itself* the alarm then ends instead of being repeated. A repetition being sent when the
-logic sheet is saved still goes out.
+due during a restart follows once afterwards. After a start, the block compares an open alarm
+once with its **Alarm** input: if the object reports false by then, an alarm with *Alarm clears
+by itself* or one already acknowledged ends instead of being repeated. This applies only when
+**Alarm** comes from objects or fixed values; the resting value of a **Trigger** between two
+pulses is no all-clear. A repetition being sent when the logic sheet is saved still goes out.
 
 ### Example: water detector with acknowledgement
 
