@@ -34,6 +34,7 @@ from uuid import uuid4
 import aiosqlite
 
 from obs.adapters.knx.group_address import GROUP_ADDRESS_STYLES, format_ga, try_normalize_ga
+from obs.core.event_bus import ORIGIN_KNX_INDIVIDUAL_ADDRESS
 from obs.core.json import json_dumps
 
 logger = logging.getLogger(__name__)
@@ -266,6 +267,9 @@ class RingBuffer:
         self._legacy_migration_starting = False
         self._legacy_migration_progress: dict[str, Any] = {"phase": "idle"}
         self._last_values: dict[str, Any] = {}  # dp_id → last recorded value
+        # dp_id → lock keeping its events in arrival order: only some of them wait
+        # for a source name lookup, and later ones must not overtake (#1472).
+        self._record_locks: dict[str, asyncio.Lock] = {}
         self._last_recovery_at: str | None = None
         self._last_recovery_files: list[str] = []
         self._lock = asyncio.Lock()
@@ -1820,6 +1824,10 @@ class RingBuffer:
             return
 
         dp_id = str(event.datapoint_id)
+        async with self._record_locks.setdefault(dp_id, asyncio.Lock()):
+            await self._record_value_event(event, dp_id)
+
+    async def _record_value_event(self, event: Any, dp_id: str) -> None:
         dp = None
 
         # Capture old value from our own tracking (reliable in asyncio)
@@ -1837,6 +1845,7 @@ class RingBuffer:
             dp_id=dp_id,
             source_adapter=str(event.source_adapter),
             datapoint=dp,
+            source=await resolve_event_source(event),
         )
         await self.record(
             ts=event.ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -1890,6 +1899,7 @@ class RingBuffer:
         metadata_entity_ids_any_of: list[str] | None = None,
         metadata_register_types_any_of: list[str] | None = None,
         metadata_register_addresses_any_of: list[str] | None = None,
+        metadata_source_addresses_any_of: list[str] | None = None,
         datapoint_types: dict[str, str] | None = None,
         from_ts: str | None = None,
         to_ts: str | None = None,
@@ -1919,6 +1929,7 @@ class RingBuffer:
                 metadata_entity_ids_any_of=metadata_entity_ids_any_of,
                 metadata_register_types_any_of=metadata_register_types_any_of,
                 metadata_register_addresses_any_of=metadata_register_addresses_any_of,
+                metadata_source_addresses_any_of=metadata_source_addresses_any_of,
                 from_ts=from_ts,
                 to_ts=to_ts,
                 from_relative_seconds=from_relative_seconds,
@@ -1991,6 +2002,11 @@ class RingBuffer:
                 f" AND EXISTS (SELECT 1 FROM ringbuffer_metadata_bindings rmb WHERE rmb.entry_id = ringbuffer.id AND {' AND '.join(binding_clauses)})"
             )
             params.extend(binding_params)
+
+        normalized_source_addresses = normalize_source_address_filters(metadata_source_addresses_any_of)
+        if normalized_source_addresses:
+            sql += f" AND {source_address_sql('metadata')} IN ({','.join('?' * len(normalized_source_addresses))})"
+            params.extend(normalized_source_addresses)
 
         effective_from = _resolve_time_bound(
             absolute_ts=from_ts,
@@ -2086,6 +2102,7 @@ class RingBuffer:
         metadata_entity_ids_any_of: list[str] | None,
         metadata_register_types_any_of: list[str] | None,
         metadata_register_addresses_any_of: list[str] | None,
+        metadata_source_addresses_any_of: list[str] | None,
         from_ts: str | None,
         to_ts: str | None,
         from_relative_seconds: int | None,
@@ -2170,13 +2187,14 @@ class RingBuffer:
         # Divergenz zu ``segmented=False`` ist damit per Konstruktion ausgeschlossen; die
         # fruehere Discovery-/Vorab-422-Maschinerie entfaellt.
         normalized_metadata_tags = _normalize_string_filters(metadata_tags_any_of)
+        normalized_source_addresses = normalize_source_address_filters(metadata_source_addresses_any_of)
         pushdown_value_filters = _value_filters_pushable(
             list(value_filters or []),
             datapoint_ids=normalized_dps,
             adapters=normalized_adapters,
             names=normalized_names,
             q=q or "",
-            has_metadata=bool(normalized_metadata_tags) or bool(metadata_binding_filters),
+            has_metadata=bool(normalized_metadata_tags) or bool(metadata_binding_filters) or bool(normalized_source_addresses),
             datapoint_types=datapoint_types,
         )
         row_lazy_value_filters = bool(value_filters) and not pushdown_value_filters
@@ -2200,6 +2218,7 @@ class RingBuffer:
                 dp_ids_by_name=normalized_names,
                 metadata_tags_any_of=normalized_metadata_tags,
                 metadata_binding_filters=metadata_binding_filters,
+                metadata_source_addresses_any_of=normalized_source_addresses,
                 limit=fetch_limit,
                 offset=fetch_offset,
                 sort_field=sort_field,
@@ -2481,6 +2500,7 @@ class RingBuffer:
             conn = await aiosqlite.connect(path)
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA foreign_keys=ON")
+            await register_source_key_function(conn)
             if self._storage in {"disk", "file"}:
                 await conn.execute("PRAGMA journal_mode=WAL")
             self._conn = conn
@@ -2769,11 +2789,150 @@ def _normalize_binding_metadata(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_SOURCE_DETAIL_KEYS = ("kind", "address", "label")
+
+
+# Match keys of the source filter (#1472): a KNX individual address is
+# compared in its stored form, every other address as typed. The prefix keeps
+# the two apart, so ``01.01.042`` finds the KNX device 1.1.42 but not an MQTT
+# topic of that name, and stays a literal topic filter for MQTT.
+_SOURCE_KEY_PA = "pa:"
+_SOURCE_KEY_RAW = "raw:"
+SOURCE_KEY_SQL_FUNCTION = "obs_source_key"
+
+
+def normalize_source_address_filters(values: list[str] | None) -> list[str]:
+    """Filter values for the concrete source address (#1472), as match keys.
+
+    Case-insensitive with Python's Unicode lowercasing, the same rule as the
+    Monitor's live filter. The value is compared as typed, surrounding spaces
+    included, since an MQTT topic may carry them. A value that reads as a KNX
+    individual address also yields the key of its stored form, which only KNX
+    sources compare against.
+    """
+    from obs.adapters.knx.individual_address import try_normalize_pa
+
+    keys: list[str] = []
+    for value in values or []:
+        token = str(value)
+        if not token.strip():
+            continue
+        pa = try_normalize_pa(token)
+        for key in (_SOURCE_KEY_RAW + token.lower(), _SOURCE_KEY_PA + pa if pa else None):
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def source_match_key(kind: Any, address: Any) -> str | None:
+    """Match key of a stored source; None without an address (#1472).
+
+    Registered as the SQLite function ``obs_source_key``: SQLite's ``lower()``
+    folds ASCII only, so ``KÜCHE`` would not match the live filter's ``küche``.
+    """
+    if not isinstance(address, str) or not address:
+        return None
+    prefix = _SOURCE_KEY_PA if kind == ORIGIN_KNX_INDIVIDUAL_ADDRESS else _SOURCE_KEY_RAW
+    return prefix + address.lower()
+
+
+async def register_source_key_function(conn: Any) -> None:
+    """Make ``obs_source_key`` available on a read connection (#1472)."""
+    await conn.create_function(SOURCE_KEY_SQL_FUNCTION, 2, source_match_key, deterministic=True)
+
+
+def source_address_sql(metadata_column: str) -> str:
+    """SQL for the match key of ``metadata.source``; NULL for unreadable metadata (#1472)."""
+    valid = f"json_valid({metadata_column})"
+    kind = f"CASE WHEN {valid} THEN json_extract({metadata_column}, '$.source.kind') END"
+    address = f"CASE WHEN {valid} THEN json_extract({metadata_column}, '$.source.address') END"
+    return f"{SOURCE_KEY_SQL_FUNCTION}({kind}, {address})"
+
+
+def source_address_of(metadata: Any) -> str | None:
+    """Python counterpart of :func:`source_address_sql` for an already parsed entry."""
+    source = metadata.get("source") if isinstance(metadata, dict) else None
+    if not isinstance(source, dict):
+        return None
+    return source_match_key(source.get("kind"), source.get("address"))
+
+
+async def _resolve_origin_label(origin: Any) -> str | None:
+    """Display name for an origin address, looked up at record time (#1472).
+
+    Only KNX individual addresses have a catalog: the device name from the
+    imported ETS project. The name supplements the address, never replaces it.
+    """
+    if origin.kind != ORIGIN_KNX_INDIVIDUAL_ADDRESS or not origin.address:
+        return None
+    try:
+        from obs.db.database import get_db
+
+        row = await get_db().fetchone(
+            "SELECT name FROM knx_devices WHERE individual_address = ? AND name <> ''",
+            (origin.address,),
+        )
+    except RuntimeError:
+        return None
+    except Exception:
+        logger.exception("RingBuffer origin label for %s %s failed", origin.kind, origin.address)
+        return None
+    return str(row["name"]) if row else None
+
+
+async def describe_event_source(source_adapter: str, origin: Any = None) -> dict[str, Any]:
+    """Source structure of one event, identical for the ringbuffer and the live push (#1472).
+
+    ``{"adapter": ...}`` alone when the event carries no concrete origin;
+    otherwise plus ``kind``, the raw ``address`` and an optional ``label``.
+    """
+    source: dict[str, Any] = {"adapter": source_adapter}
+    if origin is None:
+        return source
+    source["kind"] = origin.kind
+    if origin.address:
+        source["address"] = origin.address
+    label = origin.label or await _resolve_origin_label(origin)
+    if label:
+        source["label"] = label
+    return source
+
+
+async def resolve_event_source(event: Any) -> dict[str, Any]:
+    """Source of *event*, resolved once and shared by all its consumers (#1472).
+
+    The ringbuffer and the live push run concurrently for the same event. Each
+    resolving the label on its own could read the ETS catalog before and after
+    a rename and so show two names for one entry. The first consumer starts the
+    resolution and parks it on the event; every later one awaits that same
+    task. Each consumer gets its own copy of the result.
+    """
+    pending = getattr(event, "source_snapshot", None)
+    if pending is None:
+        pending = asyncio.ensure_future(describe_event_source(str(event.source_adapter), getattr(event, "origin", None)))
+        event.source_snapshot = pending
+    return dict(await asyncio.shield(pending))
+
+
+def entry_source(source_adapter: str, metadata: Any) -> dict[str, Any]:
+    """Source structure of a stored entry; entries without an origin fall back to the adapter (#1472)."""
+    stored = metadata.get("source") if isinstance(metadata, dict) else None
+    source: dict[str, Any] = {"adapter": source_adapter}
+    if not isinstance(stored, dict):
+        return source
+    for key in _SOURCE_DETAIL_KEYS:
+        value = stored.get(key)
+        if isinstance(value, str) and value:
+            source[key] = value
+    return source
+
+
 async def build_ringbuffer_metadata_snapshot(
     *,
     dp_id: str,
     source_adapter: str,
     datapoint: Any,
+    source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bindings: list[dict[str, Any]] = []
     hierarchy_nodes: list[dict[str, Any]] = []
@@ -2838,7 +2997,7 @@ async def build_ringbuffer_metadata_snapshot(
 
     tags = list(datapoint.tags) if datapoint and isinstance(getattr(datapoint, "tags", None), list) else []
     return {
-        "source": {"adapter": source_adapter},
+        "source": source if source is not None else {"adapter": source_adapter},
         "datapoint": {
             "id": dp_id,
             "name": getattr(datapoint, "name", None),

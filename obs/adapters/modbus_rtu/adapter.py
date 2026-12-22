@@ -32,7 +32,7 @@ from obs.adapters.modbus_base import (
     validate_binding_direction,
 )
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_MODBUS_UNIT, DataValueEvent, EventOrigin, endpoint_address
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +146,8 @@ class ModbusRtuAdapter(AdapterBase):
         except (ValidationError, TypeError):
             logger.warning("Invalid Modbus RTU binding config %s — skipped", binding.id)
             return
+        # Serial interface + unit: the polled endpoint of every value of this loop (#1472).
+        origin = EventOrigin(kind=ORIGIN_MODBUS_UNIT, address=endpoint_address(ModbusRtuAdapterConfig(**self._config).port, bc.unit_id))
 
         while True:
             try:
@@ -167,6 +169,7 @@ class ModbusRtuAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             except asyncio.CancelledError:
@@ -180,6 +183,7 @@ class ModbusRtuAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             await asyncio.sleep(bc.poll_interval)

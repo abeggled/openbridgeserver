@@ -69,7 +69,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from obs.adapters.base import AdapterBase, AdapterDelegationCapability
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_MQTT_TOPIC, DataValueEvent, EventOrigin
 from obs.core.json import json_dumps, jsonable
 from obs.core.mqtt_client import is_system_broker
 from obs.core.transformation import SourceExtractionError, apply_source_type, apply_value_map
@@ -467,6 +467,8 @@ class MqttAdapter(AdapterBase):
                     quality="good",
                     source_adapter=self.adapter_type,
                     binding_id=binding.id,
+                    # The topic it arrived on; the publishing client is unknown to a subscriber.
+                    origin=EventOrigin(kind=ORIGIN_MQTT_TOPIC, address=topic),
                 ),
             )
 

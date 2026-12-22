@@ -2275,6 +2275,7 @@ class LogicManager:
                                         quality="good",
                                         source_adapter="logic_sequence",
                                         logic_depth=logic_depth + 1,
+                                        origin=self._graph_origin(graph_id),
                                     )
                                 )
                             )
@@ -9647,6 +9648,7 @@ class LogicManager:
                     source_adapter="logic",
                     logic_depth=logic_depth + 1,
                     initialization=initialization,
+                    origin=self._graph_origin(graph_id),
                 )
                 await self._event_bus.publish(event)
                 published.add(node.id)
@@ -9954,6 +9956,13 @@ class LogicManager:
         for key in [key for key in self._ical_precompute_locks if key[0] == graph_id]:
             self._prune_ical_precompute_lock(key)
         self._prune_graph_executor_lock(graph_id)
+
+    def _graph_origin(self, graph_id: str) -> Any:
+        """Concrete origin of a value this graph writes: its id, its name as label (#1472)."""
+        from obs.core.event_bus import ORIGIN_LOGIC_GRAPH, EventOrigin
+
+        graph = self._graphs.get(graph_id)
+        return EventOrigin(kind=ORIGIN_LOGIC_GRAPH, address=graph_id, label=graph[0] if graph and graph[0] else None)
 
     def update_cached_graph_name(self, graph_id: str, name: str) -> None:
         """Refresh metadata without invalidating active graph execution."""
