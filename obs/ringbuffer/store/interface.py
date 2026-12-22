@@ -129,6 +129,10 @@ class StoreQuery:
     # als OR innerhalb der Spalte, verschiedene Spalten AND-verknüpft.
     metadata_tags_any_of: list[str] = field(default_factory=list)
     metadata_binding_filters: dict[str, list[str]] = field(default_factory=dict)
+    # Konkrete Ereignisquelle (#1472): ``metadata.source.address`` in Match-Form
+    # (siehe ``normalize_source_address_filters``), OR-verknüpft. Läuft wie die
+    # übrigen Metadaten-Filter über die gedeckelte Kandidatenmenge.
+    metadata_source_addresses_any_of: list[str] = field(default_factory=list)
     # Sortierung (#919): ``id`` = ``global_event_id``, ``ts`` = Timestamp
     # (Tiebreak ``global_event_id``). Ordnung ∈ {asc, desc}.
     sort_field: str = "id"

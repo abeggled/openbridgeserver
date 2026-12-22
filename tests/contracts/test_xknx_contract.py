@@ -161,6 +161,22 @@ class TestTelegramConstruction:
         )
         assert isinstance(t.payload, GroupValueResponse)
 
+    def test_source_address_is_individual_address(self):
+        """The KNX adapter reads the sender PA from ``source_address`` (#1472)."""
+        t = Telegram(
+            destination_address=GroupAddress("1/2/3"),
+            source_address=IndividualAddress("1.1.42"),
+            payload=GroupValueWrite(DPTArray([0x0C, 0x7A])),
+        )
+        assert isinstance(t.source_address, IndividualAddress)
+        assert str(t.source_address) == "1.1.42"
+
+    def test_own_address_is_exposed_as_current_address(self):
+        """The adapter compares a sender PA with ``XKNX.current_address`` (#1472)."""
+        from xknx import XKNX
+
+        assert isinstance(XKNX().current_address, IndividualAddress)
+
     def test_payload_value_access_dpt_binary(self):
         w = GroupValueWrite(DPTBinary(1))
         assert isinstance(w.value, DPTBinary)
