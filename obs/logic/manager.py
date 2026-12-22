@@ -3162,7 +3162,9 @@ class LogicManager:
                 if node.type != "countdown":
                     continue
                 if restart and node.data.get("persist_state") is False:
-                    self._countdowns.setdefault(graph_id, {})[node.id] = countdown_engine.CountdownState()
+                    # The levels are unknown: taken as high until a run reads them, so
+                    # that a start still true from before the restart starts nothing.
+                    self._countdowns.setdefault(graph_id, {})[node.id] = countdown_engine.CountdownState(prev_start=True, prev_stop=True)
                     self._countdown_pending[(graph_id, node.id)] = 0
                 saved = hyst.pop(node.id, None)
                 if not adopting or not isinstance(saved, dict) or node.data.get("persist_state") is False:

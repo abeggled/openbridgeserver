@@ -1294,7 +1294,8 @@ def test_a_restart_shows_a_block_that_saves_no_state_idle(clock: _Clock, restart
         manager._resume_countdowns()
         await _settle(manager)
         assert _texts(manager) == shown
-        assert "g" not in manager._countdowns
+        assert not manager._countdown_tasks
+        assert not any(state.active for state in manager._countdowns.get("g", {}).values())
 
     asyncio.run(exercise())
 
@@ -1334,3 +1335,29 @@ def test_restart_adopts_what_an_inactive_countdown_left(clock: _Clock, saved: Co
     manager._adopt_persisted_countdowns(restart=True)
     assert manager._countdowns.get("g", {}).get("cd") == state
     assert (("g", "cd") in manager._countdown_pending) is pending
+
+
+@pytest.mark.parametrize("level", [True, False])
+def test_a_start_still_true_after_a_restart_starts_nothing_without_saved_state(clock: _Clock, level: bool) -> None:
+    """The idle run after the restart reads the levels; only a new telegram starts."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow({"persist_state": False}, seconds=60)
+        start_dp = next(item for item in flow.nodes if item.id == "start").data["datapoint_id"]
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=level, quality="good") if str(dp) == start_dp else None
+
+        async def load() -> None:
+            manager._graphs["g"] = ("G", True, flow)
+
+        manager._load_graphs = load  # type: ignore[method-assign]
+        await manager.start()
+        await _settle(manager)
+        assert _texts(manager) == ["00:00:00"]
+        assert manager._countdowns["g"]["cd"].prev_start is level
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert _texts(manager)[-1] == "00:01:00"
+        await manager.stop()
+
+    asyncio.run(exercise())
