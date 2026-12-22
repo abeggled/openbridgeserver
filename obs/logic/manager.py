@@ -365,8 +365,10 @@ _HELD_ON_UNRESOLVED_SOURCE = frozenset({"change_filter", "edge_detect"})
 # They are the roots of the pulse-provenance trace: a consumer fed from one of
 # them must not read the "no pulse this pass" placeholder as a real value.
 # hems_surplus counts with its trigger outputs only (``_hems_trigger_handles``);
-# its other outputs are levels.
-_PULSE_ORIGIN_NODE_TYPES = frozenset({"change_filter", "edge_detect", "hems_surplus", "timer_delay"})
+# its other outputs are levels. A countdown likewise pulses on
+# ``_COUNTDOWN_PULSE_HANDLES`` only.
+_PULSE_ORIGIN_NODE_TYPES = frozenset({"change_filter", "countdown", "edge_detect", "hems_surplus", "timer_delay"})
+_COUNTDOWN_PULSE_HANDLES = frozenset({"finished", "aborted"})
 
 # An event run wakes a hems_surplus node early only when this much earlier
 # than its loop would anyway.
@@ -5882,6 +5884,12 @@ class LogicManager:
                 and edge.target not in _write_ids_with_trigger
             )
 
+        def _level_edge(edge: Any) -> bool:
+            """An edge from a level output of a block that also has pulse outputs."""
+            if _node_type_by_id.get(edge.source) == "countdown":
+                return (edge.sourceHandle or "out") not in _COUNTDOWN_PULSE_HANDLES
+            return _hems_level_edge(edge)
+
         def _discrete_pulse_handles(node_ids: set[str] | None = None) -> set[tuple[str, str]]:
             """(node id, handle) pairs carrying a discrete event pulse this pass.
 
@@ -5910,6 +5918,11 @@ class LogicManager:
                     # "trigger" is true only on the run the delay fires.
                     if GraphExecutor._to_bool(_pout.get("trigger")):
                         pulses.add((_pn.id, "trigger"))
+                elif _pn.type == "countdown":
+                    # True only on the run that reports the end or the stop.
+                    for _ph in _COUNTDOWN_PULSE_HANDLES:
+                        if GraphExecutor._to_bool(_pout.get(_ph)):
+                            pulses.add((_pn.id, _ph))
                 elif _pn.type == "edge_detect":
                     for _ph in ("rising", "falling"):
                         if GraphExecutor._to_bool(_pout.get(_ph)):
@@ -5931,7 +5944,7 @@ class LogicManager:
             on that node fired.
             """
             origin_id, handle = origin if isinstance(origin, tuple) else (origin, None)
-            if origin_id in _hems_trigger_handles or _node_type_by_id.get(origin_id) in ("edge_detect", "timer_delay"):
+            if origin_id in _hems_trigger_handles or _node_type_by_id.get(origin_id) in ("countdown", "edge_detect", "timer_delay"):
                 # hems_surplus: a firing is the run that sent True — the pulse
                 # end's False is no new event (as in _discrete_pulse_handles).
                 pulses = _discrete_pulse_handles({origin_id})
@@ -5973,10 +5986,10 @@ class LogicManager:
                 and (edge.source, edge.sourceHandle or "out") not in _discrete_pulse_handles({edge.source})
             ):
                 return False
-            if _hems_level_edge(edge):
+            if _level_edge(edge):
                 return False
             if (
-                edge.source in _hems_trigger_handles
+                (edge.source in _hems_trigger_handles or _node_type_by_id.get(edge.source) == "countdown")
                 and require_fired_change_filter
                 and (edge.source, edge.sourceHandle or "out") not in _discrete_pulse_handles({edge.source})
             ):
@@ -6187,7 +6200,7 @@ class LogicManager:
                 return (
                     edge.source in relay_origins
                     and not (_node_type_by_id.get(edge.source) == "change_filter" and (edge.sourceHandle or "out") != "changed")
-                    and not _hems_level_edge(edge)
+                    and not _level_edge(edge)
                 )
 
             queue = list(relay_origins)
@@ -6211,7 +6224,7 @@ class LogicManager:
                         continue
                     if _node_type_by_id.get(source_id) == "change_filter" and (pulse_edge.sourceHandle or "out") != "changed":
                         continue
-                    if _hems_level_edge(pulse_edge):
+                    if _level_edge(pulse_edge):
                         continue
                     # A handle that can never fire is not a pulse origin. With
                     # both directions set to "off"/"trigger", "out" never
@@ -6580,7 +6593,11 @@ class LogicManager:
         def _timer_boundary(node_id: str) -> bool:
             """A delay or pulse is a tick boundary like memory: a pulse reaching
             its input says nothing about its output this run — except for the
-            delay that fires in this run, whose output is the pulse."""
+            delay that fires in this run, whose output is the pulse. A countdown
+            shows its inputs in a later run too; its own pulses are seeded
+            through _discrete_pulse_handles."""
+            if _node_type_by_id.get(node_id) == "countdown":
+                return True
             return _node_type_by_id.get(node_id) in TIMER_NODE_TYPES and node_id not in fired_crons
 
         def _propagate_pulse_reachability(reachable: set[str], frontier: list[str]) -> None:
@@ -6701,7 +6718,10 @@ class LogicManager:
                         # Every Edge Detection handle is discrete, so the one
                         # that fired this pass retriggers a sequence exactly
                         # like a "changed" pulse does.
-                        or (source.type == "edge_detect" and (edge.source, edge.sourceHandle or "out") in _discrete_pulse_handles({edge.source}))
+                        or (
+                            source.type in ("countdown", "edge_detect")
+                            and (edge.source, edge.sourceHandle or "out") in _discrete_pulse_handles({edge.source})
+                        )
                     ):
                         change_pulse_triggered = True
                         break
@@ -8272,6 +8292,20 @@ class LogicManager:
                 for edge in _effective_edges
                 if _node_type_by_id.get(edge.source) == "hems_surplus"
                 and (edge.sourceHandle or "out") not in outputs.get(edge.source, {}).get("_emitted", ())
+            )
+            # A countdown passes an event on only in its own run (its tick is an
+            # override there), its pulses only when they fired. Its idle text
+            # follows the default_text input in any run.
+            fired_pulses = _discrete_pulse_handles()
+            blocked_outputs.update(
+                (edge.source, edge.sourceHandle or "out")
+                for edge in _effective_edges
+                if _node_type_by_id.get(edge.source) == "countdown"
+                and edge.sourceHandle != "text"
+                and (
+                    edge.source not in overrides
+                    or (edge.sourceHandle in _COUNTDOWN_PULSE_HANDLES and (edge.source, edge.sourceHandle) not in fired_pulses)
+                )
             )
             while True:
                 cache_key = (frozenset(blocked_sources), frozenset(blocked_outputs))

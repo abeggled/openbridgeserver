@@ -117,24 +117,25 @@ at the **Start** input takes over **Hours**, **Minutes** and **Seconds** and sta
 time inputs that are not connected count as 0.
 
 - **Outputs:** **Hours**, **Minutes** and **Seconds** split the remaining time, **Text** shows it
-  formatted, and the remaining time in seconds and the progress in percent suit bars and comparisons.
+  formatted, and **Remaining (s)** and **Progress (%)** suit bars and comparisons.
   **Running** is also true during a pause.
 - **End and stop:** At 0, **Finished** fires once. **Stop** before the end fires **Aborted** instead.
   If start and stop arrive in the same run, stop wins. A start with a duration of 0 fires
-  **Finished** at once.
+  **Finished** at once. Both outputs are pulses: a connected **Write Object** writes only when they
+  fire.
 - **Pause:** While the input is true the remaining time stands still; afterwards it continues without
   loss.
-- **Start while running** (`restart_policy`): `restart` starts over with the full time, `ignore`
-  ignores the start, `extend` adds the new time to the remaining time, `restart_if_longer` starts
-  over only if the new time is longer than the remaining time.
-- **Output interval** (`output_interval_s`): seconds between outputs, at least 0.5. The sheet runs
+- **On start while running:** **Restart** starts over with the full time, **Ignore** ignores the
+  start, **Add time** adds the new time to the remaining time, **Restart if longer** starts over only
+  if the new time is longer than the remaining time.
+- **Output interval (s):** seconds between outputs, at least 0.5. The sheet runs
   only when the shown remaining time changes.
-- **Text format** (`text_format`): `hh:mm:ss`, `mm:ss` or `auto` (hours only when needed).
-- **Idle text:** Without a running countdown, **Text** shows the value of the idle text input
-  (`default_text`), otherwise the configured text (`idle_text`).
-- **Server restart** (`on_server_restart`): `resume` continues with the correct remaining time; if the
-  countdown has ended meanwhile, **Finished** fires once afterwards. `cancel` discards it. With
-  `persist_state` = false its state is not saved.
+- **Text format:** `hh:mm:ss`, `mm:ss` or automatic (hours only when needed).
+- **Idle text:** Without a running countdown, **Text** shows the value of the **Idle text**
+  input, otherwise the configured idle text.
+- **After server restart:** **Resume** continues with the correct remaining time; if the
+  countdown has ended meanwhile, **Finished** fires once afterwards. **Cancel** discards it. With
+  **Keep state across restarts** off its state is not saved.
 - **Disabling or deleting** the sheet discards the countdown without firing **Aborted**.
 
 ## Operating Hours {#logic-block-operating-hours}

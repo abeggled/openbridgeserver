@@ -2083,7 +2083,8 @@
       "ical": "iCalendar",
       "api_client": "API Client",
       "mcp_tool": "MCP Tool",
-      "hems_surplus": "Surplus control"
+      "hems_surplus": "Surplus control",
+      "countdown": "Countdown"
     },
     "selectGraph": "— Select logic sheet —",
     "newGraphBtn": "+ New",
@@ -2969,6 +2970,27 @@
           "blocked": "Blocked"
         },
         "releaseStateHint": "Release state in the last run (debug mode only, updated live)"
+      },
+      "countdown": {
+        "restart_policy": "On start while running",
+        "restart_policyOptions": {
+          "restart": "Restart",
+          "ignore": "Ignore",
+          "extend": "Add time",
+          "restart_if_longer": "Restart if longer"
+        },
+        "output_interval_s": "Output interval (s)",
+        "text_format": "Text format",
+        "text_formatOptions": {
+          "auto": "Automatic (hours only when needed)"
+        },
+        "idle_text": "Idle text",
+        "persist_state": "Keep state across restarts",
+        "on_server_restart": "After server restart",
+        "on_server_restartOptions": {
+          "resume": "Resume",
+          "cancel": "Cancel"
+        }
       }
     },
     "portLabels": {
@@ -3048,6 +3070,21 @@
         "remaining": "Remaining budget",
         "warning": "Warning",
         "release": "Release"
+      },
+      "countdown": {
+        "start": "Start",
+        "hours": "Hours",
+        "minutes": "Minutes",
+        "seconds": "Seconds",
+        "stop": "Stop",
+        "pause": "Pause",
+        "default_text": "Idle text",
+        "text": "Text",
+        "remaining_s": "Remaining (s)",
+        "percent": "Progress (%)",
+        "running": "Running",
+        "finished": "Finished",
+        "aborted": "Aborted"
       }
     },
     "nodeDescriptions": {
@@ -3100,7 +3137,8 @@
       "substring_extractor": "Extracts text from a string using substring operations or regular expressions. Modes: left_of / right_of (first or last occurrence), between (two markers), cut (position + length), regex (Python re syntax, capture groups selectable).",
       "ical": "Loads an iCal/ICS file from a URL and evaluates events. The RAW output delivers the raw calendar text. Each filter provides 4 outputs: Array (all events), Next date, Tomorrow (bool), Today (bool). Filters can be applied to Summary, Location and/or Description.",
       "api_client": "Sends HTTP requests (GET/POST/PUT…) to external APIs. The trigger input controls execution.",
-      "hems_surplus": "HEMS Lite: distributes the surplus measured at the grid connection point across several consumers by priority — continuously (0–100 %), on/off, or as a one-shot trigger. The list order is the priority; when the budget shrinks, consumers are reduced from the bottom up. With an invalid or stale meter value all outputs go to the safe state (0 %, off, no trigger). Every consumer has its own “Release” input; a locked consumer is skipped in the distribution and keeps its position."
+      "hems_surplus": "HEMS Lite: distributes the surplus measured at the grid connection point across several consumers by priority — continuously (0–100 %), on/off, or as a one-shot trigger. The list order is the priority; when the budget shrinks, consumers are reduced from the bottom up. With an invalid or stale meter value all outputs go to the safe state (0 %, off, no trigger). Every consumer has its own “Release” input; a locked consumer is skipped in the distribution and keeps its position.",
+      "countdown": "Counts a remaining time down and outputs it as a number and as text; fires when it ends."
     },
     "graphPicker": {
       "title": "Open Logic",

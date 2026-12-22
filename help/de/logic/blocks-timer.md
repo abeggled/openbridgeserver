@@ -134,20 +134,21 @@ startet den Countdown; nicht verbundene Zeiteingänge zählen als 0.
   **Läuft** ist auch während einer Pause wahr.
 - **Ende und Abbruch:** Bei 0 löst **Abgelaufen** einmal aus. **Stopp** vor dem Ablauf löst
   stattdessen **Abgebrochen** aus. Kommen Start und Stopp im selben Durchlauf, gewinnt Stopp. Ein
-  Start mit der Dauer 0 löst **Abgelaufen** sofort aus.
+  Start mit der Dauer 0 löst **Abgelaufen** sofort aus. Beide Ausgänge sind Impulse: Ein
+  angeschlossenes **Objekt schreiben** schreibt nur, wenn sie auslösen.
 - **Pause:** Solange der Eingang wahr ist, bleibt die Restzeit stehen; danach läuft sie ohne Verlust
   weiter.
-- **Erneuter Start** (`restart_policy`): `restart` beginnt mit der vollen Zeit neu, `ignore` ignoriert
-  den Start, `extend` addiert die neue Zeit zur Restzeit, `restart_if_longer` startet nur neu, wenn
-  die neue Zeit länger ist als die Restzeit.
-- **Ausgabetakt** (`output_interval_s`): Abstand der Ausgaben in Sekunden, mindestens 0,5. Das
+- **Bei erneutem Start:** **Neu starten** beginnt mit der vollen Zeit neu, **Ignorieren** ignoriert
+  den Start, **Zeit addieren** addiert die neue Zeit zur Restzeit, **Neu starten, wenn länger**
+  startet nur neu, wenn die neue Zeit länger ist als die Restzeit.
+- **Ausgabetakt (s):** Abstand der Ausgaben in Sekunden, mindestens 0,5. Das
   Logikblatt läuft nur, wenn sich die angezeigte Restzeit ändert.
-- **Textformat** (`text_format`): `hh:mm:ss`, `mm:ss` oder `auto` (Stunden nur, wenn nötig).
+- **Textformat:** `hh:mm:ss`, `mm:ss` oder automatisch (Stunden nur bei Bedarf).
 - **Ruhetext:** Ohne laufenden Countdown zeigt **Text** den Wert des Eingangs **Ruhetext**, sonst den
-  konfigurierten Text (`idle_text`).
-- **Neustart des Servers** (`on_server_restart`): `resume` setzt den Countdown mit der richtigen
-  Restzeit fort; ist er inzwischen abgelaufen, löst **Abgelaufen** einmal nach. `cancel` verwirft
-  ihn. Mit `persist_state` = falsch wird sein Zustand nicht gespeichert.
+  konfigurierten Ruhetext.
+- **Nach Server-Neustart:** **Fortsetzen** setzt den Countdown mit der richtigen
+  Restzeit fort; ist er inzwischen abgelaufen, löst **Abgelaufen** einmal nach. **Abbrechen**
+  verwirft ihn. Ist **Zustand über Neustart erhalten** aus, wird sein Zustand nicht gespeichert.
 - **Deaktivieren oder Löschen** des Logikblatts verwirft den Countdown, ohne **Abgebrochen**
   auszulösen.
 

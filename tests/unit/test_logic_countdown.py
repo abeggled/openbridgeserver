@@ -556,6 +556,105 @@ def test_stop_wins_over_a_start_in_the_same_run(clock: _Clock) -> None:
     asyncio.run(exercise())
 
 
+def _pulse_flow() -> tuple[FlowData, dict[str, uuid.UUID]]:
+    """finished / aborted / running wired straight to values, finished also through a NOT and to a sequence."""
+    targets = {name: uuid.uuid4() for name in ("finished", "aborted", "running", "inverted")}
+    flow = _flow(
+        seconds=2,
+        extra_nodes=[
+            *(node(f"p_{name}", "datapoint_write", {"datapoint_id": str(target)}) for name, target in targets.items()),
+            node("inv", "not"),
+            node("seq", "value_sequence", {"steps": "[]"}),
+        ],
+        extra_edges=[
+            _edge("cd", "p_finished", "finished", "value"),
+            _edge("cd", "p_aborted", "aborted", "value"),
+            _edge("cd", "p_running", "running", "value"),
+            _edge("cd", "inv", "finished", "in1"),
+            _edge("inv", "p_inverted", "out", "value"),
+            _edge("cd", "seq", "finished", "trigger"),
+        ],
+    )
+    return flow, targets
+
+
+async def _tick(manager: LogicManager, clock: _Clock, seconds: float) -> None:
+    clock.now += seconds
+    manager._countdown_wakes[("g", "cd")].set()
+    await _settle(manager)
+
+
+def test_finished_and_aborted_are_pulses_not_levels(clock: _Clock) -> None:
+    """A write wired to a pulse output sees only its firing, not False on every tick."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        manager._start_value_sequence = MagicMock()
+        flow, targets = _pulse_flow()
+        manager._graphs["g"] = ("G", True, flow)
+
+        def values(name: str) -> list[object]:
+            return [value for value, _depth in _published_to(manager, targets[name])]
+
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        await _tick(manager, clock, 1)
+        assert values("running") == [False, True, True]  # a level: written by every run
+        assert values("finished") == values("aborted") == values("inverted") == []
+        await _tick(manager, clock, 1)
+        assert values("finished") == [True]
+        assert values("inverted") == [False]
+        assert values("aborted") == []
+        manager._start_value_sequence.assert_called_once()
+
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        await manager._execute_graph("g", "G", flow, _event("stop", True))
+        await _settle(manager)
+        assert values("aborted") == [True]
+        assert values("finished") == [True]
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("handle", "expected"),
+    [
+        ("finished", 1),  # the pulse is news exactly once
+        ("running", 2),  # start and tick; the start telegram itself is no news downstream
+    ],
+)
+def test_an_event_passes_a_countdown_only_in_its_own_run(clock: _Clock, handle: str, expected: int) -> None:
+    """A message block fed by the countdown counts only what the countdown itself reported."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=2,
+            extra_nodes=[node("msg", "notify_message", {"message": "x", "trigger_mode": "event"})],
+            extra_edges=[_edge("cd", "msg", handle, "trigger")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        fired: list[bool] = []
+        manager_execute = manager._execute_graph
+
+        async def record(*args: object, **kwargs: object) -> dict:
+            outputs = await manager_execute(*args, **kwargs)
+            fired.append(GraphExecutor._to_bool(outputs.get("msg", {}).get("_trigger")))
+            return outputs
+
+        manager._execute_graph = record  # type: ignore[method-assign]
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        await _tick(manager, clock, 1)
+        await _tick(manager, clock, 1)
+        assert sum(fired) == expected
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
 def test_pause_freezes_the_shown_time_and_resumes_it(clock: _Clock) -> None:
     async def exercise() -> None:
         manager = _manager()
