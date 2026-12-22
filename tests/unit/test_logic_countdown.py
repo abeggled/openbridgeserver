@@ -2681,8 +2681,6 @@ def test_a_save_forgets_the_resting_levels(clock: _Clock) -> None:
         await manager._execute_graph("g", "G", rewired, _event("other", 1))
         await _settle(manager)
         assert not manager._countdown_active("g", "cd")
-        manager.remove_graph("g")
-        assert not manager._countdown_rest_levels
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
@@ -2740,10 +2738,11 @@ def test_a_change_event_behind_an_outdated_level_is_kept(clock: _Clock, block: s
 
 def test_a_missing_value_leaves_the_resting_level_alone() -> None:
     """A block feeding the input that fails once and recovers is no rise."""
-    manager = _manager()
-    assert manager._countdown_rest_level("g", "cd", "start", True, False) is None
-    assert manager._countdown_rest_level("g", "cd", "start", None, False) is False
-    assert manager._countdown_rest_level("g", "cd", "start", True, False) is None
+    state = CountdownState()
+    for level in (True, None, True):
+        engine.apply(state, engine.Inputs(start=level, start_rest="rests", duration=60), 0.0)
+        assert not state.active and not state.prev_start
+    assert state.rest == {"start": True}
 
 
 @pytest.mark.parametrize("kind", ["filter", "edge"])
@@ -2801,6 +2800,114 @@ def test_a_repeated_level_is_no_start_after_a_pulse(clock: _Clock) -> None:
             await manager._execute_graph("g", "G", flow, event)
             clock.now += 10
         assert manager._countdowns["g"]["cd"].target == begin + 600
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("policy", ["extend", "restart_if_longer"])
+def test_a_rise_right_after_a_pulse_starts_too(clock: _Clock, policy: str) -> None:
+    """OR(pulse, motion): the pulse changed nothing, so no run lowered the input before the motion."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow, pulse = _pulsed_flow("cron", through="or", config={"restart_policy": policy})
+        data = flow.model_dump()
+        data["edges"].append(_edge("other", "relay", "value", "in2"))
+        flow = FlowData.model_validate(data)
+        manager._graphs["g"] = ("G", True, flow)
+        manager._ensure_countdown_task = MagicMock()  # no run in between
+        begin = clock.now
+        await manager._execute_graph("g", "G", flow, _event("other", False))
+        await manager._execute_graph("g", "G", flow, pulse[0])
+        clock.now += 10
+        for _ in range(2):  # the repeated level is no second start
+            await manager._execute_graph("g", "G", flow, _event("other", True))
+        assert manager._countdowns["g"]["cd"].target == (begin + 1200 if policy == "extend" else begin + 610)
+
+    asyncio.run(exercise())
+
+
+def test_a_level_that_rose_together_with_a_pulse_starts_once(clock: _Clock) -> None:
+    """OR(filter.changed, filter.in): one telegram, one start."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow, _events = _pulsed_flow("filter", through="or", config={"restart_policy": "extend"})
+        data = flow.model_dump()
+        data["edges"].append(_edge("read", "relay", "value", "in2"))
+        flow = FlowData.model_validate(data)
+        manager._graphs["g"] = ("G", True, flow)
+        manager._ensure_countdown_task = MagicMock()
+        read = {"read": {"value": True, "changed": False}}
+        for _ in range(2):  # the filter's first value is a pulse, then the input rests at false
+            await manager._execute_graph("g", "G", flow, {"read": {"value": False, "changed": False}, **_event("other", 1)})
+        state = manager._countdowns["g"]["cd"]
+        before = state.total_s
+        await manager._execute_graph("g", "G", flow, _event("read", True))
+        await manager._execute_graph("g", "G", flow, _event("read", True))  # unchanged: the filter does not fire
+        await manager._execute_graph("g", "G", flow, {**read, **_event("other", 2)})
+        assert manager._countdowns["g"]["cd"].total_s == before + 600
+
+    asyncio.run(exercise())
+
+
+def test_a_waiting_run_notes_the_resting_level_in_its_place(clock: _Clock) -> None:
+    """The motion rose before it fell, whichever run finishes first."""
+    motion = {level: engine.Inputs(start=level, start_rest="reached", duration=60) for level in (False, True)}
+    state = CountdownState(rest={"start": False})
+    history = engine.History(state)
+    history.add(state, 2, motion[False], 0.0)
+    history.add(state, 1, motion[True], 0.0)
+    assert state.total_s == 60 and state.rest == {"start": False}
+    assert not history.forget_before(3)
+    history.forget_rest()
+    assert not history._base.rest
+
+
+def test_a_level_a_pulse_left_behind_starts_once(clock: _Clock) -> None:
+    """A Gate the pulse opened for one run keeps the value: no second start."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow, pulse = _pulsed_flow("cron", through="gate", config={"restart_policy": "extend"})
+        data = flow.model_dump()
+        for edge in data["edges"]:
+            if edge["target"] == "relay":
+                edge["targetHandle"] = "enable"
+        data["edges"].append(_edge("other", "relay", "value", "in"))
+        data["nodes"].append(node("third", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}))
+        flow = FlowData.model_validate(data)
+        manager._graphs["g"] = ("G", True, flow)
+        manager._registry.get_value.side_effect = lambda _dp: SimpleNamespace(value=True, ts=None, quality="good")
+        for event in (_event("third", 1), pulse[0], _event("third", 2), _event("third", 3)):
+            await manager._execute_graph("g", "G", flow, event)
+            await _settle(manager)
+        assert manager._countdowns["g"]["cd"].total_s == 600
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("rest", "counts"), [("reached", True), ("rests", False)])
+def test_only_an_event_raises_an_input_still_high_from_a_pulse(rest: str, counts: bool) -> None:
+    state = CountdownState(prev_start=True, prev_stop=True, rest={"start": False, "stop": False})
+    engine.apply(state, engine.Inputs(start=True, start_rest=rest, duration=60), 0.0)
+    assert state.active is counts
+    running = CountdownState(total_s=60, target=60.0, prev_stop=True, rest={"stop": False})
+    engine.apply(running, engine.Inputs(stop=True, stop_rest=rest), 0.0)
+    assert running.active is not counts
+
+
+def test_a_save_forgets_the_resting_level_a_replay_begins_with(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow(seconds=60))
+        state = CountdownState(rest={"start": False})
+        manager._countdowns["g"] = {"cd": state}
+        manager._countdown_histories[("g", "cd")] = history = engine.History(state)
+        manager._resume_countdowns()
+        assert not state.rest and not history._base.rest
         await _stop_tasks(manager)
 
     asyncio.run(exercise())

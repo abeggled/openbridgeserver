@@ -2002,8 +2002,6 @@ class LogicManager:
         self._countdown_histories: dict[tuple[str, str], countdown_engine.History] = {}
         # Per sheet the runs that have not read the countdown inputs yet, by run tag.
         self._countdown_open_runs: dict[str, dict[int, _CountdownRun]] = {}
-        # Per (graph id, node id): the levels its inputs rest at while no pulse feeding them fires.
-        self._countdown_rest_levels: dict[tuple[str, str], dict[str, bool]] = {}
         # Per (graph id, node id): the newest run that began to write the block's levels, and these.
         self._countdown_written: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
         # Countdowns whose pulse waits for an older run to read its inputs.
@@ -3065,13 +3063,15 @@ class LogicManager:
         logic_depth: int,
         fresh_edge: Callable[[str], bool],
         run: int,
+        rests: dict[str, str] | None = None,
     ) -> None:
         """Apply what a run fed a countdown's control inputs.
 
         None from a wired input (nothing arrived, a failed producer) is no
         level and moves nothing; an input without a connection is low. Inputs
         count in the order of their runs (*run*), also when one that waited
-        for an API call was overtaken (countdown_engine.History).
+        for an API call was overtaken (countdown_engine.History). *rests*: what
+        an input fed by pulses rests at (countdown_engine.Inputs).
         """
         if "__error__" in output:
             return
@@ -3097,6 +3097,8 @@ class LogicManager:
             pause=level("pause"),
             start_event=fresh_edge("start"),
             stop_event=fresh_edge("stop"),
+            start_rest=(rests or {}).get("start"),
+            stop_rest=(rests or {}).get("stop"),
             duration=countdown_engine.duration_s(output.get("_hours"), output.get("_minutes"), output.get("_seconds")),
             policy=countdown_engine.restart_policy(current.data.get("restart_policy")),
             depth=logic_depth + 1,
@@ -3127,21 +3129,6 @@ class LogicManager:
             # Paused or resumed the shown time is the same, but the ticking
             # ends or has to start again.
             self._ensure_countdown_task(graph_id, node.id)
-
-    def _countdown_rest_level(self, graph_id: str, node_id: str, handle: str, raw: Any, reached: bool) -> bool | None:
-        """The level of an input that pulses feed, in a run in which none of them fired.
-
-        Behind a NOT the input rests at true. That is no start or stop, nor is its return
-        there after a pulse; only a rise of the resting level is (AND(NOT
-        pulse, motion)), or a first level that an event *reached*.
-        """
-        if raw is None:
-            return False  # nothing arrived: it says nothing about where the input rests
-        rest = self._countdown_rest_levels.setdefault((graph_id, node_id), {})
-        known = rest.get(handle)
-        level = rest[handle] = GraphExecutor._to_bool(raw)
-        rises = known is False or (known is None and reached)
-        return None if level and not rises else level
 
     def _countdown_stale_handles(self, graph_id: str, node_id: str, run: int, output: dict[str, Any]) -> set[str]:
         """The levels in *output* that a newer run has written differently by now."""
@@ -3287,7 +3274,6 @@ class LogicManager:
         One whose pause input a save disconnected goes on.
         """
         now = _countdown_now()
-        self._countdown_rest_levels.clear()  # a save may have rewired the inputs
         for graph_id, nodes in list(self._countdowns.items()):
             entry = self._graphs.get(graph_id)
             types = {node.id: node.type for node in entry[2].nodes} if entry is not None else {}
@@ -3299,6 +3285,9 @@ class LogicManager:
                     self._drop_countdown_runtime(key)
                     self._timer_dirty.add(graph_id)
                     continue
+                state.rest.clear()  # a save may have rewired the inputs
+                if (history := self._countdown_histories.get(key)) is not None:
+                    history.forget_rest()
                 if countdown_engine.clamp_target(state, now):
                     self._timer_dirty.add(graph_id)
                 if state.paused and not self._countdown_input_wired(graph_id, node_id, "pause"):
@@ -3321,7 +3310,6 @@ class LogicManager:
         self._countdown_shown.pop(key, None)
         self._countdown_histories.pop(key, None)
         self._countdown_written.pop(key, None)
-        self._countdown_rest_levels.pop(key, None)
         self._countdowns_held.discard(key)
 
     def _cancel_countdown_tasks(self) -> None:
@@ -3341,7 +3329,6 @@ class LogicManager:
             *self._countdown_shown,
             *self._countdown_histories,
             *self._countdown_written,
-            *self._countdown_rest_levels,
         }:
             if key[0] == graph_id:
                 self._drop_countdown_runtime(key)
@@ -9365,11 +9352,10 @@ class LogicManager:
             for node in flow.nodes:
                 if node.type == "countdown":
                     output = outputs.setdefault(node.id, {})
-                    for handle in ("start", "stop"):
-                        if handle in fed_inputs.get(node.id, ()) and handle not in pulsed_inputs.get(node.id, ()):
-                            raw, reached = output.get(f"_{handle}"), handle in level_inputs.get(node.id, ())
-                            output[f"_{handle}"] = self._countdown_rest_level(graph_id, node.id, handle, raw, reached)
-                    self._apply_countdown_inputs(graph_id, node, output, logic_depth, partial(_countdown_event, node.id), run_tag)
+                    fed, pulsed, reached = (inputs.get(node.id, set()) for inputs in (fed_inputs, pulsed_inputs, level_inputs))
+                    rests = {handle: "reached" if handle in reached else "rests" for handle in fed - pulsed}
+                    rests |= dict.fromkeys(pulsed & reached, "pulsed")
+                    self._apply_countdown_inputs(graph_id, node, output, logic_depth, partial(_countdown_event, node.id), run_tag, rests)
                     self._note_countdown_writes(graph_id, node.id, run_tag, output)
         self._close_countdown_run(graph_id, run_tag)
 

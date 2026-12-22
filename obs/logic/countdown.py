@@ -51,6 +51,9 @@ class CountdownState:
     pulses: list[tuple[str, int]] = field(default_factory=list)
     # When the timing last changed; an input cannot count from before that.
     since: float = field(default=0.0, compare=False)
+    # The level an input fed by pulses rests at while none of them fires, by
+    # input; unknown after a save or a restart, which may have changed it.
+    rest: dict[str, bool] = field(default_factory=dict)
 
     @property
     def active(self) -> bool:
@@ -59,8 +62,8 @@ class CountdownState:
 
     @property
     def idle(self) -> bool:
-        """Nothing to keep: inactive, no pulse due and every input level low."""
-        return not (self.active or self.pulses or self.prev_start or self.prev_stop or self.paused)
+        """Nothing to keep: inactive, no pulse due and every input level low or unknown."""
+        return not (self.active or self.pulses or self.prev_start or self.prev_stop or self.paused or self.rest)
 
 
 def _number(raw: Any) -> float:
@@ -188,9 +191,36 @@ class Inputs:
     # A new event reached the input, even if its level was high before.
     start_event: bool = False
     stop_event: bool = False
+    # For an input that pulses feed: "rests" when none of them fired in this
+    # run, "reached" when an event reached it as a level then, and "pulsed" when
+    # an event did so together with a pulse. None: only a pulse, or none feeds it.
+    start_rest: str | None = None
+    stop_rest: str | None = None
     duration: int = 0
     policy: str = "restart"
     depth: int = 0
+
+
+def _level(state: CountdownState, handle: str, level: bool | None, rest: str | None) -> tuple[bool | None, bool]:
+    """The level of an input, and whether an event raised the level it rests at.
+
+    Behind a NOT, pulses that do not fire rest an input at true. That is no
+    start or stop, nor is its return there after a pulse. Only a rise of the
+    resting level is (AND(NOT pulse, motion)), or a first level that an event
+    reached. A rise by an event counts even right after a pulse, when the input
+    is still high from it; without one, the pulse itself may have left the level
+    behind (a Gate it opened).
+    """
+    if rest is None:
+        return level, False
+    if level is None:
+        return False, False  # nothing arrived: it says nothing about where the input rests
+    known = state.rest.get(handle)
+    state.rest[handle] = level
+    if rest == "pulsed" or not level:
+        return level, False
+    rises = known is False or (known is None and rest == "reached")
+    return (True if rises else None), known is False and rest == "reached"
 
 
 def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | None = None) -> None:
@@ -206,12 +236,14 @@ def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | No
         finish(state)
     if inputs.pause is not None:
         set_pause(state, inputs.pause, at)
-    stopped = bool(inputs.stop) and (inputs.stop_event or not state.prev_stop)
-    started = bool(inputs.start) and (inputs.start_event or not state.prev_start)
-    if inputs.stop is not None:
-        state.prev_stop = inputs.stop
-    if inputs.start is not None:
-        state.prev_start = inputs.start
+    stop_level, stop_rose = _level(state, "stop", inputs.stop, inputs.stop_rest)
+    start_level, start_rose = _level(state, "start", inputs.start, inputs.start_rest)
+    stopped = bool(stop_level) and (inputs.stop_event or stop_rose or not state.prev_stop)
+    started = bool(start_level) and (inputs.start_event or start_rose or not state.prev_start)
+    if stop_level is not None:
+        state.prev_stop = stop_level
+    if start_level is not None:
+        state.prev_start = start_level
     if stopped:
         stop(state, inputs.depth)
     elif started:
@@ -259,6 +291,9 @@ class History:
             apply(self._base, inputs, at, arrived)
         self._settle(self._base, self._sent)
         return bool(self._entries)
+
+    def forget_rest(self) -> None:
+        self._base.rest.clear()
 
     def sent(self, pulse: str) -> None:
         self._sent.append(pulse)
