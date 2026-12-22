@@ -2002,6 +2002,8 @@ class LogicManager:
         self._countdown_histories: dict[tuple[str, str], countdown_engine.History] = {}
         # Per sheet the runs that have not read the countdown inputs yet, by run tag.
         self._countdown_open_runs: dict[str, dict[int, _CountdownRun]] = {}
+        # Per (graph id, node id): the levels its inputs rest at while no pulse feeding them fires.
+        self._countdown_rest_levels: dict[tuple[str, str], dict[str, bool]] = {}
         # Per (graph id, node id): the newest run that began to write the block's levels, and these.
         self._countdown_written: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
         # Countdowns whose pulse waits for an older run to read its inputs.
@@ -3126,6 +3128,21 @@ class LogicManager:
             # ends or has to start again.
             self._ensure_countdown_task(graph_id, node.id)
 
+    def _countdown_rest_level(self, graph_id: str, node_id: str, handle: str, raw: Any, reached: bool) -> bool | None:
+        """The level of an input that pulses feed, in a run in which none of them fired.
+
+        Behind a NOT the input rests at true. That is no start or stop, nor is its return
+        there after a pulse; only a rise of the resting level is (AND(NOT
+        pulse, motion)), or a first level that an event *reached*.
+        """
+        if raw is None:
+            return False  # nothing arrived: it says nothing about where the input rests
+        rest = self._countdown_rest_levels.setdefault((graph_id, node_id), {})
+        known = rest.get(handle)
+        level = rest[handle] = GraphExecutor._to_bool(raw)
+        rises = known is False or (known is None and reached)
+        return None if level and not rises else level
+
     def _countdown_stale_handles(self, graph_id: str, node_id: str, run: int, output: dict[str, Any]) -> set[str]:
         """The levels in *output* that a newer run has written differently by now."""
         newest, levels = self._countdown_written.get((graph_id, node_id), (0, {}))
@@ -3270,6 +3287,7 @@ class LogicManager:
         One whose pause input a save disconnected goes on.
         """
         now = _countdown_now()
+        self._countdown_rest_levels.clear()  # a save may have rewired the inputs
         for graph_id, nodes in list(self._countdowns.items()):
             entry = self._graphs.get(graph_id)
             types = {node.id: node.type for node in entry[2].nodes} if entry is not None else {}
@@ -3303,6 +3321,7 @@ class LogicManager:
         self._countdown_shown.pop(key, None)
         self._countdown_histories.pop(key, None)
         self._countdown_written.pop(key, None)
+        self._countdown_rest_levels.pop(key, None)
         self._countdowns_held.discard(key)
 
     def _cancel_countdown_tasks(self) -> None:
@@ -3322,6 +3341,7 @@ class LogicManager:
             *self._countdown_shown,
             *self._countdown_histories,
             *self._countdown_written,
+            *self._countdown_rest_levels,
         }:
             if key[0] == graph_id:
                 self._drop_countdown_runtime(key)
@@ -9104,17 +9124,23 @@ class LogicManager:
                 for handle in self._countdown_stale_handles(graph_id, node_id, run_tag, outputs.get(node_id, {}))
             )
 
+        def _passes_level(node_id: str, handle: str | None) -> bool:
+            return _node_type_by_id.get(node_id) != "change_filter" or handle != "changed"
+
         def _follows_levels(origins: Iterable[tuple[str, str]]) -> set[str]:
-            """The blocks that compute from *origins* in this run, not past a block that keeps or reports events."""
+            """The blocks that compute from *origins* in this run, not past a block that keeps or reports events.
+
+            A Change Filter passes the level on by its "out"; its "changed" is an event.
+            """
             reached: set[str] = set()
             frontier = [edge.target for edge in _effective_edges if (edge.source, edge.sourceHandle or "out") in origins]
             while frontier:
                 current = frontier.pop()
                 kind = _node_type_by_id.get(current)
-                if current in reached or kind in TICK_BOUNDARY_NODE_TYPES or kind in _PULSE_ORIGIN_NODE_TYPES:
+                if current in reached or kind in TICK_BOUNDARY_NODE_TYPES or kind in _PULSE_ORIGIN_NODE_TYPES - {"change_filter"}:
                     continue
                 reached.add(current)
-                frontier.extend(edge.target for edge in _effective_edges if edge.source == current)
+                frontier.extend(edge.target for edge in _effective_edges if edge.source == current and _passes_level(current, edge.sourceHandle))
             return reached
 
         def _follows_stale_countdown(node_id: str) -> bool:
@@ -9158,7 +9184,9 @@ class LogicManager:
         def _trigger_follows_stale_pulse(node_id: str) -> bool:
             """Does the block feeding *node_id*'s trigger follow a pulse level that changed since?"""
             source, handle = input_sources.get((node_id, "trigger"), (None, ""))
-            if source is not None and ((source, handle) in _stale_countdown_levels() or _follows_stale_countdown(source)):
+            if source is not None and (
+                (source, handle) in _stale_countdown_levels() or (_passes_level(source, handle) and _follows_stale_countdown(source))
+            ):
                 return True
             # (Not for the pulse's own run: it writes its level as it stands.)
             changed = (active_pulses ^ self._active_pulses(graph_id)) - overrides.keys()
@@ -9308,13 +9336,39 @@ class LogicManager:
                     return _edge_carries_pulse(edge) and _trigger_input_pulsed(node_id, handle)
             return False
 
-        if timers_live:
+        if timers_live and countdown_ids:
+            # Behind a NOT, a pulse must not start or stop a countdown by not firing.
+            # Which inputs do pulses feed, which of them did one reach in this
+            # run, and which did an event reach as a level?
+            pulse_types = _PULSE_ORIGIN_NODE_TYPES | {"timer_cron", "datapoint_read"}
+            pulse_outputs = {
+                (edge.source, edge.sourceHandle or "out")
+                for edge in _effective_edges
+                if _node_type_by_id.get(edge.source) in pulse_types
+                and not _level_edge(edge)
+                and (_node_type_by_id.get(edge.source) not in ("change_filter", "datapoint_read") or edge.sourceHandle == "changed")
+            }
+            fired = {
+                (node_id, handle)
+                for node_id, handle in pulse_outputs
+                if (node_id in fired_crons if _node_type_by_id.get(node_id) == "timer_cron" else _origin_pulsed((node_id, handle)))
+            }
+
+            def _pulse_inputs(pulses: set[tuple[str, str]]) -> dict[str, set[str]]:
+                sources = {node_id for node_id, _handle in pulses}
+                blocked = {(edge.source, edge.sourceHandle or "out") for edge in _effective_edges if edge.source in sources} | pulse_outputs
+                return _fresh_input_handles({node_id: {} for node_id in sources}, _effective_edges, boundaries - sources, blocked - pulses)
+
+            boundaries = {node.id for node in flow.nodes if node.type in TICK_BOUNDARY_NODE_TYPES or node.type == "countdown"}
+            fed_inputs, pulsed_inputs = _pulse_inputs(pulse_outputs), _pulse_inputs(fired)
+            level_inputs = _fresh_input_handles(overrides, _effective_edges, boundaries - overrides.keys(), pulse_outputs)
             for node in flow.nodes:
                 if node.type == "countdown":
                     output = outputs.setdefault(node.id, {})
-                    for handle, origins in _cf_changed_trigger_handle_origins.get(node.id, {}).items():
-                        if not any(_origin_pulsed(origin) for origin in origins):
-                            output[f"_{handle}"] = False  # a pulse that did not fire is no level (as for the timers)
+                    for handle in ("start", "stop"):
+                        if handle in fed_inputs.get(node.id, ()) and handle not in pulsed_inputs.get(node.id, ()):
+                            raw, reached = output.get(f"_{handle}"), handle in level_inputs.get(node.id, ())
+                            output[f"_{handle}"] = self._countdown_rest_level(graph_id, node.id, handle, raw, reached)
                     self._apply_countdown_inputs(graph_id, node, output, logic_depth, partial(_countdown_event, node.id), run_tag)
                     self._note_countdown_writes(graph_id, node.id, run_tag, output)
         self._close_countdown_run(graph_id, run_tag)
