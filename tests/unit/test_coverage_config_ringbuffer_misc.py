@@ -221,7 +221,7 @@ async def test_export_config_empty_db(monkeypatch):
         mock_icons_dir.return_value = icons_path
         result = await config_api.export_config(_user="testuser", db=db)
 
-    assert result.obs_version == "5"
+    assert result.obs_version == "6"
     assert result.datapoints == []
     assert result.bindings == []
     assert result.adapter_instances == []

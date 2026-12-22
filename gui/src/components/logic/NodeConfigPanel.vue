@@ -254,7 +254,9 @@
             <span><code>*/5</code> {{ $t('logic.nodeConfig.cron.legendEveryN') }}</span>
             <span><code>1-5</code> {{ $t('logic.nodeConfig.cron.legendRange') }}</span>
             <span><code>1,3</code> {{ $t('logic.nodeConfig.cron.legendList') }}</span>
+            <span><code>22-2</code> {{ $t('logic.nodeConfig.cron.legendWrap') }}</span>
           </div>
+          <p class="text-xs text-slate-500 mt-1">{{ $t('logic.nodeConfig.cron.secondsHint') }}</p>
         </div>
 
         <!-- Raw expression -->
@@ -271,6 +273,15 @@
             — <a href="https://crontab.guru" target="_blank" rel="noopener"
                class="text-amber-400 hover:underline">crontab.guru ↗</a>
           </p>
+          <p v-if="cronCheck && !cronCheck.valid" class="text-xs text-red-500 mt-1" data-testid="cron-error">
+            {{ cronErrorText }}
+          </p>
+          <div v-else-if="cronCheck && cronCheck.valid" class="text-xs text-slate-500 mt-1" data-testid="cron-next-runs">
+            {{ $t('logic.nodeConfig.cron.nextRuns') }}
+            <ul class="font-mono mt-0.5">
+              <li v-for="run in cronCheck.next_runs" :key="run">{{ cronRunText(run) }}</li>
+            </ul>
+          </div>
         </div>
       </div>
     </template>
@@ -1598,9 +1609,9 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { adapterApi, dpApi, messageArchivesApi, searchApi, securityApi } from '@/api/client'
+import { adapterApi, dpApi, logicApi, messageArchivesApi, searchApi, securityApi } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { getAutoContrastText } from '@/utils/colorContrast'
 import ObjectVariablesEditor from './ObjectVariablesEditor.vue'
@@ -1783,7 +1794,9 @@ const ALL_CRON_PRESETS = computed(() => [
 ])
 
 // ── Cron field state ───────────────────────────────────────────────────────
+// The second comes first (#1567); left empty, the expression has 5 fields (second 0).
 const cronFields = ref([
+  { key: 'sec',     value: '',  placeholder: '0' },
   { key: 'min',     value: '0', placeholder: '0' },
   { key: 'hour',    value: '7', placeholder: '*' },
   { key: 'day',     value: '*', placeholder: '*' },
@@ -1792,6 +1805,7 @@ const cronFields = ref([
 ])
 
 const CRON_FIELD_LABELS = computed(() => [
+  { key: 'sec',     label: t('logic.nodeConfig.cron.fields.sec'),     placeholder: '0', hint: '0–59'                                        },
   { key: 'min',     label: t('logic.nodeConfig.cron.fields.min'),     placeholder: '0', hint: '0–59'                                        },
   { key: 'hour',    label: t('logic.nodeConfig.cron.fields.hour'),    placeholder: '*', hint: '0–23'                                        },
   { key: 'day',     label: t('logic.nodeConfig.cron.fields.day'),     placeholder: '*', hint: '1–31'                                        },
@@ -1801,17 +1815,50 @@ const CRON_FIELD_LABELS = computed(() => [
 
 function parseCronToFields(expr) {
   const parts = (expr || '0 7 * * *').trim().split(/\s+/)
-  if (parts.length === 5) {
-    cronFields.value[0].value = parts[0]
-    cronFields.value[1].value = parts[1]
-    cronFields.value[2].value = parts[2]
-    cronFields.value[3].value = parts[3]
-    cronFields.value[4].value = parts[4]
-  }
+  if (parts.length === 5) parts.unshift('')
+  if (parts.length === 6) parts.forEach((part, index) => { cronFields.value[index].value = part })
 }
 
 function cronFieldsToExpr() {
-  return cronFields.value.map(f => f.value || '*').join(' ')
+  const [second, ...rest] = cronFields.value.map(f => f.value.trim())
+  const fields = rest.map(value => value || '*')
+  return (second ? [second, ...fields] : fields).join(' ')
+}
+
+// ── Cron check against the backend's OBS cron dialect (#1567) ─────────────
+const CRON_CHECK_DELAY_MS = 300
+const cronCheck = ref(null)
+let cronCheckTimer = null
+let cronCheckSeq = 0
+
+async function checkCron(expr) {
+  const seq = ++cronCheckSeq
+  try {
+    const { data } = await logicApi.validateCron(expr)
+    if (seq === cronCheckSeq) cronCheck.value = data
+  } catch {
+    if (seq === cronCheckSeq) cronCheck.value = null
+  }
+}
+
+function scheduleCronCheck() {
+  clearTimeout(cronCheckTimer)
+  if (!isCronNode.value) return
+  const expr = (localData.value.cron || '0 7 * * *').trim()
+  cronCheckTimer = setTimeout(() => checkCron(expr), CRON_CHECK_DELAY_MS)
+}
+
+// Rendered only for an invalid answer, which always carries an error.
+const cronErrorText = computed(() => {
+  const error = cronCheck.value.error
+  const key = `logic.nodeConfig.cron.errors.${error.code}`
+  const field = error.field ? t(`logic.nodeConfig.cron.fieldNames.${error.field}`) : ''
+  return te(key) ? t(key, { field, token: error.token ?? '' }) : error.message
+})
+
+function cronRunText(run) {
+  // The backend sends the run in the system timezone: show its wall clock.
+  return run.slice(0, 19).replace('T', ' ')
 }
 
 function onCronFieldChange() {
@@ -2797,6 +2844,10 @@ watch(() => props.node, (n) => {
   }
 }, { immediate: true })
 
+// Check the Trigger expression whenever it changes, debounced (#1567).
+watch(() => [isCronNode.value, localData.value.cron], scheduleCronCheck, { immediate: true })
+onBeforeUnmount(() => clearTimeout(cronCheckTimer))
+
 watch(() => localData.value.url, () => {
   urlTargetDecision.value = null
   urlTargetMsg.value = null
@@ -3121,7 +3172,7 @@ function emitBoundedUpdate(key, schema) {
 /* ── Cron builder ─────────────────────────────────────────────────────── */
 .cron-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 5px;
 }
 .cron-field {

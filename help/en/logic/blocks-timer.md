@@ -8,27 +8,43 @@ Time-triggered blocks, delays, counters, and sequences.
 
 ## Trigger {#logic-block-timer-cron}
 
-Fires automatically on a cron schedule (minute hour day month weekday). Configuration offers
-three interlinked levels:
+Fires automatically on a cron schedule. Configuration offers three interlinked levels:
 
 - **Preset schedules** — common patterns like "Every 5 minutes", "Daily at 07:00", or "Weekdays
   (Mon–Fri) at 06:00" via dropdown.
-- **Customize schedule** — a visual editor with one input field per cron field (minute, hour, day,
-  month, weekday; `0`=Sunday). Supports `*` (every), `*/5` (every 5), ranges (`1-5`), and lists
-  (`1,3`).
-- **Expression** — the raw cron expression, directly editable, with a link to crontab.guru for
-  looking up more complex patterns.
+- **Customize schedule** — a visual editor with one input field per cron field (second, minute,
+  hour, day, month, weekday). With **Sec** left empty the trigger fires at second 0.
+- **Expression** — the raw cron expression, directly editable. While you type, OBS checks the
+  expression and shows the next five runs or names the faulty field.
 
 All three levels stay in sync — a change at any level updates the others.
+
+**The expression.** OBS reads it itself, in the OBS cron dialect, so its meaning does not depend on
+the version of the cron library:
+
+| Part | Meaning |
+|---|---|
+| Fields | 5 fields `minute hour day month weekday` (second 0) or 6 fields with the **second first**: `second minute hour day month weekday` |
+| `*` | every value |
+| `5`, `1,3` | a value, a list |
+| `1-5` | a range; if it ends before it starts, it runs across the field boundary: `22-2` as hour is 22, 23, 0, 1, 2 h |
+| `*/15`, `10/15`, `10-40/15` | steps across the whole field, from 10 to the end of the field, within a range; `59/15` as minute is minute 59 only |
+| Names | months `jan`–`dec`, weekdays `sun`–`sat`; weekday `0` and `7` are Sunday |
+| Day and weekday | if both are restricted, the trigger fires on every day that matches **either**: `0 0 13 * 5` on the 13th and on every Friday |
+
+`L`, `W`, `#`, `?`, a year field and aliases like `@daily` are not supported. For 5-field
+expressions [crontab.guru](https://crontab.guru) explains the same meaning.
 
 The schedule is evaluated in the configured application timezone (**Settings → General**), not
 UTC — a "Daily at 07:00" trigger fires at 7am local time and follows daylight-saving transitions.
 
-A step that starts at the highest value of its field means that value only, not the whole field:
-`59/15 * * * *` fires at minute 59 only, `* * * * 6/1` on Saturdays only. Write `*/15` or `*` for
-"every". When the logic sheet is saved and when the server starts, the log warns about such an
-expression. A Trigger whose expression is invalid or never matches again (e.g. `0 0 31/5 2 *`, the
-31st of February) is not scheduled; the log names the sheet, the block and the expression.
+A Trigger whose expression is invalid or never matches again (e.g. `0 0 31 2 *`, the 31st of
+February) is not scheduled; the log names the sheet, the block and the expression.
+
+**After the update to 2026.12.0** OBS rewrites every stored expression once so that it fires at
+exactly the times it did up to 2026.11.0 — in disabled logic sheets too, and when an older export
+is imported. The log lists every rewritten expression. An expression with `L`, `W` or `#` stays as
+it is and is reported; it is no longer scheduled until it is replaced.
 
 In debug mode you need not wait for the next scheduled time: the **Debug values** tab of a Trigger
 block offers a **Fire now** button. It runs the logic sheet once as if the schedule had just fired —

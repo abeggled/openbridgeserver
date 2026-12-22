@@ -8,29 +8,45 @@ Zeitgesteuerte Auslöser, Verzögerungen, Zähler und Sequenzen.
 
 ## Trigger {#logic-block-timer-cron}
 
-Löst automatisch nach einem Cron-Zeitplan aus (Minute Stunde Tag Monat Wochentag). Die
-Konfiguration bietet drei ineinandergreifende Ebenen:
+Löst automatisch nach einem Cron-Zeitplan aus. Die Konfiguration bietet drei ineinandergreifende
+Ebenen:
 
 - **Vorgefertigte Zeitpläne** — häufige Muster wie „Alle 5 Minuten", „Täglich um 07:00" oder
   „Werktags (Mo–Fr) um 06:00" per Dropdown.
-- **Zeitplan anpassen** — ein visueller Editor mit einem Eingabefeld je Cron-Feld (Minute, Stunde,
-  Tag, Monat, Wochentag; `0`=Sonntag). Unterstützt `*` (jeden), `*/5` (alle 5), Bereiche (`1-5`)
-  und Listen (`1,3`).
-- **Ausdruck** — der rohe Cron-Ausdruck direkt editierbar, mit Link zu crontab.guru zum
-  Nachschlagen komplexerer Muster.
+- **Zeitplan anpassen** — ein visueller Editor mit einem Eingabefeld je Cron-Feld (Sekunde, Minute,
+  Stunde, Tag, Monat, Wochentag). Bleibt **Sek** leer, löst der Trigger in Sekunde 0 aus.
+- **Ausdruck** — der rohe Cron-Ausdruck, direkt editierbar. Während der Eingabe prüft OBS den
+  Ausdruck und zeigt die nächsten fünf Ausführungen oder nennt das fehlerhafte Feld.
 
 Alle drei Ebenen sind synchron — eine Änderung an einer Stelle aktualisiert die anderen.
+
+**Der Ausdruck.** OBS liest ihn selbst, im OBS-Cron-Dialekt; seine Bedeutung hängt also nicht von
+der Version der Cron-Bibliothek ab:
+
+| Teil | Bedeutung |
+|---|---|
+| Felder | 5 Felder `Minute Stunde Tag Monat Wochentag` (Sekunde 0) oder 6 Felder mit der **Sekunde zuerst**: `Sekunde Minute Stunde Tag Monat Wochentag` |
+| `*` | jeder Wert |
+| `5`, `1,3` | ein Wert, eine Liste |
+| `1-5` | ein Bereich; endet er vor seinem Anfang, läuft er über die Feldgrenze: `22-2` als Stunde ist 22, 23, 0, 1, 2 Uhr |
+| `*/15`, `10/15`, `10-40/15` | Schritte über das ganze Feld, ab 10 bis zum Feldende, im Bereich; `59/15` als Minute ist nur Minute 59 |
+| Namen | Monate `jan`–`dec`, Wochentage `sun`–`sat`; Wochentag `0` und `7` sind Sonntag |
+| Tag und Wochentag | sind beide eingeschränkt, löst der Trigger an jedem Tag aus, der **eines** von beiden erfüllt: `0 0 13 * 5` am 13. und an jedem Freitag |
+
+Nicht unterstützt sind `L`, `W`, `#`, `?`, ein Jahresfeld und Kürzel wie `@daily`. Für Ausdrücke mit
+5 Feldern erklärt [crontab.guru](https://crontab.guru) dieselbe Bedeutung.
 
 Der Zeitplan wird in der eingestellten Anwendungs-Zeitzone ausgewertet (**Einstellungen →
 Allgemein**), nicht in UTC — ein Trigger „Täglich um 07:00" löst also um 07:00 Ortszeit aus und
 folgt automatisch der Zeitumstellung (Sommer-/Winterzeit).
 
-Ein Schritt, der beim höchsten Wert seines Feldes beginnt, bedeutet nur diesen Wert, nicht das ganze
-Feld: `59/15 * * * *` löst nur in Minute 59 aus, `* * * * 6/1` nur samstags. Für „jede/alle“ `*/15`
-oder `*` schreiben. Beim Speichern des Logikblatts und beim Serverstart warnt das Log vor einem
-solchen Ausdruck. Ein Trigger, dessen Ausdruck ungültig ist oder nie mehr zutrifft (z. B.
-`0 0 31/5 2 *`, der 31. Februar), wird nicht eingeplant; das Log nennt Logikblatt, Block und
-Ausdruck.
+Ein Trigger, dessen Ausdruck ungültig ist oder nie mehr zutrifft (z. B. `0 0 31 2 *`, der 31.
+Februar), wird nicht eingeplant; das Log nennt Logikblatt, Block und Ausdruck.
+
+**Nach dem Update auf 2026.12.0** schreibt OBS jeden gespeicherten Ausdruck einmalig so um, dass er
+genau zu den Zeiten auslöst wie bis 2026.11.0 — auch in deaktivierten Logikblättern und beim Import
+älterer Exporte. Das Log listet jeden umgeschriebenen Ausdruck. Einen Ausdruck mit `L`, `W` oder `#`
+lässt OBS stehen und meldet ihn; er wird nicht mehr eingeplant, bis er ersetzt ist.
 
 Im Debug-Modus muss man nicht auf den nächsten Zeitpunkt warten: Der Reiter **Debug-Werte** eines
 Trigger-Blocks bietet die Schaltfläche **Jetzt auslösen**. Sie führt das Logikblatt einmal so aus,

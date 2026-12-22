@@ -282,8 +282,8 @@ async def test_validate_graph_openapi_description_names_every_warning_code(clien
     description = spec["paths"]["/api/v1/logic/graphs/validate"]["post"]["description"]
 
     assert sorted(code for code in emitted if f"`{code}`" not in description) == []
-    assert description.count("\n- **") == 4
-    assert "Four checks" in description
+    assert description.count("\n- **") == 5
+    assert "Five checks" in description
 
 
 # ---------------------------------------------------------------------------
@@ -942,3 +942,60 @@ async def test_import_graph_non_admin_forbidden(client, auth_headers):
         assert resp.status_code == 403, resp.text
     finally:
         await client.delete(f"/api/v1/auth/users/{username}", headers=auth_headers)
+
+
+# ---------------------------------------------------------------------------
+# Cron dialect (#1567): single-sheet export version 2, import of version 1
+# ---------------------------------------------------------------------------
+
+
+def _cron_import_body(version: int, cron: str) -> dict:
+    return {
+        "obs_export": "logic_graph",
+        "version": version,
+        "name": f"Cron-{uuid.uuid4().hex[:6]}",
+        "description": "",
+        "enabled": False,
+        "flow_data": {"nodes": [{"id": "t", "type": "timer_cron", "position": {"x": 0, "y": 0}, "data": {"cron": cron}}], "edges": []},
+    }
+
+
+async def test_export_graph_carries_version_2(client, auth_headers):
+    original = await _create_graph(client, auth_headers, name=f"CronExport-{uuid.uuid4().hex[:6]}")
+    export_resp = await client.get(f"/api/v1/logic/graphs/{original['id']}/export", headers=auth_headers)
+    assert export_resp.json()["version"] == 2
+
+
+@pytest.mark.parametrize(
+    ("version", "stored"),
+    [
+        (1, "*/15 * * * *"),  # exported before #1567: croniter 6.2 read 59/15 as every 15 minutes
+        (2, "59/15 * * * *"),  # the dialect already: minute 59
+    ],
+)
+async def test_import_graph_migrates_cron_of_version_1(client, auth_headers, version, stored):
+    resp = await client.post("/api/v1/logic/graphs/import", json=_cron_import_body(version, "59/15 * * * *"), headers=auth_headers)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["flow_data"]["nodes"][0]["data"]["cron"] == stored
+
+
+async def test_validate_cron_route(client, auth_headers):
+    resp = await client.post("/api/v1/logic/cron/validate", json={"expression": "0 7 * * *"}, headers=auth_headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["valid"] is True
+    assert len(body["next_runs"]) == 5
+    resp = await client.post("/api/v1/logic/cron/validate", json={"expression": "0 0 L * *"}, headers=auth_headers)
+    assert resp.json()["error"]["code"] == "unsupported"
+
+
+async def test_validate_cron_requires_login(client):
+    resp = await client.post("/api/v1/logic/cron/validate", json={"expression": "0 7 * * *"})
+    assert resp.status_code == 401
+
+
+async def test_validate_graph_reports_invalid_cron(client, auth_headers):
+    flow = _cron_import_body(2, "0 0 L * *")["flow_data"]
+    resp = await client.post("/api/v1/logic/graphs/validate", json=flow, headers=auth_headers)
+    assert resp.status_code == 200
+    assert [w["code"] for w in resp.json()["warnings"]] == ["cron_expression_invalid"]

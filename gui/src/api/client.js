@@ -413,6 +413,7 @@ export const logicApi = {
   duplicateGraph:   (id, name)   => api.post(`/logic/graphs/${id}/duplicate`, name ? { name } : {}),
   exportGraph:      (id)         => api.get(`/logic/graphs/${id}/export`),
   datapointUsages:  (dpId)       => api.get(`/logic/datapoint/${dpId}/usages`),
+  validateCron:     (expression) => api.post('/logic/cron/validate', { expression }),
 }
 
 // ── Help site (#896) ─────────────────────────────────────────────────────

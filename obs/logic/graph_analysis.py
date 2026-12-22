@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from obs.logic.cron_dialect import CronSyntaxError
+from obs.logic.cron_dialect import parse as parse_cron
 from obs.logic.models import FlowData, LogicNode
 from obs.logic.registry import get_node_type
 
@@ -215,6 +217,11 @@ def config_schema_warnings(flow: FlowData) -> list[dict[str, str]]:
                 warnings.append(_unknown_config_field_warning(node.id, node.type, key, node_type.config_schema))
         if node.type == "heating_circuit":
             warnings.extend(_heating_legacy_warnings(node))
+        if node.type == "timer_cron" and isinstance(node.data.get("cron"), str):
+            try:
+                parse_cron(node.data["cron"])
+            except CronSyntaxError as exc:
+                warnings.append(_schema_warning(node.id, "cron_expression_invalid", f"Invalid cron expression: {exc}"))
         for key, field_schema in node_type.config_schema.items():
             if key not in node.data:
                 continue

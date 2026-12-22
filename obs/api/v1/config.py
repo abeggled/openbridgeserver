@@ -49,6 +49,8 @@ from obs.core.system_datapoints import SYSTEM_DATAPOINT_IDS, is_system_datapoint
 from obs.datetime_format import DATETIME_SETTING_KEYS, validate_datetime_setting
 from obs.db.database import Database, get_db
 from obs.logic.capabilities import LOGIC_CAPABILITIES, LOGIC_CREATE_CAPABILITY
+from obs.logic.cron_migration import log_changes as log_cron_changes
+from obs.logic.cron_migration import migrate_flow as migrate_cron_flow
 from obs.logic.models import FlowData
 from obs.logic.validation import validate_timer_durations, validate_write_targets
 from obs.models.authz import AuthzPrincipalGrant
@@ -77,7 +79,14 @@ _NOT_SYSTEM_DP_SQL = f"NOT IN ({', '.join('?' * len(_SYSTEM_DP_PARAMS))})"
 _UPDATE_SETTING_PREFIX = "update."
 
 
-_EXPORT_VERSION = "5"
+_EXPORT_VERSION = "6"
+# Exports before format 6 stored Trigger expressions in croniter 6.2's reading (#1567).
+_FIRST_CRON_DIALECT_EXPORT_VERSION = 6
+
+
+def _export_predates_cron_dialect(version: str) -> bool:
+    """True for an export of an OBS that still read cron expressions with croniter 6.2."""
+    return version.isascii() and version.isdigit() and int(version) < _FIRST_CRON_DIALECT_EXPORT_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -1178,8 +1187,11 @@ async def import_config(
 
     # --- Logic Graphs ---
     imported_graph_ids: list[str] = []
+    migrate_cron = _export_predates_cron_dialect(body.obs_version)
     for lg in body.logic_graphs:
         try:
+            if migrate_cron:
+                log_cron_changes(f"{lg.id[:8]} ({lg.name})", migrate_cron_flow(lg.flow_data))
             row = await db.fetchone("SELECT id FROM logic_graphs WHERE id=?", (lg.id,))
             flow = FlowData.model_validate(lg.flow_data)
             validate_timer_durations(flow)
