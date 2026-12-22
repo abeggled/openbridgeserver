@@ -6,11 +6,13 @@ import asyncio
 import json
 import logging
 import uuid
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from obs.core.event_bus import DataValueEvent
 from obs.logic import countdown as engine
 from obs.logic.countdown import CountdownState
 from obs.logic.executor import GraphExecutor
@@ -708,8 +710,8 @@ def test_unchanged_inputs_request_no_run_and_none_is_no_level(clock: _Clock) -> 
         await manager._execute_graph("g", "G", flow, {"stop": {"value": False, "changed": True}})
         assert not manager._countdown_pending and "g" not in manager._countdowns
         node_ = flow.nodes[4]
-        manager._apply_countdown_inputs("g", node_, {"_start": None, "_stop": None, "_pause": None}, 0, lambda handle: False)
-        manager._apply_countdown_inputs("g", node_, {"__error__": "boom", "_start": True}, 0, lambda handle: True)
+        manager._apply_countdown_inputs("g", node_, {"_start": None, "_stop": None, "_pause": None}, 0, lambda handle: False, 1, (False, False))
+        manager._apply_countdown_inputs("g", node_, {"__error__": "boom", "_start": True}, 0, lambda handle: True, 1, (False, False))
         assert "g" not in manager._countdowns
 
     asyncio.run(exercise())
@@ -723,7 +725,7 @@ def test_a_disabled_or_saved_away_sheet_takes_no_inputs(clock: _Clock) -> None:
         await manager._execute_graph("g", "G", flow, _event("start", True))  # a manual run of a disabled sheet
         assert "g" not in manager._countdowns
         manager._graphs["g"] = ("G", True, FlowData.model_validate({"nodes": [], "edges": []}))
-        manager._apply_countdown_inputs("g", flow.nodes[4], {"_start": True, "_seconds": 5}, 0, lambda handle: False)
+        manager._apply_countdown_inputs("g", flow.nodes[4], {"_start": True, "_seconds": 5}, 0, lambda handle: False, 1, (False, False))
         assert "g" not in manager._countdowns
 
     asyncio.run(exercise())
@@ -958,6 +960,7 @@ def test_restart_with_cancel_starts_idle_without_a_pulse(clock: _Clock) -> None:
         manager._adopt_persisted_countdowns()
         assert "g" in manager._timer_dirty
         manager._resume_countdowns()
+        await manager._show_idle_countdowns()
         await _settle(manager)
         assert _texts(manager) == ["00:00:00"]  # the idle state, once
         assert _published_to(manager, FINISHED_DP) == _published_to(manager, ABORTED_DP) == []
@@ -971,7 +974,8 @@ def test_restart_with_cancel_keeps_the_input_levels(clock: _Clock) -> None:
     _restored(manager, {"on_server_restart": "cancel"}, engine.to_persisted(CountdownState(total_s=60, target=clock.now + 5, prev_start=True)))
     manager._adopt_persisted_countdowns()
     assert manager._countdowns["g"]["cd"] == CountdownState(prev_start=True)
-    assert manager._countdown_pending == {("g", "cd"): 0}
+    assert manager._countdowns_to_show_idle == {"g": {"cd": False}}
+    assert not manager._countdown_pending
 
 
 def test_restart_with_persist_state_off_drops_a_stale_row(clock: _Clock) -> None:
@@ -1273,10 +1277,10 @@ def test_an_unwired_input_is_low_and_a_wired_one_without_value_keeps_its_level(c
         manager._graphs["g"] = ("G", True, flow)
         held = CountdownState(total_s=60, paused_left=30.0, paused=True, prev_start=True)
         manager._countdowns["g"] = {"cd": held}
-        manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False)
+        manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False, 1, (False, False))
         assert (held.paused, held.prev_start) == (True, True)
         manager._graphs["g"] = ("G", True, flow.model_copy(update={"edges": []}))
-        manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False)
+        manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False, 1, (False, False))
         assert (held.paused, held.prev_start, held.target) == (False, False, clock.now + 30)
         await _stop_tasks(manager)
 
@@ -1292,6 +1296,7 @@ def test_a_restart_shows_a_block_that_saves_no_state_idle(clock: _Clock, restart
         manager._graphs["g"] = ("G", True, _flow({"persist_state": False}))
         manager._adopt_persisted_countdowns(restart=restart)
         manager._resume_countdowns()
+        await manager._show_idle_countdowns()
         await _settle(manager)
         assert _texts(manager) == shown
         assert not manager._countdown_tasks
@@ -1306,7 +1311,7 @@ def test_a_run_ending_while_a_save_unloads_the_sheet_keeps_the_pause(clock: _Clo
     cd = next(item for item in _flow().nodes if item.id == "cd")
     held = CountdownState(total_s=60, paused_left=30.0, paused=True, prev_start=True)
     manager._countdowns["g"] = {"cd": held}
-    manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False)
+    manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False, 1, (False, False))
     assert (held.paused, held.prev_start, held.paused_left) == (True, True, 30.0)
 
 
@@ -1317,7 +1322,7 @@ def test_an_idle_block_leaves_the_state_of_its_neighbour(clock: _Clock) -> None:
     other = CountdownState(total_s=60, target=clock.now + 60)
     manager._countdowns["g"] = {"other": other}
     cd = next(item for item in flow.nodes if item.id == "cd")
-    manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False)
+    manager._apply_countdown_inputs("g", cd, {}, 0, lambda _handle: False, 1, (False, False))
     assert manager._countdowns["g"] == {"other": other}
 
 
@@ -1354,10 +1359,317 @@ def test_a_start_still_true_after_a_restart_starts_nothing_without_saved_state(c
         await manager.start()
         await _settle(manager)
         assert _texts(manager) == ["00:00:00"]
-        assert manager._countdowns["g"]["cd"].prev_start is level
+        held = manager._countdowns.get("g", {}).get("cd", CountdownState())
+        assert held == CountdownState(prev_start=level)
         await manager._execute_graph("g", "G", flow, _event("start", True))
         await _settle(manager)
         assert _texts(manager)[-1] == "00:01:00"
         await manager.stop()
+
+    asyncio.run(exercise())
+
+
+async def send(manager, flow, handle, value):
+    read_node = next(item for item in flow.nodes if item.id == handle)
+    await manager._on_value_event(
+        DataValueEvent(datapoint_id=uuid.UUID(read_node.data["datapoint_id"]), value=value, quality="good", source_adapter="mqtt")
+    )
+
+
+def test_delivered_pulses_are_removed_from_restart_checkpoint(clock):
+    async def exercise():
+        manager = _manager()
+        flow = _flow(seconds=0)
+        manager._graphs["g"] = ("G", True, flow)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        finished = 0
+
+        async def publish(event):
+            nonlocal finished
+            if event.datapoint_id == FINISHED_DP:
+                finished += 1
+                if finished == 1:
+                    entered.set()
+                    await release.wait()
+
+        manager._event_bus.publish.side_effect = publish
+        try:
+            await send(manager, flow, "start", True)
+            await asyncio.wait_for(entered.wait(), 2)
+            await send(manager, flow, "start", True)
+            release.set()
+            await _settle(manager)
+            assert finished == 2
+            await manager.stop()
+            saved = json.loads(manager._db.execute_and_commit.await_args.args[1][0])["state"]
+            replacement = _manager()
+
+            async def load():
+                replacement._graphs["g"] = ("G", True, flow)
+                replacement._hysteresis["g"] = deepcopy(saved)
+
+            replacement._load_graphs = load
+            await replacement.start()
+            try:
+                await _settle(replacement)
+                assert not _published_to(replacement, FINISHED_DP), saved
+            finally:
+                await replacement.stop()
+        finally:
+            release.set()
+            await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_idle_restart_only_publishes_countdown_outputs(clock):
+    async def exercise():
+        manager = _manager()
+        unrelated = uuid.uuid4()
+        flow = _flow(
+            {"persist_state": False},
+            extra_nodes=[
+                node("constant", "const_value", {"value": "1", "data_type": "number"}),
+                node("unrelated", "datapoint_write", {"datapoint_id": str(unrelated)}),
+            ],
+            extra_edges=[_edge("constant", "unrelated", "value", "value")],
+        )
+
+        async def load():
+            manager._graphs["g"] = ("G", True, flow)
+
+        manager._load_graphs = load
+        await manager.start()
+        try:
+            await _settle(manager)
+            assert _texts(manager) == ["00:00:00"]
+            assert not _published_to(manager, unrelated)
+        finally:
+            await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_new_pause_telegram_supersedes_a_slow_older_run(clock):
+    async def exercise():
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def publish(event):
+            if event.datapoint_id == TEXT_DP and not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        manager._event_bus.publish.side_effect = publish
+        older = asyncio.create_task(send(manager, flow, "pause", True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await send(manager, flow, "pause", False)
+            release.set()
+            await older
+            state = manager._countdowns["g"]["cd"]
+            assert state.target == clock.now + 60 and state.paused_left is None
+        finally:
+            release.set()
+            await older
+            await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def _overtaken(flow: FlowData, first: str, then: str) -> LogicManager:
+    """A run with *first* high waits for its writes while one with *then* high completes."""
+    manager = _manager()
+    manager._graphs["g"] = ("G", True, flow)
+
+    async def exercise() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def publish(event: DataValueEvent) -> None:
+            if event.datapoint_id == TEXT_DP and not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        if first == "stop":
+            await send(manager, flow, "start", True)
+            await _settle(manager)
+        manager._event_bus.publish.side_effect = publish
+        older = asyncio.create_task(send(manager, flow, first, True))
+        await asyncio.wait_for(entered.wait(), 2)
+        await send(manager, flow, then, True)
+        release.set()
+        await older
+        await _settle(manager)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+    return manager
+
+
+def test_a_start_overtaken_by_a_stop_does_not_start(clock: _Clock) -> None:
+    manager = _overtaken(_flow(seconds=60), "start", "stop")
+    assert not manager._countdown_active("g", "cd")
+
+
+def test_a_stop_overtaken_by_a_start_does_not_abort(clock: _Clock) -> None:
+    manager = _overtaken(_flow(seconds=60), "stop", "start")
+    assert manager._countdown_active("g", "cd")
+    assert _published_to(manager, ABORTED_DP) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "fresh", "newer", "started"),
+    [
+        (False, False, {}, True),  # the older run saw the rise, the newer one already the fall
+        (True, False, {}, False),  # held high since before the older run: no rise
+        (True, True, {}, True),  # a repeated telegram is an event of its own
+        (False, False, {"_start": True}, False),  # the newer run took the same rise
+        (False, True, {"_start": True}, False),  # ... also when it came as a telegram
+    ],
+)
+def test_an_older_run_keeps_its_rise_but_not_its_level(clock: _Clock, before: bool, fresh: bool, newer: dict, started: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow({"restart_policy": "extend"}, seconds=60)
+        cd = next(item for item in flow.nodes if item.id == "cd")
+        manager._graphs["g"] = ("G", True, flow)
+        times = {"_seconds": 60}
+        manager._apply_countdown_inputs("g", cd, {"_start": False, **times, **newer}, 0, lambda _handle: False, 2, (before, False))
+        total = 60 if newer else 0
+        manager._apply_countdown_inputs("g", cd, {"_start": True, **times}, 0, lambda _handle: fresh, 1, (before, False))
+        state = manager._countdowns.get("g", {}).get("cd", CountdownState())
+        assert state.total_s == total + (60 if started else 0)
+        assert state.prev_start is bool(newer)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def _idle_after_restart(flow: FlowData, values: dict[str, object] | None = None, before_show: object = None) -> LogicManager:
+    """Restart into *flow*; *values* are the registry values by Read Object id."""
+    manager = _manager()
+    by_dp = {item.data["datapoint_id"]: (values or {}).get(item.id) for item in flow.nodes if item.type == "datapoint_read"}
+    manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=by_dp.get(str(dp)), quality="good", ts=None)
+
+    async def exercise() -> None:
+        manager._graphs["g"] = ("G", True, flow)
+        manager._adopt_persisted_countdowns(restart=True)
+        manager._resume_countdowns()
+        if before_show is not None:
+            before_show(manager)  # type: ignore[operator]
+        await manager._show_idle_countdowns()
+        await _settle(manager)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+    return manager
+
+
+def test_the_idle_state_reaches_levels_but_fires_no_pulse(clock: _Clock) -> None:
+    pulse, running, copy = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    flow = _flow(
+        {"persist_state": False},
+        extra_nodes=[
+            node("p", "datapoint_write", {"datapoint_id": str(pulse)}),
+            node("inv", "not"),
+            node("r", "datapoint_write", {"datapoint_id": str(running)}),
+            node("again", "datapoint_read", {"datapoint_id": str(running)}),
+            node("w_copy", "datapoint_write", {"datapoint_id": str(copy)}),
+        ],
+        extra_edges=[
+            _edge("cd", "inv", "finished", "in1"),
+            _edge("inv", "p", "out", "value"),
+            _edge("cd", "r", "running", "value"),
+            _edge("again", "w_copy", "value", "value"),
+        ],
+    )
+    manager = _idle_after_restart(flow, {"again": True})
+    assert _published_to(manager, running) == [(False, 1)]
+    assert _published_to(manager, copy) == [(False, 1)]  # through the data point it feeds
+    assert _published_to(manager, pulse) == []
+    assert all(call.args[0].initialization for call in manager._event_bus.publish.await_args_list)
+
+
+@pytest.mark.parametrize(("value", "shown"), [("Bereit", "Bereit"), (None, "00:00:00")])
+def test_the_idle_text_after_a_restart_follows_its_input(clock: _Clock, value: str | None, shown: str) -> None:
+    flow = _flow(
+        {"persist_state": False},
+        extra_nodes=[node("txt", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})],
+        extra_edges=[_edge("txt", "cd", "value", "default_text")],
+    )
+    assert _texts(_idle_after_restart(flow, {"txt": value})) == [shown]
+
+
+def test_a_level_the_restart_pass_cannot_evaluate_counts_as_high(clock: _Clock) -> None:
+    flow = _flow(
+        {"persist_state": False},
+        extra_nodes=[node("mem", "memory", {})],
+        extra_edges=[_edge("mem", "cd", "out", "stop")],
+    )
+    manager = _idle_after_restart(flow, {"start": False})
+    assert manager._countdowns["g"]["cd"] == CountdownState(prev_stop=True)
+
+
+def test_a_countdown_started_before_the_idle_pass_is_not_shown_idle(clock: _Clock) -> None:
+    def start(manager: LogicManager) -> None:
+        manager._countdowns["g"]["cd"] = CountdownState(total_s=60, paused_left=60.0, paused=True)
+
+    assert _texts(_idle_after_restart(_flow({"persist_state": False}), before_show=start)) == []
+
+
+def test_a_countdown_started_during_the_idle_writes_stops_them(clock: _Clock) -> None:
+    running = uuid.uuid4()
+    flow = _flow(
+        {"persist_state": False},
+        extra_nodes=[node("r", "datapoint_write", {"datapoint_id": str(running)})],
+        extra_edges=[_edge("cd", "r", "running", "value")],
+    )
+
+    def start_on_first_write(manager: LogicManager) -> None:
+        async def publish(_event: DataValueEvent) -> None:
+            manager._countdowns["g"] = {"cd": CountdownState(total_s=60, paused_left=60.0, paused=True)}
+
+        manager._event_bus.publish.side_effect = publish
+
+    manager = _idle_after_restart(flow, before_show=start_on_first_write)
+    assert _texts(manager) == ["00:00:00"]
+    assert _published_to(manager, running) == []
+
+
+def test_reading_the_levels_of_a_block_without_state_does_nothing() -> None:
+    manager = _manager()
+    manager._read_idle_countdown_levels("g", "cd", {"_start": True}, set())
+    assert manager._countdowns == {}
+
+
+def test_one_start_telegram_overtaken_by_another_event_counts_once(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow({"restart_policy": "extend"}, seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        start_dp = next(item for item in flow.nodes if item.id == "start").data["datapoint_id"]
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=True, quality="good", ts=None) if str(dp) == start_dp else None
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def publish(event: DataValueEvent) -> None:
+            if event.datapoint_id == TEXT_DP and not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        manager._event_bus.publish.side_effect = publish
+        older = asyncio.create_task(send(manager, flow, "start", True))
+        await asyncio.wait_for(entered.wait(), 2)
+        await send(manager, flow, "pause", False)
+        release.set()
+        await older
+        await _settle(manager)
+        assert manager._countdowns["g"]["cd"].total_s == 60
+        await _stop_tasks(manager)
 
     asyncio.run(exercise())
