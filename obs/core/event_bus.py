@@ -31,6 +31,44 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+# Kinds of EventOrigin (#1472). ``local`` is protocol-neutral: this OBS
+# instance itself sent the value (e.g. a KNX outbound confirmation), so no
+# external sender may be shown for it.
+ORIGIN_LOCAL = "local"
+ORIGIN_KNX_INDIVIDUAL_ADDRESS = "knx_individual_address"
+# Polling adapters: the queried endpoint, not necessarily an active sender.
+# ``address`` is ``<endpoint>#<item>`` (see :func:`endpoint_address`).
+ORIGIN_MODBUS_UNIT = "modbus_unit"
+ORIGIN_SNMP_OID = "snmp_oid"
+ORIGIN_ONEWIRE_SENSOR = "onewire_sensor"
+ORIGIN_HA_ENTITY = "ha_entity"
+ORIGIN_IOBROKER_STATE = "iobroker_state"
+# The topic the message arrived on; the publishing client is not known to a subscriber.
+ORIGIN_MQTT_TOPIC = "mqtt_topic"
+ORIGIN_WEBHOOK_SLUG = "webhook_slug"
+ORIGIN_LOGIC_GRAPH = "logic_graph"
+
+
+def endpoint_address(endpoint: str, item: Any) -> str:
+    """Raw origin address of one item behind an endpoint, e.g. ``10.0.0.5:502#1`` (#1472)."""
+    return f"{endpoint}#{item}"
+
+
+@dataclass(frozen=True)
+class EventOrigin:
+    """Concrete origin of one DataValueEvent (#1472).
+
+    Describes where *this* value actually came from — not the static binding
+    configuration. ``kind`` names what ``address`` is (e.g. a KNX individual
+    address); ``address`` is the stable raw value and is never replaced by a
+    display name. ``label`` is an optional display addition.
+    """
+
+    kind: str
+    address: str | None = None
+    label: str | None = None
+
+
 @dataclass
 class DataValueEvent:
     """Fired by an adapter when it receives or reads a new value."""
@@ -53,6 +91,13 @@ class DataValueEvent:
     # pass (issue #1031) — save-time seeding, not a real value change.
     # Notification-style subscribers must not react to it.
     initialization: bool = False
+    # Concrete origin of this value (#1472); None when the producer does not
+    # know it — consumers then fall back to ``source_adapter``.
+    origin: EventOrigin | None = None
+    # Source structure resolved once for this event and shared by every
+    # consumer, so the persisted Monitor entry and its live push can never
+    # disagree (#1472). Owned by ``obs.ringbuffer.ringbuffer.resolve_event_source``.
+    source_snapshot: Any = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass

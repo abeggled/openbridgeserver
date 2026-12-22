@@ -73,6 +73,7 @@ describe('isEmptyFilter helper', () => {
     expect(isEmptyFilter({ datapoints: ['dp-1'] })).toBe(false)
     expect(isEmptyFilter({ devices: ['1.1.10'] })).toBe(false)
     expect(isEmptyFilter({ adapters: ['knx'] })).toBe(false)
+    expect(isEmptyFilter({ sources: ['1.1.42'] })).toBe(false)
     expect(isEmptyFilter({ tags: ['heizung'] })).toBe(false)
     expect(isEmptyFilter({ q: 'temp' })).toBe(false)
     expect(isEmptyFilter({ value_filter: { operator: 'eq', value: 1 } })).toBe(false)
@@ -110,6 +111,29 @@ describe('matchEntry — adapters (OR)', () => {
 
   it('does not match when entry.source_adapter is not in the list', () => {
     expect(matchEntry(makeEntry({ source_adapter: 'modbus' }), { adapters: ['knx', 'mqtt'] })).toBe(false)
+  })
+})
+
+describe('matchEntry — sources (OR, #1472)', () => {
+  const knx = { adapter: 'KNX', kind: 'knx_individual_address', address: '1.1.42' }
+
+  it('matches the concrete source address of a live entry', () => {
+    expect(matchEntry(makeEntry({ source: knx }), { sources: ['1.1.99', '1.1.42'] })).toBe(true)
+  })
+
+  it('matches like the server: KNX PA with leading zeros, other IDs case-insensitive', () => {
+    expect(matchEntry(makeEntry({ source: knx }), { sources: ['01.01.042'] })).toBe(true)
+    expect(matchEntry(makeEntry({ metadata: { source: { address: 'Sensor.Temp' } } }), { sources: ['sensor.temp'] })).toBe(true)
+  })
+
+  it('does not match another, a local or a missing source', () => {
+    expect(matchEntry(makeEntry({ source: knx }), { sources: ['1.1.43'] })).toBe(false)
+    expect(matchEntry(makeEntry({ source: { adapter: 'KNX', kind: 'local' } }), { sources: ['1.1.42'] })).toBe(false)
+    expect(matchEntry(makeEntry(), { sources: ['1.1.42'] })).toBe(false)
+  })
+
+  it('is AND-combined with the other criteria', () => {
+    expect(matchEntry(makeEntry({ source_adapter: 'KNX', source: knx }), { sources: ['1.1.42'], adapters: ['mqtt'] })).toBe(false)
   })
 })
 

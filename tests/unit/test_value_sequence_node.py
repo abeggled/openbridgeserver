@@ -7,6 +7,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+from obs.core.event_bus import ORIGIN_LOGIC_GRAPH, EventOrigin
 from obs.logic.executor import GraphExecutor
 from obs.logic.manager import LogicManager
 from obs.logic.models import FlowData
@@ -55,6 +56,8 @@ def test_value_sequence_publishes_values_and_pauses() -> None:
     assert manager._event_bus.publish.await_count == 2
     assert [call.args[0].value for call in manager._event_bus.publish.await_args_list] == ["blue", True]
     assert all(call.args[0].source_adapter == "logic_sequence" for call in manager._event_bus.publish.await_args_list)
+    # #1472: a graph no longer cached still names its id, just without a label.
+    assert {call.args[0].origin for call in manager._event_bus.publish.await_args_list} == {EventOrigin(kind=ORIGIN_LOGIC_GRAPH, address="graph")}
     assert all(call.args[0].logic_depth == 5 for call in manager._event_bus.publish.await_args_list)
 
 
@@ -432,6 +435,9 @@ def test_graph_execution_writes_datapoints_before_starting_sequences() -> None:
         await manager._sequence_tasks[("graph", "sequence")]
 
         assert [call.args[0].source_adapter for call in manager._event_bus.publish.await_args_list] == ["logic", "logic_sequence"]
+        assert {call.args[0].origin for call in manager._event_bus.publish.await_args_list} == {
+            EventOrigin(kind=ORIGIN_LOGIC_GRAPH, address="graph", label="Graph"),
+        }
 
     asyncio.run(exercise())
 
