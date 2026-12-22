@@ -14,7 +14,8 @@ hours, a target does not.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 RESTART_POLICIES = ("restart", "ignore", "extend", "restart_if_longer")
@@ -169,6 +170,108 @@ def set_pause(state: CountdownState, paused: bool, now: float) -> None:
 def due(state: CountdownState, now: float) -> bool:
     """Has a running countdown reached its end?"""
     return state.target is not None and now >= state.target
+
+
+@dataclass(frozen=True)
+class Inputs:
+    """What one run of the sheet fed the control inputs."""
+
+    # The levels; None: nothing arrived, which is no level and moves nothing.
+    start: bool | None = None
+    stop: bool | None = None
+    pause: bool | None = None
+    # A new event reached the input, even if its level was high before.
+    start_event: bool = False
+    stop_event: bool = False
+    duration: int = 0
+    policy: str = "restart"
+    depth: int = 0
+
+
+def apply(state: CountdownState, inputs: Inputs, now: float) -> None:
+    """Apply one run's inputs at *now*.
+
+    A countdown whose end has passed ends first, so an input that overtakes its
+    tick cannot swallow "finished". Stop wins over a start in the same run.
+    """
+    if due(state, now):
+        finish(state)
+    if inputs.pause is not None:
+        set_pause(state, inputs.pause, now)
+    stopped = bool(inputs.stop) and (inputs.stop_event or not state.prev_stop)
+    started = bool(inputs.start) and (inputs.start_event or not state.prev_start)
+    if inputs.stop is not None:
+        state.prev_stop = inputs.stop
+    if inputs.start is not None:
+        state.prev_start = inputs.start
+    if stopped:
+        stop(state, inputs.depth)
+    elif started:
+        start(state, inputs.duration, inputs.policy, now, inputs.depth)
+
+
+class History:
+    """The inputs of runs that overtook an older one, to apply them in order after all.
+
+    A run that waits (an API call, a ping) reads its inputs after a newer run
+    did. It is then put in its place and the inputs are replayed from the state
+    before the first of them. Kept only while such an older run is on its way.
+    """
+
+    def __init__(self, state: CountdownState) -> None:
+        self._base = deepcopy(state)
+        self._entries: list[tuple[int, float, Inputs]] = []  # by run
+        self._sent: list[str] = []  # pulses sent since the base, oldest first
+
+    def add(self, state: CountdownState, run: int, inputs: Inputs, now: float) -> None:
+        """Apply the *inputs* of *run* to *state*, before those of newer runs."""
+        later = next((i for i, entry in enumerate(self._entries) if entry[0] > run), None)
+        if later is None:
+            self._entries.append((run, now, inputs))
+            apply(state, inputs, now)
+            return
+        self._entries.insert(later, (run, self._entries[later][1], inputs))
+        replayed = deepcopy(self._base)
+        for _run, at, entry in self._entries:
+            apply(replayed, entry, at)
+        if due(replayed, now):
+            finish(replayed)
+        clamp_target(replayed, now)
+        self._settle(replayed, list(self._sent))
+        for item in fields(CountdownState):  # in place: the block's task holds the object
+            setattr(state, item.name, getattr(replayed, item.name))
+
+    def forget_before(self, oldest: int) -> bool:
+        """No run older than *oldest* is on its way any more: move the base up to it.
+
+        False when nothing is left to replay.
+        """
+        while self._entries and self._entries[0][0] < oldest:
+            _run, at, inputs = self._entries.pop(0)
+            apply(self._base, inputs, at)
+        self._settle(self._base, self._sent)
+        return bool(self._entries)
+
+    def sent(self, pulse: str) -> None:
+        self._sent.append(pulse)
+
+    def unsent(self, pulse: str, depth: int) -> None:
+        """The run that took *pulse* along did not act: it is owed again."""
+        if pulse in self._sent:
+            self._sent.remove(pulse)
+        else:
+            self._base.pulses.insert(0, (pulse, depth))  # taken before the base
+
+    @staticmethod
+    def _settle(state: CountdownState, sent: list[str]) -> None:
+        """Take the pulses already *sent* off those *state* owes."""
+        owed = []
+        for item in state.pulses:
+            if item[0] in sent:
+                sent.remove(item[0])
+            else:
+                owed.append(item)
+        state.pulses = owed
 
 
 def clamp_target(state: CountdownState, now: float) -> bool:

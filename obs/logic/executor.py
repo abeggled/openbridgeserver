@@ -2668,7 +2668,7 @@ class GraphExecutor:
 
             case "countdown":
                 # The manager owns the countdown (issue #1165): it reads the
-                # control inputs below once the run is complete, ticks the
+                # control inputs below before the run's writes, ticks the
                 # block in runs of its own and hands every run what it shows.
                 result = countdown.outputs(self.countdowns.get(node.id), d, inputs.get("default_text"))
                 result.update(
