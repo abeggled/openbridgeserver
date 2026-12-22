@@ -49,6 +49,8 @@ class CountdownState:
     # Pulses still to publish, oldest first: ("finished" | "aborted", cascade
     # depth of the run that sends it). The manager sends one per run.
     pulses: list[tuple[str, int]] = field(default_factory=list)
+    # When the timing last changed; an input cannot count from before that.
+    since: float = field(default=0.0, compare=False)
 
     @property
     def active(self) -> bool:
@@ -107,6 +109,7 @@ def remaining(state: CountdownState, now: float) -> float | None:
 
 
 def _set_remaining(state: CountdownState, left: float, now: float) -> None:
+    state.since = now
     if state.paused:
         state.target, state.paused_left = None, left
     else:
@@ -160,6 +163,8 @@ def finish(state: CountdownState, depth: int = 0) -> None:
 
 def set_pause(state: CountdownState, paused: bool, now: float) -> None:
     """Freeze the remaining time while *paused*; resume it without loss."""
+    if paused != state.paused:
+        state.since = now
     if paused and not state.paused and state.target is not None:
         state.target, state.paused_left = None, max(0.0, state.target - now)
     elif not paused and state.paused and state.paused_left is not None:
@@ -188,16 +193,19 @@ class Inputs:
     depth: int = 0
 
 
-def apply(state: CountdownState, inputs: Inputs, now: float) -> None:
-    """Apply one run's inputs at *now*.
+def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | None = None) -> None:
+    """Apply one run's inputs at *now*; they *arrived* when the run began.
 
-    A countdown whose end has passed ends first, so an input that overtakes its
-    tick cannot swallow "finished". Stop wins over a start in the same run.
+    A stop or pause counts from its arrival, a start from *now*: what it starts
+    may be the answer the run waited for. A countdown whose end had passed ends
+    first, so an input that overtakes its tick cannot swallow "finished". Stop
+    wins over a start in the same run.
     """
-    if due(state, now):
+    at = now if arrived is None else min(max(arrived, state.since), now)
+    if due(state, at):
         finish(state)
     if inputs.pause is not None:
-        set_pause(state, inputs.pause, now)
+        set_pause(state, inputs.pause, at)
     stopped = bool(inputs.stop) and (inputs.stop_event or not state.prev_stop)
     started = bool(inputs.start) and (inputs.start_event or not state.prev_start)
     if inputs.stop is not None:
@@ -220,20 +228,20 @@ class History:
 
     def __init__(self, state: CountdownState) -> None:
         self._base = deepcopy(state)
-        self._entries: list[tuple[int, float, Inputs]] = []  # by run
+        self._entries: list[tuple[int, float, float | None, Inputs]] = []  # by run
         self._sent: list[str] = []  # pulses sent since the base, oldest first
 
-    def add(self, state: CountdownState, run: int, inputs: Inputs, now: float) -> None:
+    def add(self, state: CountdownState, run: int, inputs: Inputs, now: float, arrived: float | None = None) -> None:
         """Apply the *inputs* of *run* to *state*, before those of newer runs."""
         later = next((i for i, entry in enumerate(self._entries) if entry[0] > run), None)
         if later is None:
-            self._entries.append((run, now, inputs))
-            apply(state, inputs, now)
+            self._entries.append((run, now, arrived, inputs))
+            apply(state, inputs, now, arrived)
             return
-        self._entries.insert(later, (run, self._entries[later][1], inputs))
+        self._entries.insert(later, (run, self._entries[later][1], arrived, inputs))
         replayed = deepcopy(self._base)
-        for _run, at, entry in self._entries:
-            apply(replayed, entry, at)
+        for _run, at, entry_arrived, entry in self._entries:
+            apply(replayed, entry, at, entry_arrived)
         if due(replayed, now):
             finish(replayed)
         clamp_target(replayed, now)
@@ -247,8 +255,8 @@ class History:
         False when nothing is left to replay.
         """
         while self._entries and self._entries[0][0] < oldest:
-            _run, at, inputs = self._entries.pop(0)
-            apply(self._base, inputs, at)
+            _run, at, arrived, inputs = self._entries.pop(0)
+            apply(self._base, inputs, at, arrived)
         self._settle(self._base, self._sent)
         return bool(self._entries)
 
@@ -282,6 +290,7 @@ def clamp_target(state: CountdownState, now: float) -> bool:
     """
     if state.target is not None and state.target > now + state.total_s:
         state.target = now + state.total_s
+        state.since = now
         return True
     return False
 

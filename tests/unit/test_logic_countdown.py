@@ -17,7 +17,7 @@ from obs.core.event_bus import DataValueEvent
 from obs.logic import countdown as engine
 from obs.logic.countdown import CountdownState
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import LogicManager, _countdown_now
+from obs.logic.manager import LogicManager, _countdown_now, _CountdownRun
 from obs.logic.models import FlowData
 from obs.logic.validation import validate_timer_durations
 from tests.unit.conftest import node
@@ -1817,6 +1817,10 @@ def test_a_start_that_waited_for_a_ping_counts_in_its_place(clock: _Clock, monke
     asyncio.run(exercise())
 
 
+def _open_runs(manager: LogicManager, flow: FlowData, *runs: int, source: str = "start") -> None:
+    manager._countdown_open_runs["g"] = {run: _CountdownRun(_countdown_now(), flow, frozenset({source})) for run in runs}
+
+
 def _run_inputs(manager: LogicManager, flow: FlowData, run: int, output: dict[str, object], fresh: bool = False) -> None:
     cd = next(item for item in flow.nodes if item.id == "cd")
     manager._apply_countdown_inputs("g", cd, {"_start": False, "_stop": False, "_pause": False, **output}, 0, lambda _handle: fresh, run)
@@ -1827,12 +1831,12 @@ def test_a_pulse_sent_before_an_older_run_arrives_is_not_sent_twice(clock: _Cloc
         manager = _manager()
         flow = _flow()
         manager._graphs["g"] = ("G", True, flow)
-        manager._countdown_open_runs["g"] = {1, 2}
+        _open_runs(manager, flow, 1, 2)
         _run_inputs(manager, flow, 3, {"_start": True})  # a high level read back: 0 s, done at once
         await manager._run_countdown_graph("g", "cd", manager._countdowns["g"]["cd"], 0)
         assert len(_published_to(manager, FINISHED_DP)) == 1
         for run in (1, 2):  # the two telegrams behind it
-            manager._countdown_open_runs["g"].discard(run)
+            manager._close_countdown_run("g", run)
             _run_inputs(manager, flow, run, {"_start": True}, fresh=True)
         assert [pulse for pulse, _depth in manager._countdowns["g"]["cd"].pulses] == ["finished"]
         await _stop_tasks(manager)
@@ -1845,7 +1849,7 @@ def test_a_pulse_taken_back_is_owed_after_a_replay_too(clock: _Clock) -> None:
         manager = _manager()
         flow = _flow(seconds=60)
         manager._graphs["g"] = ("G", True, flow)
-        manager._countdown_open_runs["g"] = {1}
+        _open_runs(manager, flow, 1)
         state = CountdownState(pulses=[("aborted", 1)])
         manager._countdowns["g"] = {"cd": state}
         _run_inputs(manager, flow, 2, {})
@@ -1864,7 +1868,7 @@ def test_removing_the_pause_wire_outlives_an_older_run(clock: _Clock) -> None:
         manager = _manager()
         flow = _flow(seconds=60)
         manager._graphs["g"] = ("G", True, flow)
-        manager._countdown_open_runs["g"] = {1}
+        _open_runs(manager, flow, 1)
         _run_inputs(manager, flow, 2, {"_start": True, "_seconds": 60, "_pause": True})
         manager._graphs["g"] = ("G", True, flow.model_copy(update={"edges": [e for e in flow.edges if e.targetHandle != "pause"]}))
         manager._resume_countdowns()
@@ -1910,7 +1914,7 @@ def test_a_run_that_wrote_outdated_values_has_the_state_shown_again(clock: _Cloc
         release.set()
         await slow
         await _settle(manager)
-        assert _published_to(manager, running)[-1][0] is saved_away
+        assert _published_to(manager, running)[-1][0] is False
         assert "g" not in manager._countdowns
         await _stop_tasks(manager)
 
@@ -1996,9 +2000,9 @@ def test_the_history_ends_with_the_last_overtaken_run(clock: _Clock) -> None:
         manager = _manager()
         flow = _flow(seconds=60)
         manager._graphs["g"] = ("G", True, flow)
-        manager._countdown_open_runs["g"] = {1, 3}
+        _open_runs(manager, flow, 1, 3)
         _run_inputs(manager, flow, 2, {"_start": True, "_seconds": 60})
-        manager._countdown_open_runs["g"] = {3}  # a newer run is still on its way
+        _open_runs(manager, flow, 3)  # a newer run is still on its way
         _run_inputs(manager, flow, 1, {})
         assert not manager._countdown_histories
         assert manager._countdowns["g"]["cd"].total_s == 60
@@ -2047,18 +2051,358 @@ def test_a_pulse_taken_along_before_the_history_began_is_owed_again() -> None:
     assert state.pulses == [("aborted", 1)]
 
 
-@pytest.mark.parametrize(("left", "shown_again"), [(60.0, True), (10.0, False), (5.0, False)])
-def test_a_restart_during_the_writes_of_an_older_run_is_shown_again(clock: _Clock, left: float, shown_again: bool) -> None:
-    """The run wrote 10 s; a mere tick (5 s) is left to the next tick."""
+def test_stop_overtaken_by_expiry_emits_only_aborted(clock, monkeypatch):
+    async def exercise():
+        manager = _manager()
+        flow = _flow(
+            seconds=5,
+            extra_nodes=[node("ping", "host_check", {"host": "192.0.2.1"})],
+            extra_edges=[_edge("stop", "ping", "value", "trigger")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def ping(*_args):
+            entered.set()
+            await release.wait()
+            return True, 1.0
+
+        monkeypatch.setattr("obs.logic.manager._ping_host", ping)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        clock.now += 1
+        stopped = asyncio.create_task(send(manager, flow, "stop", True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            clock.now += 1
+            await send(manager, flow, "pause", False)
+            clock.now += 3
+            manager._countdown_wakes[("g", "cd")].set()
+            await _settle(manager)
+            release.set()
+            await stopped
+            await _settle(manager)
+            counts = (len(_published_to(manager, ABORTED_DP)), len(_published_to(manager, FINISHED_DP)))
+            assert counts == (1, 0)
+        finally:
+            release.set()
+            await stopped
+            await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_countdown_expires_while_unrelated_write_is_still_pending():
+    async def exercise():
+        manager = _manager()
+        unrelated = uuid.uuid4()
+        flow = _flow(
+            seconds=1,
+            extra_nodes=[
+                node("number", "const_value", {"value": "1", "data_type": "number"}),
+                node("write", "datapoint_write", {"datapoint_id": str(unrelated)}),
+            ],
+            extra_edges=[_edge("number", "write", "value", "value")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def publish(event):
+            if event.datapoint_id == unrelated and not entered.is_set():
+                entered.set()
+                await release.wait()
+            if event.datapoint_id == FINISHED_DP:
+                finished.set()
+
+        manager._event_bus.publish.side_effect = publish
+        started = asyncio.create_task(send(manager, flow, "start", True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.sleep(1.3)
+            delivered_before_write_returned = finished.is_set()
+            release.set()
+            await started
+            await asyncio.wait_for(finished.wait(), 3)
+            assert delivered_before_write_returned
+        finally:
+            release.set()
+            await started
+            await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_late_write_cannot_restore_an_old_remaining_time(clock):
+    async def exercise():
+        manager = _manager()
+        wait_dp = uuid.uuid4()
+        flow = _flow(
+            {"output_interval_s": 30},
+            seconds=60,
+            extra_nodes=[
+                node("num", "const_value", {"value": "0", "data_type": "number"}),
+                node("wait", "datapoint_write", {"datapoint_id": str(wait_dp)}),
+            ],
+            extra_edges=[_edge("num", "wait", "value", "value")],
+        )
+        flow.nodes.sort(key=lambda item: item.id != "wait")
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def publish(event):
+            if event.datapoint_id == wait_dp and not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        manager._event_bus.publish.side_effect = publish
+        older = asyncio.create_task(send(manager, flow, "pause", False))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            clock.now += 30
+            manager._countdown_wakes[("g", "cd")].set()
+            await _settle(manager)
+            assert _texts(manager)[-1] == "00:00:30"
+            release.set()
+            await older
+            await _settle(manager)
+            assert _texts(manager)[-1] == "00:00:30"
+        finally:
+            release.set()
+            await older
+            await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+class _Gate:
+    """Blocks the first call until it is opened."""
+
+    def __init__(self) -> None:
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, *_args: object) -> tuple[bool, float]:
+        if not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+        return True, 1.0
+
+
+def _with_ping(source: str, *, policy: str = "restart", seconds: float = 5) -> FlowData:
+    """A sheet in which an event on *source* makes the run wait for a ping."""
+    nodes = [node("ping", "host_check", {"host": "192.0.2.1"})]
+    if source == "other":
+        nodes.append(node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}))
+    return _flow({"restart_policy": policy}, seconds=seconds, extra_nodes=nodes, extra_edges=[_edge(source, "ping", "value", "trigger")])
+
+
+def _wait_past_the_end(monkeypatch: pytest.MonkeyPatch, clock: _Clock, source: str, overrides: dict | None = None, seconds: float = 5) -> tuple:
+    """An event on *source* arrives after 1 s, its run reads the inputs after the end; pulses before and after that."""
+    manager = _manager()
+
+    async def exercise() -> tuple:
+        flow = _with_ping(source, seconds=seconds)
+        manager._graphs["g"] = ("G", True, flow)
+        gate = _Gate()
+        monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+
+        def counts() -> tuple[int, int]:
+            return len(_published_to(manager, ABORTED_DP)), len(_published_to(manager, FINISHED_DP))
+
+        clock.now += 1
+        waiting = asyncio.create_task(manager._execute_graph("g", "G", flow, _event(source, True) if overrides is None else overrides))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        clock.now += 4.5
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        before = counts()
+        gate.release.set()
+        await waiting
+        await _settle(manager)
+        left = manager._countdowns.get("g", {}).get("cd", CountdownState()).paused_left
+        await _stop_tasks(manager)
+        return before, counts(), left
+
+    return asyncio.run(exercise())
+
+
+def test_a_stop_counts_from_its_arrival(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _wait_past_the_end(monkeypatch, clock, "stop") == ((0, 0), (1, 0), None)
+
+
+def test_a_pause_counts_from_its_arrival(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _wait_past_the_end(monkeypatch, clock, "pause") == ((0, 0), (0, 0), 4.0)
+
+
+def test_a_run_that_cannot_reach_the_inputs_does_not_hold_the_end(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _wait_past_the_end(monkeypatch, clock, "other") == ((0, 1), (0, 1), None)
+
+
+def test_only_runs_already_on_their_way_hold_a_pulse(clock: _Clock) -> None:
+    """A steady flow of newer events must not hold it for ever; a running countdown ticks on."""
 
     async def exercise() -> None:
         manager = _manager()
         flow = _flow(seconds=60)
         manager._graphs["g"] = ("G", True, flow)
-        manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + left)}
-        cd = next(item for item in flow.nodes if item.id == "cd")
-        manager._follow_up_countdown("g", cd, 1, None, {"running": True, "total_s": 60, "remaining_s": 10})
-        assert (("g", "cd") in manager._countdown_pending) is shown_again
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 60, pulses=[("aborted", 0)])}
+        _open_runs(manager, flow, 1000)
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        assert _texts(manager)[-1] == "00:01:00" and _published_to(manager, ABORTED_DP) == []
+        assert manager._countdowns_held == {("g", "cd")}
+        _open_runs(manager, flow, 1000, 2000)
+        manager._countdown_open_runs["other"] = {5: manager._countdown_open_runs["g"][1000]}
+        manager._close_countdown_run("other", 5)  # another sheet's run wakes nothing here
+        assert not manager._countdown_wakes[("g", "cd")].is_set()
+        manager._close_countdown_run("g", 1000)
+        await _settle(manager)
+        assert len(_published_to(manager, ABORTED_DP)) == 1
+        assert not manager._countdowns_held
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_run_of_the_whole_sheet_may_feed_every_countdown() -> None:
+    assert _CountdownRun(0.0, _flow(), frozenset()).may_feed("cd")
+    assert not _CountdownRun(0.0, _flow(), frozenset()).may_feed("secs")
+
+
+@pytest.mark.parametrize(
+    ("output", "through", "written"),
+    [
+        ("running", None, False),  # a level the newer run replaced
+        ("running", "not", False),
+        ("running", "or", True),  # joined with the pulse
+        ("running", "change_filter", True),  # reports an event of this run
+        ("finished", None, True),  # a pulse no other run repeats
+        ("total", None, True),  # unchanged by the newer run
+    ],
+)
+@pytest.mark.parametrize("as_trigger", [False, True])
+def test_an_older_run_drops_only_levels_a_newer_one_replaced(
+    clock: _Clock, output: str, through: str | None, written: bool, as_trigger: bool
+) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        source = ("cd", output) if output != "total" else ("secs", "value")
+        nodes = [node("w_t", "datapoint_write", {"datapoint_id": str(target)})]
+        edges = []
+        if through:
+            nodes.append(node("mid", through, {}))
+            edges.append(_edge(*source[:1], "mid", source[1], "in" if through == "change_filter" else "in1"))
+            if through == "or":
+                edges.append(_edge("cd", "mid", "finished", "in2"))
+            source = ("mid", "changed" if through == "change_filter" else "out")
+        edges.append(_edge(source[0], "w_t", source[1], "trigger" if as_trigger else "value"))
+        if as_trigger:
+            edges.append(_edge("secs", "w_t", "value", "value"))
+        flow = _flow(seconds=60, extra_nodes=nodes, extra_edges=edges)
+        manager._graphs["g"] = ("G", True, flow)
+        clock_view = {"remaining_s": 30, "total_s": 60, "running": through != "not", "finished": True}
+        manager._countdown_views = lambda *_args: {"cd": clock_view}  # type: ignore[method-assign]
+        manager._hysteresis["g"] = {"mid": {"value": False}} if through == "change_filter" else {}
+        newer = {handle: None for handle in ("running", "text")}
+        manager._note_countdown_writes("g", "cd", 10**6, newer)
+        await manager._execute_graph("g", "G", flow, _event("pause", False))
+        assert bool(_published_to(manager, target)) is written
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_write_under_way_when_a_newer_run_wrote_is_repeated(clock: _Clock, removed: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        gate = _Gate()
+
+        async def publish(event: DataValueEvent) -> None:
+            if event.datapoint_id == TEXT_DP:
+                await gate()
+
+        manager._event_bus.publish.side_effect = publish
+        older = asyncio.create_task(send(manager, flow, "pause", False))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        shown = len(_texts(manager))
+        if removed:
+            manager._graphs["g"] = ("G", True, flow.model_copy(update={"nodes": [n for n in flow.nodes if n.id != "cd"]}))
+        gate.release.set()
+        await older
+        await _settle(manager)
+        assert _texts(manager)[shown:] == ([] if removed else ["00:01:00"])
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_failed_run_replaces_no_level() -> None:
+    manager = _manager()
+    manager._note_countdown_writes("g", "cd", 2, {"__error__": "boom"})
+    assert manager._countdown_written == {}
+    manager._note_countdown_writes("g", "cd", 2, {"running": True})
+    manager._note_countdown_writes("g", "cd", 1, {"running": False})
+    assert manager._countdown_stale_handles("g", "cd", 1, {"running": False}) == {"running"}
+
+
+@pytest.mark.parametrize(("block", "handle"), [("change_filter", "changed"), ("edge_detect", "rising")])
+@pytest.mark.parametrize("idle_text", [False, True])
+def test_a_filter_behind_a_level_fires_while_an_input_never_had_a_value(clock: _Clock, block: str, handle: str, idle_text: bool) -> None:
+    """The stop object (and the idle text) was never written; "running" does not depend on it."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        nodes = [node("mid", block, {}), node("w_t", "datapoint_write", {"datapoint_id": str(target)})]
+        edges = [_edge("cd", "mid", "running", "in"), _edge("mid", "w_t", handle, "trigger"), _edge("secs", "w_t", "value", "value")]
+        if idle_text:
+            nodes.append(node("txt", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}))
+            edges.append(_edge("txt", "cd", "value", "default_text"))
+        flow = _flow(seconds=60, extra_nodes=nodes, extra_edges=edges)
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "pause", False)
+        await _settle(manager)
+        idle = len(_published_to(manager, target))
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        assert len(_published_to(manager, target)) == idle + 1
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_filter_behind_the_idle_text_waits_for_the_ping_that_sets_it(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        flow = _flow(
+            extra_nodes=[
+                node("ping", "host_check", {"host": "192.0.2.1"}),
+                node("mid", "change_filter", {}),
+                node("w_t", "datapoint_write", {"datapoint_id": str(target)}),
+            ],
+            extra_edges=[
+                _edge("pause", "ping", "value", "trigger"),
+                _edge("ping", "cd", "latency_ms", "default_text"),
+                _edge("cd", "mid", "text", "in"),
+                _edge("mid", "w_t", "changed", "trigger"),
+                _edge("mid", "w_t", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        monkeypatch.setattr("obs.logic.manager._ping_host", AsyncMock(return_value=(True, 7.0)))
+        await send(manager, flow, "pause", True)
+        await _settle(manager)
+        assert [value for value, _depth in _published_to(manager, target)] == ["7.0"]
         await _stop_tasks(manager)
 
     asyncio.run(exercise())

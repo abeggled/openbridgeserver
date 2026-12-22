@@ -369,6 +369,25 @@ _HELD_ON_UNRESOLVED_SOURCE = frozenset({"change_filter", "edge_detect"})
 # ``_COUNTDOWN_PULSE_HANDLES`` only.
 _PULSE_ORIGIN_NODE_TYPES = frozenset({"change_filter", "countdown", "edge_detect", "hems_surplus", "timer_delay"})
 _COUNTDOWN_PULSE_HANDLES = frozenset({"finished", "aborted"})
+_COUNTDOWN_LEVEL_HANDLES = ("hours", "minutes", "seconds", "text", "remaining_s", "percent", "running")
+
+
+@dataclass(frozen=True)
+class _CountdownRun:
+    """A run that has not read the countdown inputs yet."""
+
+    arrived: float
+    flow: FlowData
+    sources: frozenset[str]  # the blocks an event reached; empty for a run of the whole sheet
+
+    def may_feed(self, node_id: str) -> bool:
+        """Can it bring a control input of this countdown something new?"""
+        reached = _downstream_closure(set(self.sources), self.flow.edges)
+        return any(
+            edge.target == node_id and edge.targetHandle != "default_text" and (not self.sources or edge.source in reached)
+            for edge in self.flow.edges
+        )
+
 
 # An event run wakes a hems_surplus node early only when this much earlier
 # than its loop would anyway.
@@ -1982,7 +2001,11 @@ class LogicManager:
         # Per (graph id, node id): the inputs runs delivered ahead of an older run.
         self._countdown_histories: dict[tuple[str, str], countdown_engine.History] = {}
         # Per sheet the runs that have not read the countdown inputs yet, by run tag.
-        self._countdown_open_runs: dict[str, set[int]] = {}
+        self._countdown_open_runs: dict[str, dict[int, _CountdownRun]] = {}
+        # Per (graph id, node id): the newest run that began to write the block's levels, and these.
+        self._countdown_written: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        # Countdowns whose pulse waits for an older run to read its inputs.
+        self._countdowns_held: set[tuple[str, str]] = set()
         # Per sheet the blocks still to show idle after a restart -> are their input levels unknown?
         self._countdowns_to_show_idle: dict[str, dict[str, bool]] = {}
         # Sheets whose persisted countdown state has been taken over.
@@ -3063,22 +3086,19 @@ class LogicManager:
         logic_depth: int,
         fresh_edge: Callable[[str], bool],
         run: int,
-    ) -> str | None:
+    ) -> None:
         """Apply what a run fed a countdown's control inputs.
 
         None from a wired input (nothing arrived, a failed producer) is no
         level and moves nothing; an input without a connection is low. Inputs
         count in the order of their runs (*run*), also when one that waited
         for an API call was overtaken (countdown_engine.History).
-
-        Returns what to do once the run has written its outputs, for
-        _follow_up_countdown: "show" the change, let the task "tick", or None.
         """
         if "__error__" in output:
-            return None
+            return
         current = self._current_timer_node(graph_id, node)
         if current is None:
-            return None
+            return
         key = (graph_id, node.id)
         nodes = self._countdowns.setdefault(graph_id, {})
         state = nodes.get(node.id) or countdown_engine.CountdownState()
@@ -3102,14 +3122,16 @@ class LogicManager:
             policy=countdown_engine.restart_policy(current.data.get("restart_policy")),
             depth=logic_depth + 1,
         )
-        oldest = min((other for other in self._countdown_open_runs.get(graph_id, ()) if other != run), default=None)
+        open_runs = self._countdown_open_runs.get(graph_id, {})
+        arrived = open_runs[run].arrived if run in open_runs else now
+        oldest = min((other for other in open_runs if other != run), default=None)
         history = self._countdown_histories.get(key)
         if history is None and oldest is not None and oldest < run:
             history = self._countdown_histories[key] = countdown_engine.History(state)
         if history is None:
-            countdown_engine.apply(state, inputs, now)
+            countdown_engine.apply(state, inputs, now, arrived)
         else:
-            history.add(state, run, inputs, now)
+            history.add(state, run, inputs, now, arrived)
             if oldest is None or not history.forget_before(oldest):
                 del self._countdown_histories[key]
         if countdown_engine.to_persisted(state) != before:
@@ -3121,41 +3143,37 @@ class LogicManager:
         else:
             nodes[node.id] = state
         if countdown_engine.view(state, now) != shown_before:
-            return "show"
-        # Paused or resumed the shown time is the same, but the ticking ends or
-        # has to start again.
-        return "tick" if state.pulses or state.target != before["cd_target"] else None
-
-    def _follow_up_countdown(self, graph_id: str, node: Any, depth: int, action: str | None, written: dict[str, Any]) -> None:
-        """Have a countdown's task act on a run that has now written its outputs.
-
-        *written* is the view the run showed. If the countdown started, ended or
-        was changed during the writes, some of them may have overwritten newer
-        ones, so the state is shown once more.
-        """
-        if self._current_timer_node(graph_id, node) is None:
-            return  # a save removed the block during the writes
-        state = self._countdowns.get(graph_id, {}).get(node.id)
-        view = countdown_engine.view(state, _countdown_now())
-        outdated = any(view[item] != written[item] for item in ("running", "total_s"))
-        if state is not None and state.target is not None:
-            # Counting down: less time left is the next tick's to show, more is a restart.
-            outdated = outdated or view["remaining_s"] > written["remaining_s"]
-        else:
-            outdated = outdated or view["remaining_s"] != written["remaining_s"]
-        if action == "show" or outdated:
-            # Ended and dropped meanwhile: an idle state lets the task show that.
-            self._countdowns.setdefault(graph_id, {}).setdefault(node.id, countdown_engine.CountdownState())
-            self._request_countdown_run(graph_id, node.id, depth)
-        elif action == "tick":
+            self._request_countdown_run(graph_id, node.id, logic_depth + 1)
+        elif state.pulses or state.target != before["cd_target"]:
+            # Paused or resumed the shown time is the same, but the ticking
+            # ends or has to start again.
             self._ensure_countdown_task(graph_id, node.id)
+
+    def _countdown_stale_handles(self, graph_id: str, node_id: str, run: int, output: dict[str, Any]) -> set[str]:
+        """The levels in *output* that a newer run has written differently by now."""
+        newest, levels = self._countdown_written.get((graph_id, node_id), (0, {}))
+        return {handle for handle, value in levels.items() if output.get(handle) != value} if newest > run else set()
+
+    def _note_countdown_writes(self, graph_id: str, node_id: str, run: int, output: dict[str, Any]) -> None:
+        """*run* begins to write its outputs."""
+        key = (graph_id, node_id)
+        if "__error__" not in output and self._countdown_written.get(key, (0, {}))[0] < run:
+            self._countdown_written[key] = (run, {handle: output.get(handle) for handle in _COUNTDOWN_LEVEL_HANDLES})
 
     def _close_countdown_run(self, graph_id: str, run: int) -> None:
         """*run* has read the countdown inputs, or never will."""
-        runs = self._countdown_open_runs.get(graph_id, set())
-        runs.discard(run)
+        runs = self._countdown_open_runs.get(graph_id, {})
+        if runs.pop(run, None) is None:
+            return
         if not runs:
-            self._countdown_open_runs.pop(graph_id, None)
+            del self._countdown_open_runs[graph_id]
+        for key in self._countdowns_held:
+            if key[0] == graph_id:
+                self._countdown_wakes[key].set()
+
+    def _countdown_awaits_inputs(self, graph_id: str, node_id: str, until: int) -> bool:
+        """Is a run up to *until* still to bring this countdown an input?"""
+        return any(run <= until and waiting.may_feed(node_id) for run, waiting in self._countdown_open_runs.get(graph_id, {}).items())
 
     def _countdown_input_wired(self, graph_id: str, node_id: str, handle: str) -> bool:
         """Has this input a connection in the sheet as it now stands?
@@ -3307,6 +3325,8 @@ class LogicManager:
         self._countdown_wakes.pop(key, None)
         self._countdown_shown.pop(key, None)
         self._countdown_histories.pop(key, None)
+        self._countdown_written.pop(key, None)
+        self._countdowns_held.discard(key)
 
     def _cancel_countdown_tasks(self) -> None:
         for key in list(self._countdown_tasks):
@@ -3324,13 +3344,19 @@ class LogicManager:
             *self._countdown_wakes,
             *self._countdown_shown,
             *self._countdown_histories,
+            *self._countdown_written,
         }:
             if key[0] == graph_id:
                 self._drop_countdown_runtime(key)
 
     async def _run_countdown(self, graph_id: str, node_id: str) -> None:
-        """Tick one countdown: show its changes, end it on time, then sleep to the next tick."""
+        """Tick one countdown: show its changes, end it on time, then sleep to the next tick.
+
+        An end or a pulse waits for the runs that were already on their way
+        with an input for it: a stop that came in time leaves no "finished".
+        """
         key = (graph_id, node_id)
+        newest_run: int | None = None  # when the end or the pulse came up
         wake = self._countdown_wakes.setdefault(key, asyncio.Event())
         try:
             while True:
@@ -3340,17 +3366,28 @@ class LogicManager:
                 now = _countdown_now()
                 if countdown_engine.clamp_target(state, now):
                     self._timer_dirty.add(graph_id)
-                if countdown_engine.due(state, now):
+                ended = countdown_engine.due(state, now)
+                held = False
+                if ended or state.pulses:
+                    if newest_run is None:
+                        newest_run = max(self._countdown_open_runs.get(graph_id, ()), default=0)
+                    held = self._countdown_awaits_inputs(graph_id, node_id, newest_run)
+                if held:
+                    self._countdowns_held.add(key)
+                else:
+                    newest_run = None
+                    self._countdowns_held.discard(key)
+                if ended and not held:
                     countdown_engine.finish(state)
                     self._timer_dirty.add(graph_id)
                 depth = self._countdown_pending.pop(key, None)
-                if state.pulses:
+                if state.pulses and not held:
                     depth = state.pulses[0][1]  # its run shows a pending change too
                 if depth is None and state.target is not None and countdown_engine.view(state, now) != self._countdown_shown.get(key):
                     depth = 0  # the next tick: a new remaining time to show
                 if depth is not None:
                     wake.clear()
-                    if not await self._run_countdown_graph(graph_id, node_id, state, depth):
+                    if not await self._run_countdown_graph(graph_id, node_id, state, depth, with_pulse=not held):
                         return  # the sheet is disabled or lost the block: reload() drops it
                     continue
                 if state.idle:
@@ -3358,16 +3395,18 @@ class LogicManager:
                     return
                 node = self._timer_node(graph_id, node_id)
                 wake_at = countdown_engine.next_wake(state, now, countdown_engine.interval_s(node.data.get("output_interval_s") if node else None))
-                if wake_at is None:
+                if wake_at is None and not held:
                     return  # paused or idle: the run that changes that starts a task again
                 wake.clear()
                 try:
-                    await asyncio.wait_for(wake.wait(), max(0.0, wake_at - now))
+                    # Held at its end, it has no tick left: _close_countdown_run wakes it.
+                    await asyncio.wait_for(wake.wait(), None if wake_at is None or ended else max(0.0, wake_at - now))
                 except TimeoutError:
                     pass
         finally:
             if self._countdown_tasks.get(key) is asyncio.current_task():
                 del self._countdown_tasks[key]
+                self._countdowns_held.discard(key)
 
     def _drop_idle_countdown(self, graph_id: str, node_id: str, state: countdown_engine.CountdownState) -> None:
         nodes = self._countdowns.get(graph_id, {})
@@ -3376,8 +3415,10 @@ class LogicManager:
             if not nodes:
                 self._countdowns.pop(graph_id, None)
 
-    async def _run_countdown_graph(self, graph_id: str, node_id: str, state: countdown_engine.CountdownState, depth: int) -> bool:
-        """Run the sheet to show a countdown, with the oldest pulse it still owes.
+    async def _run_countdown_graph(
+        self, graph_id: str, node_id: str, state: countdown_engine.CountdownState, depth: int, *, with_pulse: bool = True
+    ) -> bool:
+        """Run the sheet to show a countdown, *with_pulse* with the oldest one it still owes.
 
         One pulse per run: each is an event of its own for the blocks it drives.
 
@@ -3401,7 +3442,7 @@ class LogicManager:
         if not enabled or not any(node.id == node_id and node.type == "countdown" for node in flow.nodes):
             return False
         # At the front again if the run did not act, with the depth it was given here.
-        sent = [(state.pulses.pop(0)[0], depth)] if state.pulses else []
+        sent = [(state.pulses.pop(0)[0], depth)] if state.pulses and with_pulse else []
         pulse = sent[0][0] if sent else None
         if sent:
             self._timer_dirty.add(graph_id)  # saved without it, or a restart would send it again
@@ -4711,7 +4752,9 @@ class LogicManager:
         run_tag = next(self._hems_run_ids)  # an int: survives the deep copies of replay passes
         if obsolete_report is not None:
             obsolete_report["run_tag"] = run_tag
-        self._countdown_open_runs.setdefault(graph_id, set()).add(run_tag)
+        if any(node.type == "countdown" for node in flow.nodes):
+            waiting = _CountdownRun(_countdown_now(), flow, frozenset(overrides))
+            self._countdown_open_runs.setdefault(graph_id, {})[run_tag] = waiting
         try:
             result = await self._execute_graph_impl(
                 graph_id,
@@ -5826,6 +5869,17 @@ class LogicManager:
                     # again this session. A delay or pulse is such a boundary
                     # as well: its output follows its timer, not its input.
                     if _target_type in TICK_BOUNDARY_NODE_TYPES:
+                        continue
+                    # So is a countdown: its outputs follow the manager's
+                    # state. Only the idle text passes through, and a Read
+                    # Object without a value leaves the configured one.
+                    if _target_type == "countdown" and (
+                        _te.targetHandle != "default_text"
+                        or (
+                            _te.source not in async_replay_source_ids
+                            and GraphExecutor._get_output_value(_src.get(_te.source, {}), _te.sourceHandle or "out") is None
+                        )
+                    ):
                         continue
                     # A "hysteresis" node whose "value" input reads None this
                     # pass (e.g. fed by a still-unseeded Read Object) returns
@@ -9062,6 +9116,41 @@ class LogicManager:
         pulse_ids = {node_id for node_id in timer_ids if _node_type_by_id.get(node_id) == "timer_pulse"}
         stale_pulse_closure: dict[frozenset[str], set[str]] = {}
 
+        countdown_ids = [node.id for node in flow.nodes if node.type == "countdown"]
+        stale_countdown_closure: dict[frozenset[tuple[str, str]], set[str]] = {}
+
+        def _stale_countdown_levels() -> frozenset[tuple[str, str]]:
+            """The countdown levels of this run a newer run has replaced since."""
+            return frozenset(
+                (node_id, handle)
+                for node_id in countdown_ids
+                for handle in self._countdown_stale_handles(graph_id, node_id, run_tag, outputs.get(node_id, {}))
+            )
+
+        def _follows_levels(origins: Iterable[tuple[str, str]]) -> set[str]:
+            """The blocks that compute from *origins* in this run, not past a block that keeps or reports events."""
+            reached: set[str] = set()
+            frontier = [edge.target for edge in _effective_edges if (edge.source, edge.sourceHandle or "out") in origins]
+            while frontier:
+                current = frontier.pop()
+                kind = _node_type_by_id.get(current)
+                if current in reached or kind in TICK_BOUNDARY_NODE_TYPES or kind in _PULSE_ORIGIN_NODE_TYPES:
+                    continue
+                reached.add(current)
+                frontier.extend(edge.target for edge in _effective_edges if edge.source == current)
+            return reached
+
+        def _follows_stale_countdown(node_id: str) -> bool:
+            """Was *node_id* computed from a countdown level a newer run has replaced?"""
+            stale = _stale_countdown_levels()
+            if not stale:
+                return False
+            if stale not in stale_countdown_closure:
+                # A pulse of this run is no level: no other run repeats it.
+                fired = [(cd, handle) for cd in countdown_ids for handle in _COUNTDOWN_PULSE_HANDLES if outputs.get(cd, {}).get(handle)]
+                stale_countdown_closure[stale] = _follows_levels(stale) - _follows_levels(fired)
+            return node_id in stale_countdown_closure[stale]
+
         def _follows_stale_pulse(node_id: str) -> bool:
             """Was *node_id* computed from a pulse level that has changed since?
 
@@ -9091,7 +9180,9 @@ class LogicManager:
 
         def _trigger_follows_stale_pulse(node_id: str) -> bool:
             """Does the block feeding *node_id*'s trigger follow a pulse level that changed since?"""
-            source = input_sources.get((node_id, "trigger"), (None, ""))[0]
+            source, handle = input_sources.get((node_id, "trigger"), (None, ""))
+            if source is not None and ((source, handle) in _stale_countdown_levels() or _follows_stale_countdown(source)):
+                return True
             # (Not for the pulse's own run: it writes its level as it stands.)
             changed = (active_pulses ^ self._active_pulses(graph_id)) - overrides.keys()
             return source is not None and (source in changed or _follows_stale_pulse(source))
@@ -9101,7 +9192,7 @@ class LogicManager:
             # run, which no other run repeats, so it is kept — unless that
             # trigger itself follows the stale pulse level.
             if (write_id, "trigger") not in wired_inputs:
-                return _follows_stale_pulse(write_id)
+                return _follows_stale_countdown(write_id) or _follows_stale_pulse(write_id)
             return _trigger_follows_stale_pulse(write_id)
 
         # ── Start/cancel value sequences ──────────────────────────────────
@@ -9221,13 +9312,12 @@ class LogicManager:
                 timer = self._timers[graph_id][node.id]  # recorded high just above
                 pending_delays.append((node, was_triggered, triggered, timer, timer.level_changes))
         # ── Countdowns: the control inputs, read before the writes, which can
-        # wait: a newer run must not read its inputs first. The change is shown
-        # by a run of its own after the writes.
-        countdown_actions: list[tuple[Any, str | None]] = []
+        # wait: a newer run must not read its inputs first, and the countdown
+        # must not end late. Its task shows the change by a run of its own.
         if timers_live:
             for node in flow.nodes:
                 if node.type == "countdown":
-                    action = self._apply_countdown_inputs(
+                    self._apply_countdown_inputs(
                         graph_id,
                         node,
                         outputs.get(node.id, {}),
@@ -9237,15 +9327,22 @@ class LogicManager:
                         ),
                         run_tag,
                     )
-                    countdown_actions.append((node, action))
+                    self._note_countdown_writes(graph_id, node.id, run_tag, outputs.get(node.id, {}))
         self._close_countdown_run(graph_id, run_tag)
 
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,
         # then publish DataValueEvent so registry, ring-buffer, MQTT and WS all get notified.
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
         try:
-            await self._apply_datapoint_write_outputs(
-                graph_id, flow, outputs, graph_state, wired_inputs, execute_now, logic_depth, skip_if=_stale_pulse_write if pulse_ids else None
+            written = await self._apply_datapoint_write_outputs(
+                graph_id,
+                flow,
+                outputs,
+                graph_state,
+                wired_inputs,
+                execute_now,
+                logic_depth,
+                skip_if=_stale_pulse_write if pulse_ids or countdown_ids else None,
             )
         except BaseException:
             # The delays below will not start: take their level back (unless
@@ -9256,10 +9353,14 @@ class LogicManager:
                 if timer is not None and timer.kind == node.type and timer.prev_trigger == triggered and recorded_by_this_run:
                     self._set_timer_level(graph_id, node, was_triggered)
             raise
-        finally:
-            # Not for a sheet deleted during the writes.
-            for node, action in countdown_actions if self._timer_epochs.get(graph_id) is timer_epoch else ():
-                self._follow_up_countdown(graph_id, node, logic_depth + 1, action, countdown_views.get(node.id) or countdown_engine.view(None, 0))
+        # A write that was already under way when a newer run wrote may have
+        # arrived last: show the countdown once more.
+        if any(map(_follows_stale_countdown, written)):
+            replaced = {node_id for node_id, _handle in _stale_countdown_levels()}
+            for node in flow.nodes:
+                if node.id in replaced and self._current_timer_node(graph_id, node) is not None:  # not removed by a save
+                    self._countdowns.setdefault(graph_id, {}).setdefault(node.id, countdown_engine.CountdownState())
+                    self._request_countdown_run(graph_id, node.id, logic_depth + 1)
 
         # Value sequences are intentionally started after synchronous graph
         # writes, so an execution that triggers both has deterministic order.
