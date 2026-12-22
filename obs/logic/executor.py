@@ -15,6 +15,7 @@ import operator
 import re
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC as _UTC
 from datetime import date as _date
@@ -332,6 +333,11 @@ class GraphExecutor:
         self.run_tag: object | None = None
         # Set by LogicManager per graph run: the timer_pulse blocks that are on.
         self.active_pulses: frozenset[str] = frozenset()
+        # Nodes whose override is a real event of this run, as opposed to a
+        # Read Object the manager merely seeds with its cached value. None =
+        # unknown (a manual run, or a caller outside the manager): every
+        # input then counts as arrived (#1588).
+        self.event_sources: frozenset[str] | None = None
         self.app_config = app_config or {}
         self.input_capture = input_capture
         # Parsed/filtered calendar results are runtime-only and intentionally
@@ -346,6 +352,8 @@ class GraphExecutor:
         self.datapoint_lookup = datapoint_lookup
         self._variable_snapshot: TimeSnapshot | None = None
         self._variable_issues: dict[str, list[str]] = {}
+        # alarm_ack inputs reached by the current run's overrides; None = all (#1588).
+        self._event_input_handles: dict[str, set[str]] | None = None
         self._variable_failed: set[str] = set()
 
     def _time_snapshot(self) -> TimeSnapshot:
@@ -370,6 +378,26 @@ class GraphExecutor:
         issues.extend(f"unknown variable ###{name}###" for name in resolved.unknown)
         issues.extend(resolved.errors)
         return resolved
+
+    def _event_reached_handles(self, input_overrides: dict[str, dict[str, Any]], sources: frozenset[str]) -> dict[str, set[str]]:
+        """Input handles fed, directly or through other blocks, by this run's events.
+
+        Same reach as the manager's ``_fresh_input_handles``: a value outside
+        it is a cached one that a Read Object merely re-supplies (#1588).
+        """
+        reached_handles = {node_id: set(input_overrides.get(node_id, {})) for node_id in sources}
+        outgoing: dict[str, list[Any]] = {}
+        for edge in self.flow.edges:
+            outgoing.setdefault(edge.source, []).append(edge)
+        reached = set(sources)
+        pending = deque(reached)
+        while pending:
+            for edge in outgoing.get(pending.popleft(), []):
+                reached_handles.setdefault(edge.target, set()).add(edge.targetHandle or "in")
+                if edge.target not in reached:
+                    reached.add(edge.target)
+                    pending.append(edge.target)
+        return reached_handles
 
     def execute(
         self,
@@ -412,6 +440,11 @@ class GraphExecutor:
         for node in self.flow.nodes:
             if node.type == "alarm_ack":
                 retained_boundary_handles[node.id] = set(alarm_ack.TRIGGER_HANDLES)
+        self._event_input_handles = (
+            self._event_reached_handles(input_overrides, self.event_sources)
+            if self.event_sources is not None and any(node.type == "alarm_ack" for node in self.flow.nodes)
+            else None
+        )
         # Which hems_surplus handles are levels: only an absent level counts as
         # a failed producer (see the unresolved filter below).
         hems_levels = {node.id: hems_surplus.level_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
@@ -2986,8 +3019,12 @@ class GraphExecutor:
                 # State machine in obs/logic/alarm_ack.py (#1588). Repetitions go
                 # out only on the block's own scheduler run ("_tick", set by
                 # LogicManager._alarm_ack_loop), where its notification is fresh.
+                # Its edges count only on values that arrived in this run: a
+                # cached alarm level taken over in a run started by another
+                # object would use up the edge where no notification can go out.
                 state = self.hysteresis_state.setdefault(node.id, {})
-                return alarm_ack.evaluate(d, inputs, state, _datetime.now(_UTC), tick=bool(inputs.get("_tick")))
+                arrived = self._event_input_handles.get(node.id, set()) if self._event_input_handles is not None else None
+                return alarm_ack.evaluate(d, inputs, state, _datetime.now(_UTC), tick=bool(inputs.get("_tick")), arrived=arrived)
 
             case "consumption_counter":
                 state = self.hysteresis_state.setdefault(

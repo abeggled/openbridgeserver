@@ -56,7 +56,7 @@ Connect **Report** to the trigger and **Text** to the message input of a
 | Input | Meaning |
 |---|---|
 | **Alarm** | True = the alarm condition is present. An empty value changes nothing. |
-| **Acknowledge** | Acknowledges on a change from false to true. An object that stays true does not acknowledge a later alarm; it has to become false first. |
+| **Acknowledge** | Acknowledges on a change from false to true. An object that stays true does not acknowledge a later alarm; it has to become false first. If the object had no value so far, its first value is only a starting point and does not acknowledge. |
 | **Message** | Replaces the configured message text while it has a value. |
 | **Interval (min)** | Replaces the configured repeat interval while it holds a number greater than 0. |
 
@@ -71,7 +71,8 @@ Connect **Report** to the trigger and **Text** to the message input of a
 
 Settings:
 
-- **Repeat interval (minutes)**: time between two reports, at least 1 minute. Missed repetitions
+- **Repeat interval (minutes)**: time between two reports, at least 1 minute and at most
+  525,600 minutes (one year); the same applies to the **Interval (min)** input. Missed repetitions
   are not caught up; the next one follows one interval after the last.
 - **Maximum repetitions**: number of repetitions after the first report, 0 = unlimited. After
   that the alarm stays unacknowledged but is no longer reported.
@@ -79,8 +80,9 @@ Settings:
   reporting until someone acknowledges. *Alarm clears by itself* ends the alarm and its
   repetitions as soon as **Alarm** becomes false.
 - **Message on acknowledgement** and **Message when the alarm ends**: sent through
-  **Report**/**Text** when they are not empty. If the acknowledgement and the end of the alarm
-  happen together, the acknowledgement message is sent.
+  **Report**/**Text** when they are not empty. If **Alarm** is already false when the alarm is
+  acknowledged, the alarm ends with the acknowledgement. If the acknowledgement and the end of
+  the alarm happen together, the acknowledgement message is sent.
 
 If **Alarm** becomes true again after the acknowledgement, a new alarm starts with a first
 report. If it becomes true while the previous alarm is still unacknowledged, it stays the same
@@ -93,7 +95,9 @@ due during a restart follows once afterwards.
 ### Example: water detector with acknowledgement
 
 **Create the objects.** Besides the alarm object (e.g. the water detector, BOOLEAN) you need an
-acknowledgement object of type BOOLEAN.
+acknowledgement object of type BOOLEAN. A new acknowledgement object has no value yet; its first
+value is only a starting point. Best write `false` to it once, otherwise only the second tap
+acknowledges.
 
 **Build the logic:**
 

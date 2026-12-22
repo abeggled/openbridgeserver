@@ -12,6 +12,12 @@ on its rising edge only, because a Read Object re-supplies its last value on
 every run of the sheet and a level would acknowledge every later alarm at
 once. A new episode starts only on a new rising edge of ``alarm``.
 
+Both edges count only on a value that arrived in the run itself (``arrived``):
+a run started by another object merely re-supplies cached values, and an edge
+taken there would be used up where its notification cannot go out. The first
+known ``ack`` level is only a baseline, and a cached value may set it; an
+acknowledgement needs an observed change from false to true.
+
 Repetitions are sent only on the block's own scheduler runs (``tick``): the
 manager passes a notification on only when its trigger is fresh in the run,
 and a repetition that fell due in a run started by an unrelated event would be
@@ -29,6 +35,9 @@ from obs.logic.booleans import to_bool
 DEFAULT_MESSAGE = "Alarm"
 DEFAULT_INTERVAL_MIN = 5.0
 MIN_INTERVAL_MIN = 1.0
+# One year: anything longer means "practically never" and would overflow
+# ``timedelta`` for absurd inputs such as 1e20 minutes.
+MAX_INTERVAL_MIN = 525_600.0
 CLEAR_LATCHING = "latching"
 CLEAR_AUTO = "auto"
 
@@ -53,7 +62,7 @@ def interval_s(config: dict[str, Any], inputs: dict[str, Any]) -> float:
         minutes = _number(config.get("interval_min"))
     if minutes is None or minutes <= 0:
         minutes = DEFAULT_INTERVAL_MIN
-    return max(MIN_INTERVAL_MIN, minutes) * 60.0
+    return min(MAX_INTERVAL_MIN, max(MIN_INTERVAL_MIN, minutes)) * 60.0
 
 
 def max_repeats(config: dict[str, Any]) -> int:
@@ -84,26 +93,36 @@ def next_due(state: dict[str, Any]) -> datetime | None:
     return _parse_ts(state.get("next_due"))
 
 
-def evaluate(config: dict[str, Any], inputs: dict[str, Any], state: dict[str, Any], now: datetime, *, tick: bool) -> dict[str, Any]:
+def evaluate(
+    config: dict[str, Any],
+    inputs: dict[str, Any],
+    state: dict[str, Any],
+    now: datetime,
+    *,
+    tick: bool,
+    arrived: set[str] | None = None,
+) -> dict[str, Any]:
     """Advance the alarm by one run and return the block's outputs.
 
     ``state`` is updated in place. ``None`` on an input means "nothing
-    arrived" and leaves its last level untouched.
+    arrived" and leaves its last level untouched. ``arrived`` names the
+    inputs whose value arrived in this run; ``None`` means all of them.
     """
-    first_run = "alarm_level" not in state
     previous_alarm = state.get("alarm_level")
     previous_ack = state.get("ack_level")
 
-    alarm_in = inputs.get("alarm")
+    alarm_in = inputs.get("alarm") if arrived is None or "alarm" in arrived else None
     alarm = previous_alarm if alarm_in is None else to_bool(alarm_in)
     ack_in = inputs.get("ack")
+    if arrived is not None and "ack" not in arrived and previous_ack is not None:
+        ack_in = None  # a cached value only sets a baseline that is still unknown
     ack = previous_ack if ack_in is None else to_bool(ack_in)
     state["alarm_level"] = alarm
     state["ack_level"] = ack
 
-    # The first run only takes the acknowledgement's level as its baseline: a
-    # stale true from an earlier press must not acknowledge the first alarm.
-    ack_edge = not first_run and ack is True and previous_ack is not True
+    # Only an observed change from false counts: the first known level, from
+    # an earlier press or an object without a value until now, is a baseline.
+    ack_edge = ack is True and previous_ack is False
     rising = alarm is True and previous_alarm is not True
     falling = alarm is False and previous_alarm is True
     latching = config.get("clear_mode", CLEAR_LATCHING) != CLEAR_AUTO
@@ -120,7 +139,11 @@ def evaluate(config: dict[str, Any], inputs: dict[str, Any], state: dict[str, An
         if config.get("ack_message"):
             text = str(config["ack_message"])
         if alarm is not True:
+            # The alarm had already dropped out (latching): it ends now. The
+            # acknowledgement message, if any, takes precedence.
             active = False
+            if text is None and config.get("end_message"):
+                text = str(config["end_message"])
 
     if rising and not unacked:
         active = True

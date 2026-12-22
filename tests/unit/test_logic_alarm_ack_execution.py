@@ -358,3 +358,79 @@ async def test_a_change_filters_no_pulse_placeholder_does_not_end_the_alarm():
     await sheet.run({"rb": {"value": 9, "changed": True}})
 
     assert sheet.state["active"] is True and sheet.state["alarm_level"] is True
+
+
+# ── Review of #1591 ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_run_of_another_object_does_not_use_up_the_first_report():
+    """The alarm level is already in the registry, but another object's run comes first."""
+    other = str(uuid.uuid4())
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow([node("other", "datapoint_read", {"datapoint_id": other})]))
+    await sheet.event(ALARM_DP, False)
+    sheet.values[ALARM_DP] = True
+    await sheet.run({"other": {"value": True, "changed": True}})
+    assert sheet.sent == [] and sheet.state["unacked"] is False
+    await sheet.event(ALARM_DP, True)
+    assert sheet.sent == ["Leckage Keller"]
+
+
+@pytest.mark.asyncio
+async def test_a_cached_acknowledgement_waits_for_its_own_event():
+    other = str(uuid.uuid4())
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow([node("other", "datapoint_read", {"datapoint_id": other})], ack_message="Quittiert"))
+    await sheet.event(ALARM_DP, True)
+    sheet.values[ACK_DP] = True
+    await sheet.run({"other": {"value": True, "changed": True}})
+    assert sheet.state["unacked"] is True
+    out = await sheet.event(ACK_DP, True)
+    assert out["aa"]["acked"] is True and sheet.sent == ["Leckage Keller", "Quittiert"]
+
+
+@pytest.mark.asyncio
+async def test_an_acknowledgement_object_without_a_value_first_sets_its_baseline():
+    sheet = Sheet({ALARM_DP: False, ACK_DP: None}, _flow(ack_message="Quittiert"))
+    await sheet.event(ALARM_DP, True)
+    out = await sheet.event(ACK_DP, True)
+    assert out["aa"]["unacked"] is True and sheet.sent == ["Leckage Keller"]
+    await sheet.event(ACK_DP, False)
+    out = await sheet.event(ACK_DP, True)
+    assert out["aa"]["acked"] is True and sheet.sent == ["Leckage Keller", "Quittiert"]
+
+
+@pytest.mark.asyncio
+async def test_a_huge_interval_input_keeps_the_first_report():
+    sheet = Sheet(
+        {ALARM_DP: False, ACK_DP: False},
+        _flow([node("minutes", "const_value", {"value": 1e20})], [edge("minutes", "aa", "value", "interval")]),
+    )
+    await sheet.event(ALARM_DP, True)
+    assert sheet.sent == ["Leckage Keller"]
+
+
+@pytest.mark.asyncio
+async def test_a_repetition_behind_a_change_filter_is_sent():
+    flow = _flow(
+        [node("cf", "change_filter")],
+        [edge("ra", "cf", "value", "in"), edge("cf", "aa", "changed", "alarm")],
+        clear_mode="auto",
+        max_repeats=1,
+    )
+    flow.edges.pop(0)  # the alarm comes through the Change Filter only
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, True)
+    sheet.backdate(6)
+    out = await sheet.run(TICK)
+    assert out["notify"]["sent"] is True
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+
+
+@pytest.mark.asyncio
+async def test_late_acknowledgement_of_a_dropped_alarm_sends_the_end_message():
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(end_message="Ende"))
+    await sheet.event(ALARM_DP, True)
+    await sheet.event(ALARM_DP, False)
+    out = await sheet.event(ACK_DP, True)
+    assert out["aa"]["active"] is False
+    assert sheet.sent == ["Leckage Keller", "Ende"]

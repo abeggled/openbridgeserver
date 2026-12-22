@@ -19,9 +19,9 @@ class Block:
         self.state: dict = {}
         self.now = T0
 
-    def run(self, *, tick: bool = False, advance_min: float = 0, **inputs) -> dict:
+    def run(self, *, tick: bool = False, advance_min: float = 0, arrived: set[str] | None = None, **inputs) -> dict:
         self.now += timedelta(minutes=advance_min)
-        return alarm_ack.evaluate(self.config, inputs, self.state, self.now, tick=tick)
+        return alarm_ack.evaluate(self.config, inputs, self.state, self.now, tick=tick, arrived=arrived)
 
 
 def fired(out: dict) -> str | None:
@@ -91,6 +91,22 @@ def test_the_first_run_takes_a_true_acknowledgement_as_baseline():
     assert block.run(alarm=True, ack=True)["acked"] is True
 
 
+def test_late_acknowledgement_of_a_dropped_latching_alarm_sends_the_end_message():
+    block = Block(end_message="Ende")
+    block.run(alarm=True, ack=False)
+    out = block.run(alarm=False, ack=False)
+    assert out["active"] is True and fired(out) is None
+    out = block.run(alarm=False, ack=True)
+    assert out["active"] is False and out["acked"] is True and fired(out) == "Ende"
+
+
+def test_the_acknowledgement_message_wins_over_the_end_message():
+    block = Block(ack_message="Quittiert", end_message="Ende")
+    block.run(alarm=True, ack=False)
+    block.run(alarm=False, ack=False)
+    assert fired(block.run(alarm=False, ack=True)) == "Quittiert"
+
+
 def test_acknowledgement_without_open_alarm_does_nothing():
     block = Block()
     block.run(alarm=False, ack=False)
@@ -98,11 +114,47 @@ def test_acknowledgement_without_open_alarm_does_nothing():
     assert "acked" not in out and fired(out) is None
 
 
-def test_acknowledgement_that_was_never_wired_is_a_rising_edge_once_it_arrives():
-    block = Block()
+def test_the_first_known_acknowledgement_level_is_only_a_baseline():
+    """An input without a value so far: its first true is no observed change from false."""
+    block = Block(ack_message="Quittiert")
     block.run(alarm=True)
     out = block.run(alarm=True, ack=True)
-    assert out["acked"] is True
+    assert out["unacked"] is True and "acked" not in out and fired(out) is None
+    # A real change from false to true acknowledges.
+    block.run(alarm=True, ack=False)
+    out = block.run(alarm=True, ack=True)
+    assert out["acked"] is True and fired(out) == "Quittiert"
+
+
+# ── Values that did not arrive in the run ────────────────────────────────────
+
+
+def test_a_cached_alarm_level_does_not_use_up_the_rising_edge():
+    """A run started by another object only re-supplies the alarm's cached level."""
+    block = Block()
+    block.run(alarm=False, ack=False)
+    out = block.run(alarm=True, ack=False, arrived=set())
+    assert out["active"] is False and fired(out) is None
+    # The alarm's own event takes the edge and reports.
+    out = block.run(alarm=True, ack=False, arrived={"alarm"})
+    assert fired(out) == "Alarm" and out["unacked"] is True
+
+
+def test_a_cached_acknowledgement_does_not_acknowledge():
+    block = Block()
+    block.run(alarm=True, ack=False)
+    out = block.run(alarm=True, ack=True, arrived=set())
+    assert out["unacked"] is True and "acked" not in out
+    # The acknowledgement's own event does.
+    assert block.run(alarm=True, ack=True, arrived={"ack"})["acked"] is True
+
+
+def test_a_cached_acknowledgement_sets_a_baseline_that_is_still_unknown():
+    block = Block()
+    block.run(alarm=True, arrived={"alarm"})
+    block.run(alarm=True, ack=False, arrived=set())
+    assert block.state["ack_level"] is False
+    assert block.run(alarm=True, ack=True, arrived={"ack"})["acked"] is True
 
 
 # ── Alarm input falling before the acknowledgement ───────────────────────────
@@ -211,10 +263,19 @@ def test_message_input_wins_over_the_configured_text():
         ({"interval_min": 0}, {}, 5),
         ({"interval_min": None}, {}, 5),
         ({}, {"interval": 0.2}, 1),
+        ({}, {"interval": 1e20}, alarm_ack.MAX_INTERVAL_MIN),
+        ({"interval_min": 1e300}, {}, alarm_ack.MAX_INTERVAL_MIN),
     ],
 )
 def test_interval(config, inputs, expected_min):
     assert alarm_ack.interval_s(config, inputs) == expected_min * 60
+
+
+def test_a_huge_interval_still_reports_the_onset():
+    block = Block()
+    out = block.run(alarm=True, ack=False, interval=1e20)
+    assert fired(out) == "Alarm"
+    assert alarm_ack.next_due(block.state) == T0 + timedelta(minutes=alarm_ack.MAX_INTERVAL_MIN)
 
 
 def test_interval_input_moves_the_planned_repetition():

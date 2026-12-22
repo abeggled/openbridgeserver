@@ -4530,6 +4530,9 @@ class LogicManager:
 
             executor.run_tag = run_tag
             executor.active_pulses = active_pulses
+            # The real events of this run; Read Objects seeded from the registry
+            # are context (see _fresh_input_handles). None for a manual run.
+            executor.event_sources = frozenset(overrides) | frozenset(debug_overrides) if overrides or debug_overrides else None
             if not ical_nodes or execution_ical_prepared:
                 return executor
 
@@ -5996,7 +5999,10 @@ class LogicManager:
                         if (
                             target_type
                             and trigger_ports
-                            and target_type_name != "memory"
+                            # alarm_ack sends its own reports (first one, repetitions
+                            # on its scheduler run): they are no relay of the pulse
+                            # that started the alarm (#1588).
+                            and target_type_name not in ("memory", "alarm_ack")
                             and not _has_independent_fresh_trigger(pulse_edge.target, trigger_ports, source_origins)
                         ):
                             target_origins = relay_origins.setdefault(pulse_edge.target, set())

@@ -60,7 +60,7 @@ Den Ausgang **Melden** auf den Trigger und **Text** auf den Nachricht-Eingang ei
 | Eingang | Bedeutung |
 |---|---|
 | **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. |
-| **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. |
+| **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. Hatte das Objekt bisher keinen Wert, gilt sein erster Wert nur als Ausgangswert und quittiert nicht. |
 | **Nachricht** | Ersetzt den eingestellten Meldungstext, solange er einen Wert hat. |
 | **Intervall (min)** | Ersetzt das eingestellte Wiederholintervall, solange er eine Zahl grösser 0 hat. |
 
@@ -75,7 +75,8 @@ Den Ausgang **Melden** auf den Trigger und **Text** auf den Nachricht-Eingang ei
 
 Einstellungen:
 
-- **Wiederholintervall (Minuten)**: Abstand zwischen zwei Meldungen, mindestens 1 Minute.
+- **Wiederholintervall (Minuten)**: Abstand zwischen zwei Meldungen, mindestens 1 Minute und
+  höchstens 525 600 Minuten (ein Jahr); dasselbe gilt für den Eingang **Intervall (min)**.
   Verpasste Wiederholungen werden nicht nachgeholt; die nächste folgt ein Intervall nach der letzten.
 - **Maximale Wiederholungen**: Anzahl Wiederholungen nach der Erstmeldung, 0 = unbegrenzt.
   Danach bleibt der Alarm unquittiert, wird aber nicht mehr gemeldet.
@@ -83,7 +84,8 @@ Einstellungen:
   meldet weiter, bis jemand quittiert. *Alarm erlischt von selbst* beendet Alarm und
   Wiederholung, sobald **Alarm** falsch wird.
 - **Meldung bei Quittierung** und **Meldung bei Alarmende**: werden über **Melden**/**Text**
-  ausgegeben, wenn sie nicht leer sind. Fallen Quittierung und Alarmende zusammen, gilt die
+  ausgegeben, wenn sie nicht leer sind. Ist **Alarm** schon falsch, wenn quittiert wird, endet
+  der Alarm mit der Quittierung. Fallen Quittierung und Alarmende zusammen, gilt die
   Quittierungsmeldung.
 
 Wird **Alarm** nach der Quittierung erneut wahr, beginnt ein neuer Alarm mit Erstmeldung.
@@ -96,7 +98,9 @@ neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, fol
 ### Beispiel: Wassermelder mit Quittierung
 
 **Objekte anlegen.** Neben dem Alarmobjekt (z. B. der Wassermelder, BOOLEAN) braucht es ein
-Quittier-Objekt vom Typ BOOLEAN.
+Quittier-Objekt vom Typ BOOLEAN. Ein neues Quittier-Objekt hat noch keinen Wert; sein erster
+Wert gilt nur als Ausgangswert. Am besten einmal `false` darauf schreiben, sonst quittiert erst
+das zweite Tippen.
 
 **Logik bauen:**
 
