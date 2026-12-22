@@ -295,6 +295,25 @@ async def test_filterset_rejects_empty_criteria(client, auth_headers):
     assert "at least one criterion" in resp.text
 
 
+async def test_filterset_rejects_blank_sources(client, auth_headers):
+    """Review of #1589: a set with only blank sources was stored but could not be queried."""
+    url = "/api/v1/ringbuffer/filtersets"
+    blank = {"name": f"fs-blank-{uuid.uuid4().hex[:8]}", "filter": {"sources": [" "]}}
+    resp = await client.post(url, json=blank, headers=auth_headers)
+    assert resp.status_code == 422, resp.text
+
+    created = await _create_filterset(client, auth_headers, {"name": f"fs-source-{uuid.uuid4().hex[:8]}", "filter": {"sources": [" ", "site/a "]}})
+    try:
+        # A topic keeps its trailing space.
+        assert created["filter"]["sources"] == ["site/a "]
+        resp = await client.put(f"{url}/{created['id']}", json={"filter": {"sources": [" "]}}, headers=auth_headers)
+        assert resp.status_code == 422, resp.text
+        resp = await client.post(f"{url}/{created['id']}/query", headers=auth_headers)
+        assert resp.status_code == 200, resp.text
+    finally:
+        await _delete_filterset(client, auth_headers, created["id"])
+
+
 async def test_filterset_color_validation_accepts_hex_variants(client, auth_headers):
     for color in ("#abc", "#abcdef", "#3b82f6", "#3B82F6FF"):
         created = await _create_filterset(

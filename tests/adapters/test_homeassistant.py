@@ -21,6 +21,7 @@ import websockets
 
 from obs.adapters.homeassistant import adapter as ha_adapter
 from obs.adapters.homeassistant.adapter import HaActionError, HaNotConnectedError, HomeAssistantAdapter
+from obs.core.event_bus import ORIGIN_HA_ENTITY, EventOrigin
 from tests.adapters.conftest import make_binding
 from tests.adapters.ha_fake import FakeHomeAssistant, settle
 
@@ -578,7 +579,7 @@ class TestSubscription:
         adapter._entity_cache["sensor.temp"] = {"state": "1"}
         seen = []
 
-        async def publish(binding, state_obj):
+        async def publish(binding, state_obj, _entity_id):
             seen.append((binding.id, state_obj["state"]))
             adapter._entity_cache["sensor.temp"] = {"state": "2"}  # the event worker, meanwhile
 
@@ -592,6 +593,19 @@ class TestSubscription:
         adapter._mappings.pop(b2.id)
         await adapter._mark_connection_lost()
         assert _values(mock_bus, b2) == [("locked", "good")]
+
+    async def test_events_carry_their_entity_as_origin(self, adapter, mock_bus):
+        # #1472: the entity is the concrete source, for a state and for a lost connection.
+        b1, b2 = make_binding({"entity_id": "sensor.temp"}), make_binding({"entity_id": "lock.shed"})
+        await _bind(adapter, b1, b2)
+        await adapter._mark_connection_lost()
+        origins = {(e.binding_id, e.quality, e.origin) for e in _events(mock_bus)}
+        assert origins == {
+            (b1.id, "good", EventOrigin(kind=ORIGIN_HA_ENTITY, address="sensor.temp")),
+            (b1.id, "bad", EventOrigin(kind=ORIGIN_HA_ENTITY, address="sensor.temp")),
+            (b2.id, "good", EventOrigin(kind=ORIGIN_HA_ENTITY, address="lock.shed")),
+            (b2.id, "bad", EventOrigin(kind=ORIGIN_HA_ENTITY, address="lock.shed")),
+        }
 
 
 class TestStateChangedFallback:

@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from obs.adapters.base import AdapterBase
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_SNMP_OID, DataValueEvent, EventOrigin, endpoint_address
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +360,8 @@ class SnmpAdapter(AdapterBase):
         except (ValidationError, TypeError):
             logger.warning("Ungültige SNMP-Binding-Konfiguration %s — übersprungen", binding.id)
             return
+        # Host + OID: the polled endpoint of every value of this loop (#1472).
+        origin = EventOrigin(kind=ORIGIN_SNMP_OID, address=endpoint_address(f"{bc.host}:{bc.port}", bc.oid))
 
         while True:
             try:
@@ -386,6 +388,7 @@ class SnmpAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     )
                 )
             except asyncio.CancelledError:
@@ -399,6 +402,7 @@ class SnmpAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     )
                 )
 

@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from obs.core.event_bus import ORIGIN_LOGIC_GRAPH, EventOrigin
 from obs.logic.manager import LogicManager, _safe_deepcopy_state
 from obs.logic.models import FlowData
 
@@ -53,6 +54,11 @@ def _make_manager(graphs: dict, values: dict | None = None) -> LogicManager:
     mgr = LogicManager(db, event_bus, registry)
     mgr._graphs = graphs
     return mgr
+
+
+def test_graph_origin_without_a_name_has_no_label():
+    mgr = _make_manager({"g1": ("", True, FlowData.model_validate({"nodes": [], "edges": []}))})
+    assert mgr._graph_origin("g1") == EventOrigin(kind=ORIGIN_LOGIC_GRAPH, address="g1")
 
 
 def _flow(nodes: list[dict], edges: list[dict] | None = None) -> FlowData:
@@ -86,6 +92,8 @@ async def test_seeded_read_publishes_write_and_primes_filter_state():
     assert event.datapoint_id == uuid.UUID(dst_id)
     assert event.value == 42
     assert event.source_adapter == "logic"
+    # #1472: the writing graph is the concrete source, its name the label.
+    assert event.origin == EventOrigin(kind=ORIGIN_LOGIC_GRAPH, address="g1", label="G")
     # Marked as save-time seeding so notification subscribers can ignore it
     assert event.initialization is True
 
