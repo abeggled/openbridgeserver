@@ -48,8 +48,8 @@ export const useAdapterStore = defineStore('adapters', () => {
     instances.value = instances.value.filter(a => a.id !== id)
   }
 
-  async function testInstance(id, config) {
-    const { data } = await adapterApi.testInstance(id, config)
+  async function testInstance(id, config, unitId = null) {
+    const { data } = await adapterApi.testInstance(id, config, unitId)
     return data   // { success, detail }
   }
 

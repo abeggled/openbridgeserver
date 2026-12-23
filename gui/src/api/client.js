@@ -123,7 +123,11 @@ export const adapterApi = {
   getInstance:     (id)         => api.get(`/adapters/instances/${id}`),
   updateInstance:  (id, data)   => api.patch(`/adapters/instances/${id}`, data),
   deleteInstance:  (id)         => api.delete(`/adapters/instances/${id}`),
-  testInstance:       (id, config)      => api.post(`/adapters/instances/${id}/test`, { config }),
+  // Modbus TCP asks every unit ID of the bindings; the server spends up to 30 s on that.
+  testInstance:       (id, config, unitId = null) =>
+    api.post(`/adapters/instances/${id}/test`, { config, unit_id: unitId }, { timeout: 60000 }),
+  scanModbusUnits:    (id, config, first, last, signal) =>
+    api.post(`/adapters/instances/${id}/test`, { config, unit_scan: { first, last } }, { timeout: 60000, signal }),
   restartInstance:    (id)              => api.post(`/adapters/instances/${id}/restart`),
   migrateBindings:    (sourceId, targetInstanceId) =>
     api.post(`/adapters/instances/${sourceId}/bindings/migrate`, { target_instance_id: targetInstanceId }),

@@ -458,6 +458,91 @@ not sent without the image, the error appears in the log, the adapter status and
 block, and its **Sent** output does not fire. Credentials from the image URL, the API token and
 the user key never appear in error messages.
 
+## Modbus TCP: TLS {#adapters-modbus-tls}
+
+A MODBUS_TCP instance can connect encrypted when the device requires secured Modbus.
+Existing instances stay unencrypted until **Use TLS** is switched on.
+
+- **Framing:** OBS speaks Modbus/TCP Security — the regular MBAP header (as in Modbus TCP)
+  inside a TLS connection. Devices or TLS gateways (e.g. stunnel in front of a Modbus TCP
+  device) that expect exactly that work. RTU or ASCII framing inside TLS is not supported.
+- **Port:** When TLS is switched on, the form suggests port **802** (the Modbus/TCP Security
+  default); a custom port is kept.
+- **Verify server certificate** (default: on) checks the certificate chain, validity and
+  hostname. The hostname is checked against the **Host** field — for an IP address the
+  certificate must list that IP as a Subject Alternative Name. With a **CA file**, OBS trusts
+  only that CA, otherwise the system certificate store.
+- **Verification disabled:** The connection is still encrypted, but the server's identity is
+  not verified. Self-signed or expired certificates and mismatching hostnames are accepted —
+  an attacker on the network could impersonate the device. Use it only when no CA can be
+  configured.
+- **Client certificate (mTLS):** Optionally give a client certificate and private key (PEM);
+  encrypted keys need their password. The client certificate is sent even when server
+  verification is disabled.
+
+**Certificate files** are given as paths on the OBS host and must be readable by the OBS
+process. For Docker and the LXC container, `/data/certs/` is recommended (it lives in the
+data volume and survives updates). With Docker you can also mount a host directory, e.g. in
+`docker-compose.yml` under `obs` → `volumes`: `- ./certs:/certs:ro`, then enter
+`/certs/ca.pem` as the CA file.
+
+Example configuration:
+
+```json
+{
+  "host": "plc.example.lan",
+  "port": 802,
+  "tls": true,
+  "tls_verify": true,
+  "tls_ca_file": "/data/certs/ca.pem",
+  "tls_client_cert_file": "/data/certs/obs-client.pem",
+  "tls_client_key_file": "/data/certs/obs-client.key"
+}
+```
+
+If the TLS setup fails, the adapter status shows why, e.g. *TLS certificate of …:802
+rejected: certificate has expired* or *… Hostname mismatch*; unreadable files or a wrong key
+password appear as *Invalid TLS configuration*. OBS never falls back to unencrypted Modbus
+TCP. Reconnects use TLS again with the same settings. Key contents and the key password
+never appear in the log.
+
+Limitation with mTLS: if a server using TLS 1.3 rejects the client certificate (missing, wrong
+or from an unknown CA), OBS only learns about it after the connection is set up, and without a
+reason. The status then alternates between *Connected* and a generic connection error, and the
+values have quality *bad*. In that case check the client certificate, the key and the CA
+configured on the server. **Test connection** shows the other TLS errors with their cause. If
+the server rejects the client certificate, the test reports *TLS connection established, but no
+Modbus response*.
+
+## Modbus TCP: connection test and unit ID scan {#adapters-modbus-unit-check}
+
+For Modbus TCP, **Test connection** uses read requests only to check that the server really
+answers Modbus. Which unit ID it asks:
+
+- **Unit ID for the test** filled in: only that unit ID.
+- Field empty, with TLS: every unit ID of this instance's enabled bindings, one request each. The
+  test reads the register of a reading binding, otherwise holding register 0. Without an enabled
+  binding it asks unit ID 1.
+- Field empty, without TLS: only the connection itself is checked.
+
+The result lists the unit IDs separately:
+
+- **Answer** — the device answered. A Modbus exception counts too, for example because the register
+  does not exist.
+- **Gateway answers, target device unreachable** — the gateway reports that the device behind it
+  does not answer (Modbus exception 10 or 11). The connection to the gateway works; check the
+  device's unit ID, wiring and bus parameters.
+- **No answer** — nothing came back within the configured timeout.
+- **Not checked** — the test ends after about 30 seconds or when the server closes the connection.
+
+The test succeeds as soon as the device, one of several devices or the gateway answers.
+
+**Scan for unit ID** asks unit IDs 1 to 247 one after another at the configured host and port: one
+read request per unit ID, at most 0.5 seconds of waiting, no retries. It takes up to about two
+minutes and can be cancelled at any time. Clicking a unit ID that was found uses it for the test.
+The scan can miss slow devices: enter the unit ID by hand then, the test waits for the full
+timeout. The scan puts load on the bus; running polls of other bindings may be delayed meanwhile.
+
 ## Modbus: text registers {#adapters-modbus-string}
 
 Some devices store texts such as the model name, serial number or firmware version in
