@@ -486,6 +486,96 @@ Die Nachricht wird nicht ohne Bild versendet, der Fehler erscheint im Log, im Ad
 am Logikbaustein, und dessen Ausgang **Gesendet** wird nicht ausgelöst. Zugangsdaten aus der
 Bild-URL, API-Token und User-Key erscheinen dabei nie in Fehlermeldungen.
 
+## Modbus TCP: TLS {#adapters-modbus-tls}
+
+Eine MODBUS_TCP-Instanz kann sich verschlüsselt verbinden, wenn das Gerät gesichertes
+Modbus voraussetzt. Bestehende Instanzen bleiben unverschlüsselt, bis **TLS verwenden**
+aktiviert wird.
+
+- **Framing:** OBS spricht Modbus/TCP Security — der normale MBAP-Header (wie bei Modbus TCP)
+  innerhalb einer TLS-Verbindung. Geräte oder TLS-Gateways (z. B. stunnel vor einem
+  Modbus-TCP-Gerät), die genau das erwarten, funktionieren. RTU- oder ASCII-Framing
+  innerhalb von TLS wird nicht unterstützt.
+- **Port:** Beim Einschalten von TLS schlägt das Formular Port **802** vor (Standard für
+  Modbus/TCP Security); ein eigener Port bleibt erhalten.
+- **Serverzertifikat prüfen** (Standard: an) prüft Zertifikatskette, Gültigkeit und Hostname.
+  Der Hostname wird gegen das Feld **Host** geprüft — bei einer IP-Adresse muss das Zertifikat
+  diese IP als Subject Alternative Name enthalten. Mit einer **CA-Datei** vertraut OBS nur
+  dieser CA, sonst dem Zertifikatsspeicher des Systems.
+- **Prüfung deaktiviert:** Die Verbindung ist weiterhin verschlüsselt, die Identität des
+  Servers wird jedoch nicht geprüft. Selbstsignierte oder abgelaufene Zertifikate und
+  abweichende Hostnamen werden dann akzeptiert — ein Angreifer im Netz könnte sich als Gerät
+  ausgeben. Nur verwenden, wenn keine CA hinterlegt werden kann.
+- **Clientzertifikat (mTLS):** Optional Clientzertifikat und privaten Schlüssel (PEM)
+  angeben; verschlüsselte Schlüssel brauchen das Passwort. Das Clientzertifikat wird auch
+  bei deaktivierter Serverprüfung gesendet.
+
+**Zertifikatsdateien** werden als Pfad auf dem OBS-Host angegeben und müssen für den
+OBS-Prozess lesbar sein. Bei Docker und im LXC-Container empfiehlt sich `/data/certs/`
+(liegt im Daten-Volume und übersteht Updates). Bei Docker lässt sich ein Host-Verzeichnis
+auch zusätzlich einbinden, z. B. in `docker-compose.yml` unter `obs` → `volumes`:
+`- ./certs:/certs:ro` und dann `/certs/ca.pem` als CA-Datei eintragen.
+
+Beispielkonfiguration:
+
+```json
+{
+  "host": "plc.example.lan",
+  "port": 802,
+  "tls": true,
+  "tls_verify": true,
+  "tls_ca_file": "/data/certs/ca.pem",
+  "tls_client_cert_file": "/data/certs/obs-client.pem",
+  "tls_client_key_file": "/data/certs/obs-client.key"
+}
+```
+
+Schlägt der TLS-Aufbau fehl, zeigt der Adapterstatus den Grund, z. B. *TLS-Zertifikat von
+…:802 abgelehnt: certificate has expired* oder *… Hostname mismatch*; unlesbare Dateien oder
+ein falsches Schlüsselpasswort erscheinen als *TLS-Konfiguration ungültig*. OBS fällt nie auf
+unverschlüsseltes Modbus TCP zurück. Wiederverbindungen nutzen erneut TLS mit denselben
+Einstellungen. Schlüsselinhalte und das Schlüsselpasswort erscheinen nicht im Log.
+
+Einschränkung bei mTLS: Lehnt ein Server mit TLS 1.3 das Clientzertifikat ab (fehlend, falsch
+oder von einer unbekannten CA), erfährt OBS das erst nach dem Verbindungsaufbau und ohne Grund.
+Der Status wechselt dann zwischen *Verbunden* und einem allgemeinen Verbindungsfehler, die Werte
+haben Qualität *bad*. In diesem Fall Clientzertifikat, Schlüssel und die beim Server hinterlegte
+CA prüfen. Der Knopf **Verbindung testen** zeigt die übrigen TLS-Fehler mit Ursache an. Lehnt der
+Server das Clientzertifikat ab, meldet der Test *TLS-Verbindung aufgebaut, aber keine
+Modbus-Antwort*.
+
+## Modbus TCP: Verbindungstest und Unit-ID-Suche {#adapters-modbus-unit-check}
+
+**Verbindung testen** prüft bei Modbus TCP mit reinen Leseanfragen, ob der Server wirklich auf
+Modbus antwortet. Welche Unit-ID gefragt wird:
+
+- **Unit-ID für den Test** ausgefüllt: nur diese Unit-ID.
+- Feld leer, mit TLS: alle Unit-IDs der aktiven Verknüpfungen dieser Instanz, je eine Anfrage. Der
+  Test liest das Register einer lesenden Verknüpfung, sonst Holding-Register 0. Ohne aktive
+  Verknüpfung fragt er Unit-ID 1.
+- Feld leer, ohne TLS: nur der Verbindungsaufbau wird geprüft.
+
+Das Ergebnis nennt die Unit-IDs getrennt:
+
+- **Antwort** — das Gerät hat geantwortet. Auch eine Modbus-Fehlerantwort zählt, etwa weil es das
+  Register nicht gibt.
+- **Gateway antwortet, Zielgerät nicht erreichbar** — das Gateway meldet, dass das Gerät hinter ihm
+  nicht antwortet (Modbus-Fehler 10 oder 11). Die Verbindung zum Gateway funktioniert; Unit-ID,
+  Verkabelung und Busparameter des Geräts prüfen.
+- **Keine Antwort** — innerhalb des eingestellten Timeouts kam nichts zurück.
+- **Nicht geprüft** — der Test endet nach rund 30 Sekunden oder wenn der Server die Verbindung
+  schliesst.
+
+Der Test gilt als erfolgreich, sobald das Gerät, eines von mehreren Geräten oder das Gateway
+antwortet.
+
+**Unit-ID suchen** fragt am eingetragenen Host und Port die Unit-IDs 1 bis 247 nacheinander ab:
+eine Leseanfrage pro Unit-ID, höchstens 0,5 Sekunden Wartezeit, keine Wiederholung. Das dauert bis
+zu etwa zwei Minuten und lässt sich jederzeit abbrechen. Ein Klick auf eine gefundene Unit-ID
+übernimmt sie für den Test. Langsame Geräte kann die Suche übersehen: dann die Unit-ID von Hand
+eintragen, der Test wartet den vollen Timeout ab. Die Suche belastet den Bus; laufende Abfragen
+anderer Verknüpfungen können sich solange verzögern.
+
 ## Modbus: Textregister {#adapters-modbus-string}
 
 Manche Geräte legen Texte wie Modellbezeichnung, Seriennummer oder Firmwareversion in
