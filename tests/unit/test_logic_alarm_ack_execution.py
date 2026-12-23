@@ -600,7 +600,7 @@ async def test_finished_run_callback_keeps_a_newer_run_and_ignores_a_cancelled_o
     old.cancel()
     manager._alarm_runs[(GRAPH, "aa")] = newer
     with caplog.at_level(logging.ERROR, logger="obs.logic.manager"):
-        manager._alarm_ack_run_finished((GRAPH, "aa"), old)
+        manager._exclusive_node_run_finished(manager._alarm_runs, (GRAPH, "aa"), old, "Alarm acknowledgement")
     assert manager._alarm_runs == {(GRAPH, "aa"): newer}
     assert [record for record in caplog.records if record.name == "obs.logic.manager"] == []
 
@@ -709,7 +709,40 @@ def _level_flow(nodes: list[dict], edges: list[dict]) -> FlowData:
         ),
         # Only the alarm input counts; an unwired one has no level source.
         ([node("ra", "datapoint_read", {"datapoint_id": ACK_DP})], [edge("ra", "aa", "value", "ack")], False),
+        # "Changed" of a Read Object rests at false between telegrams: a pulse (review round 4).
+        ([node("ra", "datapoint_read", {"datapoint_id": ALARM_DP})], [edge("ra", "aa", "changed", "alarm")], False),
+        # ... also behind other blocks.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("and", "and", {})],
+            [edge("ra", "and", "value", "in1"), edge("ra", "and", "changed", "in2"), edge("and", "aa", "out", "alarm")],
+            False,
+        ),
     ],
 )
 def test_the_alarm_input_is_a_level_only_behind_object_levels(nodes, edges, level):
     assert GraphExecutor(_level_flow(nodes, edges), {})._alarm_input_is_level("aa") is level
+
+
+# ── Review round 4 of #1591 ────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_an_auto_alarm_from_changed_keeps_repeating():
+    flow = _flow([], [edge("ra", "aa", "changed", "alarm")], clear_mode="auto")
+    flow.edges.pop(0)  # without the Value -> Alarm edge
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, True)
+    sheet.backdate(6)
+    await sheet.run(TICK)
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+    assert sheet.state["active"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_alarm_already_present_at_start_waits_for_the_next_telegram():
+    sheet = Sheet({ALARM_DP: True, ACK_DP: False})  # the value is already in the object
+    await _loop(sheet.manager, 3)
+    await sheet.event(ACK_DP, False)  # a run through another object
+    assert sheet.sent == []  # documented: a stored value alone starts no alarm
+    await sheet.event(ALARM_DP, True)
+    assert sheet.sent == ["Leckage Keller"]

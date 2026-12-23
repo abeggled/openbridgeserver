@@ -94,7 +94,11 @@ due during a restart follows once afterwards. After a start, the block compares 
 once with its **Alarm** input: if the object reports false by then, an alarm with *Alarm clears
 by itself* or one already acknowledged ends instead of being repeated. This applies only when
 **Alarm** comes from objects or fixed values; the resting value of a **Trigger** between two
-pulses is no all-clear. A repetition being sent when the logic sheet is saved still goes out.
+pulses is no all-clear, nor is that of the **Changed** output of **Read Object** between two
+telegrams. A repetition being sent when the logic sheet is saved still goes out.
+
+If the alarm is already present when the logic sheet is saved or at start, the block reports it
+only with the object's next telegram. A stored value alone does not trigger a first report.
 
 ### Example: water detector with acknowledgement
 

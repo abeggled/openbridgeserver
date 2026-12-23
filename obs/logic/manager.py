@@ -3278,23 +3278,52 @@ class LogicManager:
         The block counts the repetition and plans the next one before the
         notification goes out, so a reload that cancelled the run between the
         two would lose that repetition: the last one of ``max_repeats`` would
-        never be sent. Like ``_hems_run``, the run is its own task: cancelling
-        the loop leaves it running to the end, and a loop restarted meanwhile
-        waits for it instead of repeating in parallel.
+        never be sent. See ``_exclusive_node_run``.
         """
-        key = (graph_id, node_id)
-        while (previous := self._alarm_runs.get(key)) is not None and not previous.done():
-            await asyncio.wait({previous})
-        run = asyncio.ensure_future(self._execute_graph(graph_id, name, flow, {node_id: {"_tick": True}}))
-        self._alarm_runs[key] = run
-        run.add_done_callback(lambda done: self._alarm_ack_run_finished(key, done))
+        await self._exclusive_node_run(self._alarm_runs, (graph_id, node_id), name, flow, {"_tick": True}, "Alarm acknowledgement")
+
+    async def _exclusive_node_run(
+        self,
+        runs: dict[tuple[str, str], asyncio.Future],  # type: ignore[type-arg]
+        key: tuple[str, str],
+        name: str,
+        flow: FlowData,
+        node_overrides: dict[str, Any],
+        label: str,
+        *,
+        on_start: Callable[[], None] | None = None,
+        on_finish: Callable[[], None] | None = None,
+    ) -> None:
+        """Run a sheet for one node's own clock (hems_surplus, alarm_ack): one run per node at a time, never cut short.
+
+        The run is its own task: cancelling the loop or wake that started it
+        leaves the run going to the end, and a loop restarted meanwhile waits
+        for it instead of running the sheet a second time in parallel.
+        """
+        # Re-checked after every wait: another waiter may have started a run meanwhile.
+        while (previous := runs.get(key)) is not None and not previous.done():
+            await asyncio.wait({previous})  # its outcome is logged by its own callback
+        if on_start is not None:
+            on_start()
+        run = asyncio.ensure_future(self._execute_graph(key[0], name, flow, {key[1]: node_overrides}))
+        runs[key] = run
+        run.add_done_callback(lambda done: self._exclusive_node_run_finished(runs, key, done, label, on_finish))
         await asyncio.wait({run})  # never cancels the run; a failure is logged once, by the callback
 
-    def _alarm_ack_run_finished(self, key: tuple[str, str], run: asyncio.Future) -> None:  # type: ignore[type-arg]
-        if self._alarm_runs.get(key) is run:
-            del self._alarm_runs[key]
+    @staticmethod
+    def _exclusive_node_run_finished(
+        runs: dict[tuple[str, str], asyncio.Future],  # type: ignore[type-arg]
+        key: tuple[str, str],
+        run: asyncio.Future,  # type: ignore[type-arg]
+        label: str,
+        on_finish: Callable[[], None] | None = None,
+    ) -> None:
+        if on_finish is not None:
+            on_finish()
+        if runs.get(key) is run:
+            del runs[key]
         if not run.cancelled() and (exc := run.exception()) is not None:
-            logger.error("Alarm acknowledgement run error graph=%s node=%s", key[0][:8], key[1][:8], exc_info=exc)
+            logger.error("%s run error graph=%s node=%s", label, key[0][:8], key[1][:8], exc_info=exc)
 
     async def _hems_loop(self, graph_id: str, node_id: str) -> None:
         """Periodically re-evaluates a hems_surplus node so it regulates without any event.
@@ -4369,31 +4398,23 @@ class LogicManager:
     async def _hems_run(self, graph_id: str, node_id: str, name: str, flow: FlowData, *, waking: bool) -> None:
         """Run the sheet for a hems_surplus node — one run per node at a time, never cut short.
 
-        Shielded: a save (reload/invalidate) cancels the loop or wake that
-        started it, but the run itself must finish — the block records its
-        outputs as sent before the Write Objects publish them. A loop restarted
-        meanwhile waits for it instead of running the sheet a second time in
-        parallel. An early-wake run stays marked (``_hems_waking``) until it
-        has finished, so it schedules its own follow-up wake.
+        Shielded (see ``_exclusive_node_run``): a save cancels the loop or wake
+        that started it, but the run itself must finish — the block records its
+        outputs as sent before the Write Objects publish them. An early-wake run
+        stays marked (``_hems_waking``) until it has finished, so it schedules
+        its own follow-up wake.
         """
         key = (graph_id, node_id)
-        # Re-checked after every wait: another waiter may have started a run meanwhile.
-        while (previous := self._hems_runs.get(key)) is not None and not previous.done():
-            await asyncio.wait({previous})  # its outcome is logged by _hems_run_finished
-        if waking:
-            self._hems_waking.add(key)
-        run = asyncio.ensure_future(self._execute_graph(graph_id, name, flow, {node_id: {}}))
-        self._hems_runs[key] = run
-        run.add_done_callback(lambda done: self._hems_run_finished(key, done, waking))
-        await asyncio.wait({run})  # never cancels the run; a failure is logged once, by the callback
-
-    def _hems_run_finished(self, key: tuple[str, str], run: asyncio.Future, waking: bool) -> None:  # type: ignore[type-arg]
-        if waking:
-            self._hems_waking.discard(key)
-        if self._hems_runs.get(key) is run:
-            del self._hems_runs[key]
-        if not run.cancelled() and (exc := run.exception()) is not None:
-            logger.error("HEMS surplus run error graph=%s node=%s", key[0][:8], key[1][:8], exc_info=exc)
+        await self._exclusive_node_run(
+            self._hems_runs,
+            key,
+            name,
+            flow,
+            {},
+            "HEMS surplus",
+            on_start=(lambda: self._hems_waking.add(key)) if waking else None,
+            on_finish=(lambda: self._hems_waking.discard(key)) if waking else None,
+        )
 
     async def _execute_graph_impl(
         self,
@@ -4565,9 +4586,16 @@ class LogicManager:
 
             executor.run_tag = run_tag
             executor.active_pulses = active_pulses
-            # The real events of this run; Read Objects seeded from the registry
-            # are context (see _fresh_input_handles). None for a manual run.
-            executor.event_sources = frozenset(overrides) | frozenset(debug_overrides) if overrides or debug_overrides else None
+            # The inputs the real events of this run reach; Read Objects seeded
+            # from the registry are context. None for a manual run.
+            executor.event_input_handles = (
+                _fresh_input_handles(
+                    {node_id: {**overrides.get(node_id, {}), **debug_overrides.get(node_id, {})} for node_id in {*overrides, *debug_overrides}},
+                    flow.edges,
+                )
+                if overrides or debug_overrides
+                else None
+            )
             if not ical_nodes or execution_ical_prepared:
                 return executor
 
