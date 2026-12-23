@@ -34,10 +34,13 @@ from uuid import uuid4
 import aiosqlite
 
 from obs.adapters.knx.group_address import GROUP_ADDRESS_STYLES, format_ga, try_normalize_ga
+from obs.core.event_bus import ORIGIN_KNX_INDIVIDUAL_ADDRESS
 from obs.core.json import json_dumps
 
 logger = logging.getLogger(__name__)
 _UNSET = object()
+# Sammelfenster (#1484): ein voller Block wird sofort geschrieben (Standardgroesse).
+_BATCH_MAX_EVENTS = 100
 _ALLOWED_STORAGE_MODELS = {"memory", "disk", "file"}
 _MISSING_SEGMENT_ROTATION_LIMIT_ERROR = (
     "At least one effective segment rotation limit is required; configure a segment limit or a matching total retention limit"
@@ -234,9 +237,15 @@ class RingBuffer:
         segment_max_rows: int | None = None,
         segment_max_age: int | None = None,
         legacy_retention_protected: bool = False,
+        batch_window_seconds: float = 0,
+        batch_max_events: int = _BATCH_MAX_EVENTS,
     ) -> None:
         if storage not in _ALLOWED_STORAGE_MODELS:
             raise ValueError("storage must be one of: file, disk, memory")
+        if batch_window_seconds < 0:
+            raise ValueError("batch_window_seconds must be >= 0")
+        if batch_max_events < 1:
+            raise ValueError("batch_max_events must be >= 1")
         self._storage = storage
         self._max_entries = int(max_entries) if max_entries is not None else None
         if self._max_entries is not None and self._max_entries < 1:
@@ -258,6 +267,9 @@ class RingBuffer:
         self._legacy_migration_starting = False
         self._legacy_migration_progress: dict[str, Any] = {"phase": "idle"}
         self._last_values: dict[str, Any] = {}  # dp_id → last recorded value
+        # dp_id → lock keeping its events in arrival order: only some of them wait
+        # for a source name lookup, and later ones must not overtake (#1472).
+        self._record_locks: dict[str, asyncio.Lock] = {}
         self._last_recovery_at: str | None = None
         self._last_recovery_files: list[str] = []
         self._lock = asyncio.Lock()
@@ -275,6 +287,14 @@ class RingBuffer:
         self._segment_max_age = segment_max_age
         self._store: Any = None
         self._segment_created_at: str | None = None
+        # Sammelfenster (#1484), nur segmentierter Modus. 0 = jedes Ereignis sofort
+        # schreiben. Sonst: ein ``append``-Block nach ``batch_max_events`` Ereignissen
+        # oder nach Ablauf des Fensters. Ein harter Absturz verliert hoechstens die
+        # Ereignisse eines Fensters; ``stop()`` schreibt sie aus.
+        self._batch_window = float(batch_window_seconds)
+        self._batch_max_events = int(batch_max_events)
+        self._pending: list[Any] = []
+        self._flush_task: asyncio.Task | None = None
 
     @property
     def segmented(self) -> bool:
@@ -547,21 +567,25 @@ class RingBuffer:
             with suppress(asyncio.CancelledError, Exception):
                 await self._legacy_migration_task
         self._legacy_migration_task = None
-        if self._store is not None:
-            try:
-                await self._store.close()
-            except Exception:
-                # ``close()`` gibt alle Ressourcen best-effort frei und die Writer-Lease (#968,
-                # Codex :1033); den Fehler NUR loggen, NICHT propagieren (#968, Codex :547): ein
-                # propagierter close()-Fehler brach die Aufrufer (config-disable/mode-switch) ab,
-                # BEVOR sie den Singleton zurücksetzten oder neu aufbauten – zurück blieb ein
-                # enabled RingBuffer mit ``_store is None``, der neue Records still verwarf. Ein
-                # sauber gestoppter Buffer (Store gelöst) erlaubt den Aufrufern reset/rebuild.
-                logger.exception("RingBuffer: Store-Close beim Stop fehlgeschlagen (Ressourcen best-effort freigegeben)")
-            finally:
-                # ``_store`` IMMER lösen (#968, Codex :543): der Buffer ist gestoppt; ein
-                # Re-Subscribe/Reuse des alten Singleton mit geschlossenem Store scheiterte sonst.
-                self._store = None
+        # Immer unter der Sperre (#1484): schreibt der Timer gerade einen Block, wartet
+        # ``stop()`` auf ihn, statt den Store mitten im Schreiben zu schliessen.
+        async with self._lock:
+            await self._flush_pending_locked()
+            if self._store is not None:
+                try:
+                    await self._store.close()
+                except Exception:
+                    # ``close()`` gibt alle Ressourcen best-effort frei und die Writer-Lease (#968,
+                    # Codex :1033); den Fehler NUR loggen, NICHT propagieren (#968, Codex :547): ein
+                    # propagierter close()-Fehler brach die Aufrufer (config-disable/mode-switch) ab,
+                    # BEVOR sie den Singleton zurücksetzten oder neu aufbauten – zurück blieb ein
+                    # enabled RingBuffer mit ``_store is None``, der neue Records still verwarf. Ein
+                    # sauber gestoppter Buffer (Store gelöst) erlaubt den Aufrufern reset/rebuild.
+                    logger.exception("RingBuffer: Store-Close beim Stop fehlgeschlagen (Ressourcen best-effort freigegeben)")
+                finally:
+                    # ``_store`` IMMER lösen (#968, Codex :543): der Buffer ist gestoppt; ein
+                    # Re-Subscribe/Reuse des alten Singleton mit geschlossenem Store scheiterte sonst.
+                    self._store = None
         await self._close_connection()
 
     # ------------------------------------------------------------------
@@ -578,6 +602,8 @@ class RingBuffer:
         segment_max_bytes: int | None | object = _UNSET,
         segment_max_rows: int | None | object = _UNSET,
         segment_max_age: int | None | object = _UNSET,
+        batch_window_seconds: float | object = _UNSET,
+        batch_max_events: int | object = _UNSET,
     ) -> None:
         """Switch storage model at runtime.
 
@@ -593,7 +619,17 @@ class RingBuffer:
         if storage not in _ALLOWED_STORAGE_MODELS:
             raise ValueError("storage must be one of: file, disk, memory")
 
+        if batch_window_seconds is not _UNSET and batch_window_seconds < 0:
+            raise ValueError("batch_window_seconds must be >= 0")
+        if batch_max_events is not _UNSET and batch_max_events < 1:
+            raise ValueError("batch_max_events must be >= 1")
+
         async with self._lock:
+            resolved_batch_window = self._batch_window if batch_window_seconds is _UNSET else float(batch_window_seconds)
+            resolved_batch_max_events = self._batch_max_events if batch_max_events is _UNSET else int(batch_max_events)
+            if resolved_batch_window != self._batch_window or resolved_batch_max_events != self._batch_max_events:
+                # Gesammelte Ereignisse zuerst schreiben, dann gelten die neuen Werte.
+                await self._flush_pending_locked()
             resolved_max_entries = self._max_entries if max_entries is _UNSET else max_entries
             if resolved_max_entries is not None:
                 resolved_max_entries = int(resolved_max_entries)
@@ -614,6 +650,8 @@ class RingBuffer:
                 and resolved_max_entries == self._max_entries
                 and resolved_max_file_size == self._max_file_size_bytes
                 and resolved_max_age == self._max_age
+                and resolved_batch_window == self._batch_window
+                and resolved_batch_max_events == self._batch_max_events
                 and segment_max_bytes is _UNSET
                 and segment_max_rows is _UNSET
                 and segment_max_age is _UNSET
@@ -630,6 +668,8 @@ class RingBuffer:
                 # dürfte dann NICHT mit den abgelehnten Limits weiterlaufen. Daher den
                 # Vorzustand festhalten und bei jedem Fehler vollständig wiederherstellen.
                 _rollback = self._inplace_config_snapshot()
+                self._batch_window = resolved_batch_window
+                self._batch_max_events = resolved_batch_max_events
                 self._max_entries = resolved_max_entries
                 self._max_file_size_bytes = int(resolved_max_file_size) if resolved_max_file_size is not None else None
                 self._max_age = int(resolved_max_age) if resolved_max_age is not None else None
@@ -708,6 +748,8 @@ class RingBuffer:
             "segment_max_bytes": self._segment_max_bytes,
             "segment_max_rows": self._segment_max_rows,
             "segment_max_age": self._segment_max_age,
+            "batch_window": self._batch_window,
+            "batch_max_events": self._batch_max_events,
         }
         if self._store is not None:
             snap["store_segments"] = self._store._segment_config
@@ -732,6 +774,8 @@ class RingBuffer:
         self._segment_max_bytes = snap["segment_max_bytes"]
         self._segment_max_rows = snap["segment_max_rows"]
         self._segment_max_age = snap["segment_max_age"]
+        self._batch_window = snap["batch_window"]
+        self._batch_max_events = snap["batch_max_events"]
         if self._store is not None and "store_segments" in snap:
             self._store.apply_config(segments=snap["store_segments"], retention=snap["store_retention"])
 
@@ -826,18 +870,31 @@ class RingBuffer:
         if self._segmented:
             if self._store is None:
                 return
+            from obs.ringbuffer.store.interface import StoreEvent
+
+            event = StoreEvent(
+                ts=ts,
+                datapoint_id=datapoint_id,
+                topic=topic,
+                old_value=old_value,
+                new_value=new_value,
+                source_adapter=source_adapter,
+                quality=quality,
+                metadata_version=metadata_version,
+                metadata=metadata_obj,
+            )
             async with self._lock:
-                await self._record_segmented_locked(
-                    ts,
-                    datapoint_id,
-                    topic,
-                    old_value,
-                    new_value,
-                    source_adapter,
-                    quality,
-                    metadata_version,
-                    metadata_obj,
-                )
+                # ``stop()`` kann den Store geschlossen haben, waehrend dieses Ereignis wartete.
+                if self._store is None:
+                    return
+                if self._batch_window <= 0:
+                    await self._record_segmented_locked([event])
+                    return
+                self._pending.append(event)
+                if len(self._pending) >= self._batch_max_events:
+                    await self._flush_pending_locked()
+                elif self._flush_task is None:
+                    self._flush_task = asyncio.create_task(self._flush_after_window())
             return
         if not self._conn:
             return
@@ -904,21 +961,39 @@ class RingBuffer:
         await self._conn.commit()
         await self._trim(reference_ts=ts)
 
-    async def _record_segmented_locked(
-        self,
-        ts: str,
-        datapoint_id: str,
-        topic: str,
-        old_value: Any,
-        new_value: Any,
-        source_adapter: str,
-        quality: str,
-        metadata_version: int,
-        metadata_obj: dict[str, Any],
-    ) -> None:
+    async def _flush_after_window(self) -> None:
+        """Timer des Sammelfensters (#1484): schreibt nach Ablauf, was gesammelt ist."""
+        await asyncio.sleep(self._batch_window)
+        async with self._lock:
+            await self._flush_pending_locked()
+
+    async def _flush_pending(self) -> None:
+        """Fuer Leser: nimmt die Sperre nur, wenn etwas gesammelt ist."""
+        if self._pending:
+            async with self._lock:
+                await self._flush_pending_locked()
+
+    async def _flush_pending_locked(self) -> None:
+        """Schreibt die gesammelten Ereignisse als einen Block (#1484).
+
+        Wirft nie: Aufrufer sind Timer, Leser und ``stop()``. Jedes Schreiben beendet
+        das laufende Fenster; das naechste Ereignis startet ein neues.
+        """
+        if self._flush_task is not None and self._flush_task is not asyncio.current_task():
+            self._flush_task.cancel()
+        self._flush_task = None
+        if not self._pending or self._store is None:
+            return
+        events, self._pending = self._pending, []
+        try:
+            await self._record_segmented_locked(events, drop_failing=True)
+        except Exception:
+            logger.exception("RingBuffer: Sammelblock mit %d Ereignissen nicht vollstaendig verarbeitet", len(events))
+
+    async def _record_segmented_locked(self, events: list[Any], *, drop_failing: bool = False) -> None:
         """Schreibpfad im segmentierten Modus (#919).
 
-        Der Event geht über die portable Store-Grenze (``append``). Danach wird
+        Der Block geht über die portable Store-Grenze (``append``). Danach wird
         auf Rotation (``segment_max_bytes``/``segment_max_rows``/``segment_max_age``)
         geprüft und – falls rotiert wurde – ``enforce_retention`` auf die jetzt
         geschlossenen Segmente angewandt.
@@ -937,8 +1012,6 @@ class RingBuffer:
         gekoppelt: sobald kein attached Legacy mehr existiert (Normalbetrieb),
         läuft KEIN zusätzliches ``enforce_retention`` pro Append.
         """
-        from obs.ringbuffer.store.interface import StoreEvent
-
         # Alters-Faelligkeit VOR dem Append pruefen (#951, Pkt 1): ist das aktive
         # Segment nach einer Idle-Phase bereits ueber ``segment_max_age``, zuerst
         # rotieren und DANN ins frische Segment schreiben. Andernfalls landete das
@@ -958,21 +1031,31 @@ class RingBuffer:
             # nie fällig wird. Analog zum Post-Append-Zweig.
             await self._store.enforce_retention()
 
-        await self._store.append(
-            [
-                StoreEvent(
-                    ts=ts,
-                    datapoint_id=datapoint_id,
-                    topic=topic,
-                    old_value=old_value,
-                    new_value=new_value,
-                    source_adapter=source_adapter,
-                    quality=quality,
-                    metadata_version=metadata_version,
-                    metadata=metadata_obj,
+        try:
+            await self._store.append(events)
+        except Exception:
+            if not drop_failing:
+                raise
+            # Sammelblock (#1484): ``append`` rollt den ganzen Block zurueck. Ein
+            # einziges defektes Ereignis (z. B. nicht serialisierbare Metadaten)
+            # darf die uebrigen nicht mitreissen: einzeln schreiben, nur das
+            # scheiternde verwerfen.
+            # Eine Meldung je Block: bei Dauerfehler (Platte voll) scheitert jedes Ereignis.
+            dropped = 0
+            first_error: Exception | None = None
+            for event in events:
+                try:
+                    await self._store.append([event])
+                except Exception as exc:  # noqa: BLE001 - wird unten als Block-Meldung geloggt
+                    dropped += 1
+                    first_error = first_error or exc
+            if first_error is not None:
+                logger.error(
+                    "RingBuffer: %d von %d Ereignissen nicht schreibbar, verworfen",
+                    dropped,
+                    len(events),
+                    exc_info=first_error,
                 )
-            ]
-        )
         if await self._segment_rotation_due():
             await self._store.rotate()
             self._segment_created_at = _isoformat_utc(datetime.now(UTC))
@@ -1703,7 +1786,7 @@ class RingBuffer:
         after_value: Any,
     ) -> None:
         total = await self._count_entries()
-        logger.info(
+        logger.debug(
             "RingBuffer trim reason=%s removed=%d total=%d before=%s after=%s",
             reason,
             removed,
@@ -1741,6 +1824,10 @@ class RingBuffer:
             return
 
         dp_id = str(event.datapoint_id)
+        async with self._record_locks.setdefault(dp_id, asyncio.Lock()):
+            await self._record_value_event(event, dp_id)
+
+    async def _record_value_event(self, event: Any, dp_id: str) -> None:
         dp = None
 
         # Capture old value from our own tracking (reliable in asyncio)
@@ -1758,6 +1845,7 @@ class RingBuffer:
             dp_id=dp_id,
             source_adapter=str(event.source_adapter),
             datapoint=dp,
+            source=await resolve_event_source(event),
         )
         await self.record(
             ts=event.ts.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -1811,6 +1899,7 @@ class RingBuffer:
         metadata_entity_ids_any_of: list[str] | None = None,
         metadata_register_types_any_of: list[str] | None = None,
         metadata_register_addresses_any_of: list[str] | None = None,
+        metadata_source_addresses_any_of: list[str] | None = None,
         datapoint_types: dict[str, str] | None = None,
         from_ts: str | None = None,
         to_ts: str | None = None,
@@ -1840,6 +1929,7 @@ class RingBuffer:
                 metadata_entity_ids_any_of=metadata_entity_ids_any_of,
                 metadata_register_types_any_of=metadata_register_types_any_of,
                 metadata_register_addresses_any_of=metadata_register_addresses_any_of,
+                metadata_source_addresses_any_of=metadata_source_addresses_any_of,
                 from_ts=from_ts,
                 to_ts=to_ts,
                 from_relative_seconds=from_relative_seconds,
@@ -1912,6 +2002,11 @@ class RingBuffer:
                 f" AND EXISTS (SELECT 1 FROM ringbuffer_metadata_bindings rmb WHERE rmb.entry_id = ringbuffer.id AND {' AND '.join(binding_clauses)})"
             )
             params.extend(binding_params)
+
+        normalized_source_addresses = normalize_source_address_filters(metadata_source_addresses_any_of)
+        if normalized_source_addresses:
+            sql += f" AND {source_address_sql('metadata')} IN ({','.join('?' * len(normalized_source_addresses))})"
+            params.extend(normalized_source_addresses)
 
         effective_from = _resolve_time_bound(
             absolute_ts=from_ts,
@@ -2007,6 +2102,7 @@ class RingBuffer:
         metadata_entity_ids_any_of: list[str] | None,
         metadata_register_types_any_of: list[str] | None,
         metadata_register_addresses_any_of: list[str] | None,
+        metadata_source_addresses_any_of: list[str] | None,
         from_ts: str | None,
         to_ts: str | None,
         from_relative_seconds: int | None,
@@ -2038,6 +2134,7 @@ class RingBuffer:
         """
         if self._store is None:
             return []
+        await self._flush_pending()
 
         if sort_field not in {"id", "ts"}:
             raise ValueError("invalid sort field: expected 'id' or 'ts'")
@@ -2090,13 +2187,14 @@ class RingBuffer:
         # Divergenz zu ``segmented=False`` ist damit per Konstruktion ausgeschlossen; die
         # fruehere Discovery-/Vorab-422-Maschinerie entfaellt.
         normalized_metadata_tags = _normalize_string_filters(metadata_tags_any_of)
+        normalized_source_addresses = normalize_source_address_filters(metadata_source_addresses_any_of)
         pushdown_value_filters = _value_filters_pushable(
             list(value_filters or []),
             datapoint_ids=normalized_dps,
             adapters=normalized_adapters,
             names=normalized_names,
             q=q or "",
-            has_metadata=bool(normalized_metadata_tags) or bool(metadata_binding_filters),
+            has_metadata=bool(normalized_metadata_tags) or bool(metadata_binding_filters) or bool(normalized_source_addresses),
             datapoint_types=datapoint_types,
         )
         row_lazy_value_filters = bool(value_filters) and not pushdown_value_filters
@@ -2120,6 +2218,7 @@ class RingBuffer:
                 dp_ids_by_name=normalized_names,
                 metadata_tags_any_of=normalized_metadata_tags,
                 metadata_binding_filters=metadata_binding_filters,
+                metadata_source_addresses_any_of=normalized_source_addresses,
                 limit=fetch_limit,
                 offset=fetch_offset,
                 sort_field=sort_field,
@@ -2289,6 +2388,7 @@ class RingBuffer:
             return max(0, int((datetime.now(UTC) - oldest_dt).total_seconds()))
 
         if self._segmented and self._store is not None:
+            await self._flush_pending()
             store_stats = await self._store.stats()
             common = store_stats.common
             oldest_ts = common.get("oldest_ts")
@@ -2310,6 +2410,8 @@ class RingBuffer:
                 # im Store berechnet; auf Top-Level gehoben für RingBufferStats.
                 "prognosis": common.get("prognosis"),
                 "store": store_stats.as_dict(),
+                "batch_window_seconds": self._batch_window,
+                "batch_max_events": self._batch_max_events,
             }
 
         if not self._conn:
@@ -2398,6 +2500,7 @@ class RingBuffer:
             conn = await aiosqlite.connect(path)
             conn.row_factory = aiosqlite.Row
             await conn.execute("PRAGMA foreign_keys=ON")
+            await register_source_key_function(conn)
             if self._storage in {"disk", "file"}:
                 await conn.execute("PRAGMA journal_mode=WAL")
             self._conn = conn
@@ -2686,11 +2789,150 @@ def _normalize_binding_metadata(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_SOURCE_DETAIL_KEYS = ("kind", "address", "label")
+
+
+# Match keys of the source filter (#1472): a KNX individual address is
+# compared in its stored form, every other address as typed. The prefix keeps
+# the two apart, so ``01.01.042`` finds the KNX device 1.1.42 but not an MQTT
+# topic of that name, and stays a literal topic filter for MQTT.
+_SOURCE_KEY_PA = "pa:"
+_SOURCE_KEY_RAW = "raw:"
+SOURCE_KEY_SQL_FUNCTION = "obs_source_key"
+
+
+def normalize_source_address_filters(values: list[str] | None) -> list[str]:
+    """Filter values for the concrete source address (#1472), as match keys.
+
+    Case-insensitive with Python's Unicode lowercasing, the same rule as the
+    Monitor's live filter. The value is compared as typed, surrounding spaces
+    included, since an MQTT topic may carry them. A value that reads as a KNX
+    individual address also yields the key of its stored form, which only KNX
+    sources compare against.
+    """
+    from obs.adapters.knx.individual_address import try_normalize_pa
+
+    keys: list[str] = []
+    for value in values or []:
+        token = str(value)
+        if not token.strip():
+            continue
+        pa = try_normalize_pa(token)
+        for key in (_SOURCE_KEY_RAW + token.lower(), _SOURCE_KEY_PA + pa if pa else None):
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def source_match_key(kind: Any, address: Any) -> str | None:
+    """Match key of a stored source; None without an address (#1472).
+
+    Registered as the SQLite function ``obs_source_key``: SQLite's ``lower()``
+    folds ASCII only, so ``KÜCHE`` would not match the live filter's ``küche``.
+    """
+    if not isinstance(address, str) or not address:
+        return None
+    prefix = _SOURCE_KEY_PA if kind == ORIGIN_KNX_INDIVIDUAL_ADDRESS else _SOURCE_KEY_RAW
+    return prefix + address.lower()
+
+
+async def register_source_key_function(conn: Any) -> None:
+    """Make ``obs_source_key`` available on a read connection (#1472)."""
+    await conn.create_function(SOURCE_KEY_SQL_FUNCTION, 2, source_match_key, deterministic=True)
+
+
+def source_address_sql(metadata_column: str) -> str:
+    """SQL for the match key of ``metadata.source``; NULL for unreadable metadata (#1472)."""
+    valid = f"json_valid({metadata_column})"
+    kind = f"CASE WHEN {valid} THEN json_extract({metadata_column}, '$.source.kind') END"
+    address = f"CASE WHEN {valid} THEN json_extract({metadata_column}, '$.source.address') END"
+    return f"{SOURCE_KEY_SQL_FUNCTION}({kind}, {address})"
+
+
+def source_address_of(metadata: Any) -> str | None:
+    """Python counterpart of :func:`source_address_sql` for an already parsed entry."""
+    source = metadata.get("source") if isinstance(metadata, dict) else None
+    if not isinstance(source, dict):
+        return None
+    return source_match_key(source.get("kind"), source.get("address"))
+
+
+async def _resolve_origin_label(origin: Any) -> str | None:
+    """Display name for an origin address, looked up at record time (#1472).
+
+    Only KNX individual addresses have a catalog: the device name from the
+    imported ETS project. The name supplements the address, never replaces it.
+    """
+    if origin.kind != ORIGIN_KNX_INDIVIDUAL_ADDRESS or not origin.address:
+        return None
+    try:
+        from obs.db.database import get_db
+
+        row = await get_db().fetchone(
+            "SELECT name FROM knx_devices WHERE individual_address = ? AND name <> ''",
+            (origin.address,),
+        )
+    except RuntimeError:
+        return None
+    except Exception:
+        logger.exception("RingBuffer origin label for %s %s failed", origin.kind, origin.address)
+        return None
+    return str(row["name"]) if row else None
+
+
+async def describe_event_source(source_adapter: str, origin: Any = None) -> dict[str, Any]:
+    """Source structure of one event, identical for the ringbuffer and the live push (#1472).
+
+    ``{"adapter": ...}`` alone when the event carries no concrete origin;
+    otherwise plus ``kind``, the raw ``address`` and an optional ``label``.
+    """
+    source: dict[str, Any] = {"adapter": source_adapter}
+    if origin is None:
+        return source
+    source["kind"] = origin.kind
+    if origin.address:
+        source["address"] = origin.address
+    label = origin.label or await _resolve_origin_label(origin)
+    if label:
+        source["label"] = label
+    return source
+
+
+async def resolve_event_source(event: Any) -> dict[str, Any]:
+    """Source of *event*, resolved once and shared by all its consumers (#1472).
+
+    The ringbuffer and the live push run concurrently for the same event. Each
+    resolving the label on its own could read the ETS catalog before and after
+    a rename and so show two names for one entry. The first consumer starts the
+    resolution and parks it on the event; every later one awaits that same
+    task. Each consumer gets its own copy of the result.
+    """
+    pending = getattr(event, "source_snapshot", None)
+    if pending is None:
+        pending = asyncio.ensure_future(describe_event_source(str(event.source_adapter), getattr(event, "origin", None)))
+        event.source_snapshot = pending
+    return dict(await asyncio.shield(pending))
+
+
+def entry_source(source_adapter: str, metadata: Any) -> dict[str, Any]:
+    """Source structure of a stored entry; entries without an origin fall back to the adapter (#1472)."""
+    stored = metadata.get("source") if isinstance(metadata, dict) else None
+    source: dict[str, Any] = {"adapter": source_adapter}
+    if not isinstance(stored, dict):
+        return source
+    for key in _SOURCE_DETAIL_KEYS:
+        value = stored.get(key)
+        if isinstance(value, str) and value:
+            source[key] = value
+    return source
+
+
 async def build_ringbuffer_metadata_snapshot(
     *,
     dp_id: str,
     source_adapter: str,
     datapoint: Any,
+    source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bindings: list[dict[str, Any]] = []
     hierarchy_nodes: list[dict[str, Any]] = []
@@ -2755,7 +2997,7 @@ async def build_ringbuffer_metadata_snapshot(
 
     tags = list(datapoint.tags) if datapoint and isinstance(getattr(datapoint, "tags", None), list) else []
     return {
-        "source": {"adapter": source_adapter},
+        "source": source if source is not None else {"adapter": source_adapter},
         "datapoint": {
             "id": dp_id,
             "name": getattr(datapoint, "name", None),
@@ -2874,6 +3116,8 @@ async def init_ringbuffer(
     segment_max_rows: int | None = None,
     segment_max_age: int | None = None,
     legacy_retention_protected: bool = False,
+    batch_window_seconds: float = 0,
+    batch_max_events: int = _BATCH_MAX_EVENTS,
 ) -> RingBuffer:
     global _rb, _enabled
     rb = RingBuffer(
@@ -2887,6 +3131,8 @@ async def init_ringbuffer(
         segment_max_rows=segment_max_rows,
         segment_max_age=segment_max_age,
         legacy_retention_protected=legacy_retention_protected,
+        batch_window_seconds=batch_window_seconds,
+        batch_max_events=batch_max_events,
     )
     await rb.start()
     _rb = rb

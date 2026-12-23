@@ -28,9 +28,11 @@ from obs.adapters.modbus_base import (
     decode_registers,
     encode_value,
     register_count,
+    validate_binding_data_type,
+    validate_binding_direction,
 )
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_MODBUS_UNIT, DataValueEvent, EventOrigin, endpoint_address
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,9 @@ class ModbusRtuAdapter(AdapterBase):
     hidden = True
     config_schema = ModbusRtuAdapterConfig
     binding_config_schema = ModbusBindingConfig
+    # Text registers (#1548): read-only, and only into a STRING object.
+    validate_binding_direction = staticmethod(validate_binding_direction)
+    validate_binding_data_type = staticmethod(validate_binding_data_type)
 
     def __init__(self, event_bus: Any, config: dict | None = None, **kwargs) -> None:
         super().__init__(event_bus, config, **kwargs)
@@ -141,6 +146,8 @@ class ModbusRtuAdapter(AdapterBase):
         except (ValidationError, TypeError):
             logger.warning("Invalid Modbus RTU binding config %s — skipped", binding.id)
             return
+        # Serial interface + unit: the polled endpoint of every value of this loop (#1472).
+        origin = EventOrigin(kind=ORIGIN_MODBUS_UNIT, address=endpoint_address(ModbusRtuAdapterConfig(**self._config).port, bc.unit_id))
 
         while True:
             try:
@@ -162,6 +169,7 @@ class ModbusRtuAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             except asyncio.CancelledError:
@@ -175,6 +183,7 @@ class ModbusRtuAdapter(AdapterBase):
                         quality="bad",
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
+                        origin=origin,
                     ),
                 )
             await asyncio.sleep(bc.poll_interval)
@@ -235,7 +244,7 @@ class ModbusRtuAdapter(AdapterBase):
         if not self._client or not self._client.connected:
             return None
 
-        count = register_count(bc.data_format)
+        count = register_count(bc.data_format, bc.count)
 
         if bc.register_type == "holding":
             r = await self._modbus_call(
@@ -259,7 +268,7 @@ class ModbusRtuAdapter(AdapterBase):
         if bc.register_type in ("coil", "discrete_input"):
             return bool(r.bits[0])
 
-        return decode_registers(r.registers, bc.data_format, bc.byte_order, bc.word_order, bc.scale_factor)
+        return decode_registers(r.registers, bc.data_format, bc.byte_order, bc.word_order, bc.scale_factor, count=bc.count)
 
     async def _write_register(self, bc: ModbusBindingConfig, value: Any) -> None:
         if bc.register_type == "coil":

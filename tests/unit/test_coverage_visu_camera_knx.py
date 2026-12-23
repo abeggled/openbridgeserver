@@ -485,7 +485,8 @@ class TestCheckSsrf:
 # ===========================================================================
 
 
-from obs.api.v1.camera import _camera_auth, _page_config_contains_camera_url
+from obs.api.v1.camera import _camera_auth, _camera_request
+from obs.api.v1.camera_credentials import find_camera_config
 
 
 class TestCameraAuth:
@@ -531,7 +532,9 @@ class TestCameraAuth:
             ]
         }
 
-        assert _page_config_contains_camera_url(page_config, "http://cam.local/snapshot?token=abc123")
+        config = find_camera_config(page_config, "http://cam.local/snapshot")
+        assert config is not None
+        assert _camera_request(config) == ("http://cam.local/snapshot?token=abc123", None)
 
     def test_page_scope_matches_legacy_basic_auth_type(self):
         page_config = {
@@ -548,7 +551,9 @@ class TestCameraAuth:
             ]
         }
 
-        assert _page_config_contains_camera_url(page_config, "http://cam.local/snapshot", "alice", "secret")
+        config = find_camera_config(page_config, "http://cam.local/snapshot")
+        assert config is not None
+        assert _camera_request(config) == ("http://cam.local/snapshot", ("alice", "secret"))
 
 
 # ===========================================================================

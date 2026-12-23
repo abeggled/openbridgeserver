@@ -37,7 +37,9 @@ from obs.api.v1.bindings import (
     _json_config,
     _normalize_knx_group_addresses,
     _validate_adapter_binding,
+    _validate_binding_data_type,
     _webhook_config_with_token,
+    find_binding_rejecting_data_type,
 )
 from obs.api.v1.knxproj import GroupAddressMergeConflict, _merge_conflicts, _save_group_address_style, _stored_group_address_style
 from obs.api.v1.services.hierarchy_lifecycle import collect_hierarchy_tree_node_ids, delete_hierarchy_grants
@@ -703,6 +705,7 @@ async def import_db(
     audit_context = build_audit_context(request, _admin)
     db_disconnected = False
     operation_succeeded = False
+    knx_health_suspended = False
 
     # Hochgeladene Datei in temporäre Datei speichern
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
@@ -731,6 +734,15 @@ async def import_db(
         except Exception:
             logger.exception("Logic engine stop before DB restore failed — continuing restore anyway")
 
+        # KNX diagnostics (#1474): its loaded monitoring and check states belong to the replaced DB
+        try:
+            from obs.knx_health.service import suspend_knx_health
+
+            await suspend_knx_health()
+            knx_health_suspended = True
+        except Exception:
+            logger.exception("KNX diagnostics stop before DB restore failed — continuing restore anyway")
+
         # Keep private transactions blocked until the replacement connection
         # and its in-memory registry snapshot are consistent again.
         async with db.exclusive_lifecycle() as lifecycle:
@@ -755,6 +767,15 @@ async def import_db(
             reg = get_registry()
             reg.forget()
             await reg.load_from_db()
+
+        # KNX-Diagnose aus der wiederhergestellten DB aufbauen, bevor die Adapter sie wieder nutzen
+        try:
+            from obs.knx_health.service import resume_knx_health
+
+            knx_health_suspended = False
+            await resume_knx_health()
+        except Exception:
+            logger.exception("KNX diagnostics reload after DB restore failed")
 
         # Logic Engine neu starten
         try:
@@ -800,6 +821,14 @@ async def import_db(
         if db_disconnected:
             await db.connect()
             db_disconnected = False
+        if knx_health_suspended:
+            # The restore failed: the diagnostics run on with the database that is back now.
+            try:
+                from obs.knx_health.service import resume_knx_health
+
+                await resume_knx_health()
+            except Exception:
+                logger.exception("KNX diagnostics restart after failed DB restore failed")
         writer = AuditLogWriter(db, audit_context)
         await writer.write_contract("POST", "/api/v1/config/import/db", resource_id="global", outcome=AuditOutcome.FAILED)
         raise
@@ -842,6 +871,10 @@ async def import_config(
     # enabling a requested opt-in is deferred to the post-bindings pass further
     # down, once the full, final topology is known.
     requested_external_write: dict[uuid.UUID, bool] = {}
+    # A type change an existing binding cannot follow waits for the bindings below:
+    # the document may replace that binding. It is applied afterwards only if the
+    # bindings then stored allow it (#1548).
+    deferred_type_changes: dict[uuid.UUID, str] = {}
     for dp_data in body.datapoints:
         try:
             dp_id = uuid.UUID(dp_data.id)
@@ -853,18 +886,25 @@ async def import_config(
             if existing:
                 from obs.models.datapoint import DataPointUpdate
 
-                await reg.update(
-                    dp_id,
-                    DataPointUpdate(
-                        name=dp_data.name,
-                        data_type=dp_data.data_type,
-                        unit=dp_data.unit,
-                        tags=dp_data.tags,
-                        mqtt_alias=dp_data.mqtt_alias,
-                        control_class=dp_data.control_class,
-                        external_write_enabled=False,
-                    ),
-                )
+                # Under the lock binding create/update check the type with, like
+                # the DataPoint PATCH.
+                async with reg.external_write_lock:
+                    data_type = dp_data.data_type
+                    if data_type != existing.data_type and await find_binding_rejecting_data_type(db, dp_id, data_type) is not None:
+                        deferred_type_changes[dp_id] = data_type
+                        data_type = existing.data_type
+                    await reg.update(
+                        dp_id,
+                        DataPointUpdate(
+                            name=dp_data.name,
+                            data_type=data_type,
+                            unit=dp_data.unit,
+                            tags=dp_data.tags,
+                            mqtt_alias=dp_data.mqtt_alias,
+                            control_class=dp_data.control_class,
+                            external_write_enabled=False,
+                        ),
+                    )
                 result.datapoints_updated += 1
             else:
                 dp = DataPoint(
@@ -1007,58 +1047,76 @@ async def import_config(
                 # DataPoint; an import must not be a way around that.
                 if b_data.enabled:
                     _ensure_webhook_target_allowed(uuid.UUID(b_data.datapoint_id))
-            if existing_binding:
-                await db.execute_and_commit(
-                    """UPDATE adapter_bindings
-                       SET direction=?, config=?, enabled=?,
-                           value_formula=?, send_throttle_ms=?, send_on_change=?,
-                           send_min_delta=?, send_min_delta_pct=?,
-                           updated_at=?
-                       WHERE id=?""",
-                    (
-                        b_data.direction,
-                        json.dumps(stored_config),
-                        int(b_data.enabled),
-                        formula,
-                        b_data.send_throttle_ms,
-                        int(b_data.send_on_change),
-                        b_data.send_min_delta,
-                        b_data.send_min_delta_pct,
-                        now,
-                        b_id,
-                    ),
-                )
-                result.bindings_updated += 1
-            else:
-                await db.execute_and_commit(
-                    """INSERT INTO adapter_bindings
-                       (id, datapoint_id, adapter_type, adapter_instance_id,
-                        direction, config, enabled,
-                        value_formula, send_throttle_ms, send_on_change,
-                        send_min_delta, send_min_delta_pct,
-                        created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        b_id,
-                        b_data.datapoint_id,
-                        b_data.adapter_type,
-                        b_data.adapter_instance_id,
-                        b_data.direction,
-                        json.dumps(stored_config),
-                        int(b_data.enabled),
-                        formula,
-                        b_data.send_throttle_ms,
-                        int(b_data.send_on_change),
-                        b_data.send_min_delta,
-                        b_data.send_min_delta_pct,
-                        now,
-                        now,
-                    ),
-                )
-                result.bindings_created += 1
+            # Checked and written under the lock a DataPoint type change holds, so the
+            # type cannot change between this check and the write (#1548).
+            async with reg.external_write_lock:
+                _validate_binding_data_type(effective_adapter_type, config, uuid.UUID(str(effective_dp_id)))
+                if existing_binding:
+                    await db.execute_and_commit(
+                        """UPDATE adapter_bindings
+                           SET direction=?, config=?, enabled=?,
+                               value_formula=?, send_throttle_ms=?, send_on_change=?,
+                               send_min_delta=?, send_min_delta_pct=?,
+                               updated_at=?
+                           WHERE id=?""",
+                        (
+                            b_data.direction,
+                            json.dumps(stored_config),
+                            int(b_data.enabled),
+                            formula,
+                            b_data.send_throttle_ms,
+                            int(b_data.send_on_change),
+                            b_data.send_min_delta,
+                            b_data.send_min_delta_pct,
+                            now,
+                            b_id,
+                        ),
+                    )
+                    result.bindings_updated += 1
+                else:
+                    await db.execute_and_commit(
+                        """INSERT INTO adapter_bindings
+                           (id, datapoint_id, adapter_type, adapter_instance_id,
+                            direction, config, enabled,
+                            value_formula, send_throttle_ms, send_on_change,
+                            send_min_delta, send_min_delta_pct,
+                            created_at, updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            b_id,
+                            b_data.datapoint_id,
+                            b_data.adapter_type,
+                            b_data.adapter_instance_id,
+                            b_data.direction,
+                            json.dumps(stored_config),
+                            int(b_data.enabled),
+                            formula,
+                            b_data.send_throttle_ms,
+                            int(b_data.send_on_change),
+                            b_data.send_min_delta,
+                            b_data.send_min_delta_pct,
+                            now,
+                            now,
+                        ),
+                    )
+                    result.bindings_created += 1
         except Exception as exc:
             logger.exception(f"Binding {b_data.id} failed")
             result.errors.append(f"Binding {b_data.id}: {exc}")
+
+    # --- Deferred type changes (post-bindings) ---
+    from obs.models.datapoint import DataPointUpdate
+
+    for dp_id, data_type in deferred_type_changes.items():
+        try:
+            async with reg.external_write_lock:
+                message = await find_binding_rejecting_data_type(db, dp_id, data_type)
+                if message is not None:
+                    raise ValueError(message)
+                await reg.update(dp_id, DataPointUpdate(data_type=data_type))
+        except Exception as exc:
+            logger.exception(f"DataPoint {dp_id} type change failed")
+            result.errors.append(f"DataPoint {dp_id}: {exc}")
 
     # --- External write opt-in (post-bindings) ---
     # Deferred from the DataPoints pass above so the binding topology this
@@ -1625,6 +1683,20 @@ async def factory_reset(
 
     try:
         for table in ("knx_space_device_links", "knx_co_ga_links", "knx_comm_objects", "knx_devices", "knx_project", "knx_ga_merge_conflicts"):
+            await db.execute_and_commit(f"DELETE FROM {table}")
+        # KNX health (#1474): monitoring, check states and events; the per-instance tables went with the instances.
+        # Forget the in-memory state first: each DELETE awaits, and a service flush in between
+        # must find nothing dirty to write back.
+        from obs.knx_health.service import forget_all_knx_health
+
+        forget_all_knx_health()
+        for table in (
+            "knx_device_monitoring",
+            "knx_device_check_state",
+            "knx_ga_monitoring",
+            "knx_ga_check_state",
+            "knx_diagnostic_events",
+        ):
             await db.execute_and_commit(f"DELETE FROM {table}")
         row = await db.fetchone("SELECT COUNT(*) as n FROM knx_group_addresses")
         result.knx_group_addresses_deleted = row["n"] if row else 0

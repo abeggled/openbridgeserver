@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field, field_validator
 
 from obs.adapters.knx.group_address import try_normalize_ga
 from obs.api.audit import audit_payload_sha256
@@ -41,6 +41,8 @@ from obs.api.v1.application_audit import audit_application_contract, write_appli
 from obs.api.v1.services.knx_traceability import resolve_device_pas_to_group_addresses
 from obs.db.database import Database, get_db
 from obs.ringbuffer.persisted_config import (
+    DEFAULT_BATCH_MAX_EVENTS,
+    DEFAULT_BATCH_WINDOW_SECONDS,
     LEGACY_DECISION_DISCARDED,
     LEGACY_DECISION_KEEP,
     LEGACY_DECISION_MIGRATED,
@@ -65,6 +67,7 @@ from obs.ringbuffer.ringbuffer import (
     derive_segment_max_age,
     derive_segment_max_bytes,
     derive_segment_max_rows,
+    entry_source,
     get_optional_ringbuffer,
     get_ringbuffer,
     init_ringbuffer,
@@ -103,6 +106,9 @@ _CSV_EXPORT_HEADERS = (
     "old_value_json",
     "new_value_json",
     "source_adapter",
+    "source_kind",
+    "source_address",
+    "source_label",
     "quality",
     "metadata_version",
     "metadata_json",
@@ -189,6 +195,8 @@ async def _disabled_stats(db: Database) -> RingBufferStats:
         segment_max_bytes=cfg.get("segment_max_bytes"),
         segment_max_rows=cfg.get("segment_max_rows"),
         segment_max_age=cfg.get("segment_max_age"),
+        batch_window_seconds=cfg["batch_window_seconds"],
+        batch_max_events=cfg["batch_max_events"],
         file_size_bytes=0,
         **_segment_contract_stats(
             max_entries=cfg["max_entries"],
@@ -253,6 +261,12 @@ class RingBufferEntryOut(BaseModel):
     metadata: dict[str, Any]
     unit: str | None = None
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def source(self) -> dict[str, Any]:
+        """Concrete source (#1472), same structure as the live ``ringbuffer_entry``."""
+        return entry_source(self.source_adapter, self.metadata)
+
 
 class RingBufferMultiEntryOut(RingBufferEntryOut):
     """Entry plus the list of filterset IDs the entry matched in a multi-query.
@@ -309,6 +323,10 @@ class RingBufferStats(BaseModel):
     segment_max_rows_source: Literal["explicit", "derived", "disabled"] = "disabled"
     segment_max_age_source: Literal["explicit", "derived", "disabled"] = "disabled"
     retention_unbounded: bool = False
+    # Sammelfenster des Schreibpfads in Sekunden (#1484); 0 = sofort schreiben.
+    batch_window_seconds: float = DEFAULT_BATCH_WINDOW_SECONDS
+    # Ein Block mit so vielen Ereignissen wird sofort geschrieben (#1484).
+    batch_max_events: int = DEFAULT_BATCH_MAX_EVENTS
     last_recovery_at: str | None = None
     last_recovery_file_count: int = 0
     # Segmentierter Store (#919) — nur im segmentierten Modus befüllt (``common``
@@ -341,6 +359,13 @@ class RingBufferConfig(BaseModel):
     segment_max_bytes: int | None = Field(default=None, ge=1)
     segment_max_rows: int | None = Field(default=None, ge=1)
     segment_max_age: int | None = Field(default=None, ge=1)
+    # Sammelfenster (#1484): Ereignisse bis zu so vielen Sekunden sammeln und als
+    # einen Block schreiben. 0 = sofort schreiben. ``None`` = unveraendert lassen.
+    # Die Obergrenze begrenzt den Verlust bei einem harten Absturz.
+    batch_window_seconds: float | None = Field(default=None, ge=0, le=60)
+    # Ein Block mit so vielen Ereignissen wird sofort geschrieben, auch vor Ablauf
+    # des Fensters. ``None`` = unveraendert lassen.
+    batch_max_events: int | None = Field(default=None, ge=1, le=1000)
 
 
 class RingBufferTimeFilterV2(BaseModel):
@@ -386,6 +411,8 @@ class RingBufferMetadataFilterV2(BaseModel):
     entity_ids_any_of: list[str] = Field(default_factory=list)
     register_types_any_of: list[str] = Field(default_factory=list)
     register_addresses_any_of: list[str] = Field(default_factory=list)
+    # Concrete event source (#1472): exact raw address, case-insensitive.
+    source_addresses_any_of: list[str] = Field(default_factory=list)
 
 
 class RingBufferFiltersV2(BaseModel):
@@ -455,8 +482,20 @@ class FilterCriteria(BaseModel):
     devices: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     adapters: list[str] = Field(default_factory=list)
+    # Concrete event source (#1472): raw addresses of ``source.address`` — the
+    # actual sender/endpoint of each entry, unlike ``devices``, which resolves
+    # a projected KNX device to the group addresses it may use.
+    sources: list[str] = Field(default_factory=list)
     q: str | None = None
     value_filter: RingBufferValueFilterV2 | None = None
+
+    @field_validator("sources")
+    @classmethod
+    def _drop_blank_sources(cls, values: list[str]) -> list[str]:
+        # The query ignores blank addresses, so they must not count as a
+        # criterion either. The others stay as typed: an MQTT topic may begin
+        # or end with a space.
+        return [value for value in values if value.strip()]
 
 
 def _is_empty_criteria(c: FilterCriteria | None) -> bool:
@@ -466,7 +505,7 @@ def _is_empty_criteria(c: FilterCriteria | None) -> bool:
     """
     if c is None:
         return True
-    if c.hierarchy_nodes or c.datapoints or c.devices or c.tags or c.adapters:
+    if c.hierarchy_nodes or c.datapoints or c.devices or c.tags or c.adapters or c.sources:
         return False
     if c.q and c.q.strip():
         return False
@@ -841,8 +880,13 @@ def _filter_to_query_v2(filter_: FilterCriteria, time: RingBufferTimeFilterV2 | 
         filters["adapters"] = {"any_of": list(filter_.adapters)}
     if filter_.datapoints:
         filters["datapoints"] = {"ids": list(filter_.datapoints)}
+    metadata: dict[str, list[str]] = {}
     if filter_.tags:
-        filters["metadata"] = {"tags_any_of": list(filter_.tags)}
+        metadata["tags_any_of"] = list(filter_.tags)
+    if filter_.sources:
+        metadata["source_addresses_any_of"] = list(filter_.sources)
+    if metadata:
+        filters["metadata"] = metadata
     if filter_.value_filter is not None:
         filters["values"] = [filter_.value_filter.model_dump()]
     if time is not None:
@@ -875,6 +919,9 @@ def _entry_to_csv_row(entry: RingBufferEntryOut) -> dict[str, str]:
         "old_value_json": _csv_json(entry.old_value),
         "new_value_json": _csv_json(entry.new_value),
         "source_adapter": entry.source_adapter,
+        "source_kind": entry.source.get("kind", ""),
+        "source_address": entry.source.get("address", ""),
+        "source_label": entry.source.get("label", ""),
         "quality": entry.quality,
         "metadata_version": str(entry.metadata_version),
         "metadata_json": _csv_json(entry.metadata),
@@ -927,6 +974,8 @@ async def _query_v2_entries(
     metadata_entity_ids = [value.strip() for value in (metadata_filter.entity_ids_any_of if metadata_filter else []) if value.strip()]
     metadata_register_types = [value.strip() for value in (metadata_filter.register_types_any_of if metadata_filter else []) if value.strip()]
     metadata_register_addresses = [value.strip() for value in (metadata_filter.register_addresses_any_of if metadata_filter else []) if value.strip()]
+    # Source addresses are kept as typed: an MQTT topic may begin or end with a space (#1472).
+    metadata_source_addresses = [value for value in (metadata_filter.source_addresses_any_of if metadata_filter else []) if value.strip()]
 
     if body.filters.adapters and not adapters:
         raise HTTPException(
@@ -953,6 +1002,7 @@ async def _query_v2_entries(
             metadata_entity_ids,
             metadata_register_types,
             metadata_register_addresses,
+            metadata_source_addresses,
         )
     ):
         raise HTTPException(
@@ -987,6 +1037,7 @@ async def _query_v2_entries(
             metadata_entity_ids_any_of=metadata_entity_ids or None,
             metadata_register_types_any_of=metadata_register_types or None,
             metadata_register_addresses_any_of=metadata_register_addresses or None,
+            metadata_source_addresses_any_of=metadata_source_addresses or None,
             datapoint_types=datapoint_types,
             from_ts=time_filter.from_ts if time_filter else None,
             to_ts=time_filter.to_ts if time_filter else None,
@@ -1494,7 +1545,7 @@ async def create_ringbuffer_filterset(
     if _is_empty_criteria(payload.filter):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, q, or value_filter)",
+            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, sources, q, or value_filter)",
         )
     return await _insert_filterset(
         db,
@@ -1544,7 +1595,7 @@ async def update_ringbuffer_filterset(
     if _is_empty_criteria(new_filter):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, q, or value_filter)",
+            "filterset.filter must declare at least one criterion (hierarchy_nodes, datapoints, devices, tags, adapters, sources, q, or value_filter)",
         )
     await _require_explicit_datapoint_scope(db, principal, new_filter)
 
@@ -2523,6 +2574,8 @@ async def ringbuffer_stats(
     # Persistierte Segment-Config mitgeben, damit der Config-Dialog die
     # gespeicherten Werte anzeigt (``rb.stats()`` liefert nur den Store-Snapshot).
     persisted = await load_persisted_ringbuffer_config(db, storage_path=_ringbuffer_disk_path())
+    # Ohne Segmentierung fehlen die Batch-Werte in ``rb.stats()``; der Dialog braucht die gespeicherten (#1484).
+    stats = {"batch_window_seconds": persisted["batch_window_seconds"], "batch_max_events": persisted["batch_max_events"], **stats}
     return RingBufferStats(
         enabled=True,
         segment_max_bytes=persisted.get("segment_max_bytes"),
@@ -2622,6 +2675,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
     resolved_segment_max_bytes = body.segment_max_bytes if "segment_max_bytes" in body.model_fields_set else persisted.get("segment_max_bytes")
     resolved_segment_max_rows = body.segment_max_rows if "segment_max_rows" in body.model_fields_set else persisted.get("segment_max_rows")
     resolved_segment_max_age = body.segment_max_age if "segment_max_age" in body.model_fields_set else persisted.get("segment_max_age")
+    resolved_batch_window = body.batch_window_seconds if body.batch_window_seconds is not None else persisted["batch_window_seconds"]
+    resolved_batch_max_events = body.batch_max_events if body.batch_max_events is not None else persisted["batch_max_events"]
     effective_segment_max_bytes = (
         resolved_segment_max_bytes if resolved_segment_max_bytes is not None else derive_segment_max_bytes(resolved_max_file_size)
     )
@@ -2701,6 +2756,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
                 segment_max_bytes=resolved_segment_max_bytes,
                 segment_max_rows=resolved_segment_max_rows,
                 segment_max_age=resolved_segment_max_age,
+                batch_window_seconds=resolved_batch_window,
+                batch_max_events=resolved_batch_max_events,
             )
             persisted_disabled = True
             if stopped_rb is not None:
@@ -2733,6 +2790,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
                         segment_max_bytes=resolved_segment_max_bytes,
                         segment_max_rows=resolved_segment_max_rows,
                         segment_max_age=resolved_segment_max_age,
+                        batch_window_seconds=resolved_batch_window,
+                        batch_max_events=resolved_batch_max_events,
                     )
             raise
         if stopped_rb is not None:
@@ -2767,6 +2826,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
             # Retention-Schutz des Legacy-Segments mitsichern (#968, Codex :2443),
             # damit ein Rollback nach fehlgeschlagenem Rebuild den Schutz nicht verliert.
             "legacy_retention_protected": rb._legacy_retention_protected,
+            "batch_window_seconds": rb._batch_window,
+            "batch_max_events": rb._batch_max_events,
         }
         _unsubscribe_ringbuffer(rb)
         await rb.stop()
@@ -2825,6 +2886,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
                 segment_max_rows=resolved_segment_max_rows,
                 segment_max_age=resolved_segment_max_age,
                 legacy_retention_protected=decision in LEGACY_DECISIONS_PROTECTED,
+                batch_window_seconds=resolved_batch_window,
+                batch_max_events=resolved_batch_max_events,
             )
             _subscribe_ringbuffer(rb)
             subscribed_new = True
@@ -2871,7 +2934,12 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
             reconfigure_kwargs["segment_max_rows"] = body.segment_max_rows
         if "segment_max_age" in body.model_fields_set:
             reconfigure_kwargs["segment_max_age"] = body.segment_max_age
-        await rb.reconfigure(body.storage, **reconfigure_kwargs)
+        await rb.reconfigure(
+            body.storage,
+            batch_window_seconds=resolved_batch_window,
+            batch_max_events=resolved_batch_max_events,
+            **reconfigure_kwargs,
+        )
         stats = await rb.stats()
         await persist_ringbuffer_config(
             db,
@@ -2883,6 +2951,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
             segment_max_bytes=resolved_segment_max_bytes,
             segment_max_rows=resolved_segment_max_rows,
             segment_max_age=resolved_segment_max_age,
+            batch_window_seconds=resolved_batch_window,
+            batch_max_events=resolved_batch_max_events,
         )
     except Exception as exc:
         if created_rb and rb is not None:
@@ -2930,6 +3000,8 @@ async def _configure_ringbuffer_locked(body: RingBufferConfig, db: Database) -> 
                     # FIFO-Retention könnte die über-budget Legacy-Quelle löschen, bevor
                     # der Admin eine informierte Entscheidung getroffen hat.
                     legacy_retention_protected=switch_prev_config["legacy_retention_protected"],
+                    batch_window_seconds=switch_prev_config["batch_window_seconds"],
+                    batch_max_events=switch_prev_config["batch_max_events"],
                 )
                 _subscribe_ringbuffer(restored)
                 set_ringbuffer_enabled(True)

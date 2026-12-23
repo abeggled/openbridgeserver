@@ -226,7 +226,7 @@ class MqttClient:
                     logger.info("MQTT subscriber connected, listening dp/+/set")
                     await client.subscribe("dp/+/set")
                     async for message in client.messages:
-                        logger.info(
+                        logger.debug(
                             "MQTT set received: topic=%s payload=%r",
                             message.topic,
                             message.payload,
@@ -274,6 +274,26 @@ def reset_mqtt_client() -> None:
     """Reset the MqttClient singleton. For testing only."""
     global _mqtt
     _mqtt = None
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def broker_key(host: Any, port: Any) -> tuple[str, str]:
+    name = str(host or "").strip().lower().strip("[]")
+    return ("localhost" if name in _LOOPBACK_HOSTS else name, str(port).strip())
+
+
+def is_system_broker(host: Any, port: Any) -> bool | None:
+    """Whether *host*:*port* is the broker OBS publishes values and MQTT aliases to.
+
+    ``None`` when no MqttClient is initialized. The loopback names count as one
+    host; other names are compared as written, without resolving them, so
+    ``mosquitto`` and the broker's IP address count as different brokers.
+    """
+    if _mqtt is None:
+        return None
+    return broker_key(host, port) == broker_key(_mqtt._host, _mqtt._port)
 
 
 def init_mqtt_client(host: str, port: int, username: str | None, password: str | None) -> MqttClient:

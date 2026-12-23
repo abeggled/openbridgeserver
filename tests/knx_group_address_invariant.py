@@ -12,6 +12,12 @@ fields:
 - ``knx_group_addresses.address``, ``knx_co_ga_links.ga_address``,
   ``knx_function_ga_links.ga_address``, ``knx_ga_merge_conflicts.address`` (its
   ``spelling`` is the raw text on purpose) — :func:`non_internal_group_addresses`;
+- the KNX health columns ``knx_device_observations.last_group_address``,
+  ``knx_diagnostic_events.group_address``, ``knx_ga_monitoring.group_address`` and
+  ``knx_ga_check_state.group_address``
+  (#1474; ``knx_bus_stats.top_repeat_pairs`` holds destinations built with
+  ``normalize_ga`` too, but as JSON it is covered by its unit tests) —
+  :func:`non_internal_group_addresses`;
 - ``adapter_bindings.config`` → ``group_address``/``state_group_address`` of KNX
   bindings — :func:`non_internal_group_addresses`;
 - ringbuffer entries: the binding snapshot in ``metadata`` and the
@@ -34,6 +40,11 @@ KNX_GA_COLUMNS = (
     ("knx_co_ga_links", "ga_address"),
     ("knx_function_ga_links", "ga_address"),
     ("knx_ga_merge_conflicts", "address"),
+    # KNX health (#1474); NULL = no address, which try_normalize_ga maps to itself.
+    ("knx_device_observations", "last_group_address"),
+    ("knx_ga_monitoring", "group_address"),
+    ("knx_ga_check_state", "group_address"),
+    ("knx_diagnostic_events", "group_address"),
 )
 BINDING_GA_KEYS = ("group_address", "state_group_address")
 

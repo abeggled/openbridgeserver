@@ -55,8 +55,10 @@ from obs.adapters.base import (
 )
 from obs.adapters.knx.dpt_registry import DPTRegistry
 from obs.adapters.knx.group_address import normalize_ga, try_normalize_ga
+from obs.adapters.knx.individual_address import try_normalize_pa
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_KNX_INDIVIDUAL_ADDRESS, ORIGIN_LOCAL, DataValueEvent, EventOrigin
+from obs.knx_health.service import try_get_knx_health
 
 TUNNEL_OVERLOAD_DETAIL = "KNX-Tunnel-Slot wahrscheinlich von anderem Client belegt — Gateway-Pool überlastet."
 ECHO_SUPPRESSION_WINDOW_S = 2.0
@@ -138,6 +140,8 @@ class KnxAdapterConfig(BaseModel):
 # Adapter-Statuscode (i18n adapters.statusDetail.*) für Bindungen mit ungültigen GAs (#1296)
 INVALID_GROUP_ADDRESSES_CODE = "knxInvalidGroupAddresses"
 _SEVERITY_RANK = {"ok": 0, "warning": 1, "error": 2}
+# How often a read held back by a diagnostic check asks again whether the check is over (#1474).
+_DEFERRED_READ_RETRY_S = 0.25
 
 
 class KnxBindingConfig(BaseModel):
@@ -241,6 +245,8 @@ class KnxAdapter(AdapterBase):
         self._read_poll_tasks: dict[str, tuple[int, asyncio.Task]] = {}
         # GAs whose read was skipped because the tunnel was down; caught up on reconnect
         self._read_poll_skipped: set[str] = set()
+        # #1474: reads held back while a diagnostic check of their GA runs, one per GA
+        self._deferred_reads: dict[str, asyncio.Task] = {}
         self._stopped: bool = False
         # Tunnel-overload detection (issue #466)
         self._disconnect_times: deque[datetime] = deque()
@@ -248,6 +254,8 @@ class KnxAdapter(AdapterBase):
         # Adapter card (#1296): the last connection status and the invalid-GA hint, combined on publish.
         self._connection_status: tuple[bool, str, str, str | None, dict[str, Any]] = (False, "", "ok", None, {})
         self._invalid_ga_report: tuple[str, dict[str, Any]] | None = None
+        # KNX health diagnostics of this instance (#1474); None without the service
+        self._health_diag: Any = None
 
     @staticmethod
     def _now() -> datetime:
@@ -423,6 +431,8 @@ class KnxAdapter(AdapterBase):
             self._on_telegram_transmitted,
             match_for_outgoing=True,
         )
+        # Before start(): the cEMI observer replaces the handler xknx starts with (#1474)
+        self._attach_health(cfg.connection_type)
 
         try:
             await self._xknx.start()
@@ -447,6 +457,7 @@ class KnxAdapter(AdapterBase):
                     cfg.port,
                     cfg.connection_type,
                 )
+            self._report_health_connection(True)
             # Rebuild sniffer on the new xknx instance
             await self._on_bindings_reloaded()
         except Exception as exc:
@@ -454,6 +465,7 @@ class KnxAdapter(AdapterBase):
             await self._publish_status(False, detail, severity="error")
             logger.exception("KNX connect failed")
             self._sync_read_pollers({})
+            self._report_health_connection(False)
 
     async def _reconnect_loop(self) -> None:
         """Background task: reconnect every 30 s when not connected."""
@@ -471,6 +483,36 @@ class KnxAdapter(AdapterBase):
             await asyncio.sleep(ECHO_SUPPRESSION_WINDOW_S)
             self._prune_recent_writes()
             self._prune_local_read_responses()
+
+    # ------------------------------------------------------------------
+    # KNX health diagnostics — issue #1474
+    # ------------------------------------------------------------------
+
+    def _attach_health(self, connection_type: str) -> None:
+        """Hand the new xknx instance to the diagnostics service, which installs its cEMI observer."""
+        service = try_get_knx_health()
+        self._health_diag = service.attach(self, self._xknx, connection_type) if service is not None else None
+
+    def _report_health_connection(self, connected: bool) -> None:
+        service = try_get_knx_health()
+        if service is not None:
+            service.on_connection_state(str(self._instance_id), connected)
+
+    def _detach_health(self) -> None:
+        service = try_get_knx_health()
+        if service is not None:
+            # A deliberate stop is no connection loss: detach without an event.
+            service.detach(str(self._instance_id))
+        self._health_diag = None
+
+    def _is_diagnostic_response(self, telegram: Any, ga: str) -> bool:
+        """True for a GroupValueResponse answering an active check of OBS (#1474).
+
+        Its value is still taken over, but it neither propagates to other
+        bindings nor triggers actions: a check must not start normal logic.
+        """
+        diag = self._health_diag
+        return diag is not None and isinstance(telegram.payload, GroupValueResponse) and diag.is_diagnostic_response(telegram, ga)
 
     # ------------------------------------------------------------------
     # Periodic GroupValueRead — issue #1402
@@ -532,12 +574,40 @@ class KnxAdapter(AdapterBase):
             await asyncio.sleep(interval_s)
 
     async def _send_group_value_read(self, ga: str) -> None:
-        """Queue a GroupValueRead telegram for ``ga`` on the current xknx instance."""
+        """Queue a GroupValueRead telegram for ``ga`` on the current xknx instance.
+
+        While a diagnostic check of ``ga`` runs (#1474) the read waits for it:
+        a KNX response does not say which read it answers, so the two never overlap.
+        """
+        diag = self._health_diag
+        if diag is not None and diag.regular_read_delay(ga) > 0:
+            if ga not in self._deferred_reads:  # one read after the check serves every request
+                self._deferred_reads[ga] = asyncio.ensure_future(self._deferred_group_value_read(ga))
+            return
+        await self._queue_group_value_read(ga)
+
+    async def _queue_group_value_read(self, ga: str) -> None:
         from xknx.telegram import Telegram
         from xknx.telegram.address import GroupAddress
 
         telegram = Telegram(destination_address=GroupAddress(ga), payload=GroupValueRead())
+        if self._health_diag is not None:
+            self._health_diag.regular_read_queued(telegram, ga)
         await self._xknx.telegrams.put(telegram)
+
+    async def _deferred_group_value_read(self, ga: str) -> None:
+        """Send a read of ``ga`` held back by a diagnostic check once that check is over."""
+        try:
+            while (diag := self._health_diag) is not None and (delay := diag.regular_read_delay(ga)) > 0:
+                await asyncio.sleep(min(delay, _DEFERRED_READ_RETRY_S))
+        finally:
+            self._deferred_reads.pop(ga, None)
+        if self._xknx is None or not self._bus_connected():
+            return
+        try:
+            await self._queue_group_value_read(ga)
+        except Exception:
+            logger.exception("KNX deferred read failed for GA %s", ga)
 
     # ------------------------------------------------------------------
     # Tunnel-pool overload detection — issue #466
@@ -603,9 +673,11 @@ class KnxAdapter(AdapterBase):
             return
         if state == XknxConnectionState.DISCONNECTED:
             asyncio.ensure_future(self._record_disconnect())
+            self._report_health_connection(False)
         elif state == XknxConnectionState.CONNECTED:
             asyncio.ensure_future(self._record_reconnect())
             self._restart_read_pollers()
+            self._report_health_connection(True)
         # CONNECTING is a transient state — ignored.
 
     async def disconnect(self) -> None:
@@ -625,6 +697,11 @@ class KnxAdapter(AdapterBase):
                 pass
         self._echo_cleanup_task = None
         await asyncio.gather(*self._sync_read_pollers({}), return_exceptions=True)
+        deferred = list(self._deferred_reads.values())
+        for task in deferred:
+            task.cancel()
+        await asyncio.gather(*deferred, return_exceptions=True)
+        self._detach_health()
         if self._xknx:
             try:
                 await self._xknx.stop()
@@ -913,6 +990,7 @@ class KnxAdapter(AdapterBase):
                 return
 
             raw = _telegram_to_bytes(telegram)
+            origin = self._telegram_origin(telegram, is_outgoing=is_outgoing)
             if not is_outgoing:
                 invalidated_state_owner = self._consume_invalidated_state_confirmation(ga, raw)
                 if invalidated_state_owner is not None:
@@ -934,6 +1012,7 @@ class KnxAdapter(AdapterBase):
                 else set()
             )
             consumed_confirmation_datapoints: set[str] = set()
+            diagnostic_response = not is_outgoing and self._is_diagnostic_response(telegram, ga)
             events: list[DataValueEvent] = []
             for binding, dpt in entries:
                 datapoint_id = str(binding.datapoint_id)
@@ -1042,7 +1121,7 @@ class KnxAdapter(AdapterBase):
                     from obs.core.transformation import apply_value_map
 
                     value = apply_value_map(value, binding.value_map)
-                logger.info("KNX value: GA=%s → dp=%s value=%s", ga, binding.datapoint_id, value)
+                logger.debug("KNX value: GA=%s → dp=%s value=%s", ga, binding.datapoint_id, value)
                 events.append(
                     DataValueEvent(
                         datapoint_id=binding.datapoint_id,
@@ -1050,8 +1129,9 @@ class KnxAdapter(AdapterBase):
                         quality=quality,
                         source_adapter=self.adapter_type,
                         binding_id=binding.id,
-                        suppress_write_propagation=is_outbound_confirmation,
-                        suppress_action_triggers=suppress_action_triggers,
+                        suppress_write_propagation=is_outbound_confirmation or diagnostic_response,
+                        suppress_action_triggers=suppress_action_triggers or diagnostic_response,
+                        origin=origin,
                     ),
                 )
             if is_outgoing:
@@ -1060,6 +1140,24 @@ class KnxAdapter(AdapterBase):
                 await self._bus.publish(event)
         except Exception:
             logger.exception("KNX _on_telegram unhandled exception")
+
+    def _telegram_origin(self, telegram: Any, *, is_outgoing: bool) -> EventOrigin | None:
+        """Concrete origin of a value telegram for the monitor (#1472).
+
+        A telegram OBS sent itself — and one that arrives with OBS's own
+        individual address — is local, so the local PA never shows up as an
+        external sender. Otherwise the sender's PA, normalized here at the
+        adapter boundary; without a valid one the event carries no origin.
+        """
+        if is_outgoing:
+            return EventOrigin(kind=ORIGIN_LOCAL)
+        address = try_normalize_pa(getattr(telegram, "source_address", None))
+        if address is None:
+            return None
+        own_address = try_normalize_pa(getattr(self._xknx, "current_address", None))
+        if address == own_address:
+            return EventOrigin(kind=ORIGIN_LOCAL)
+        return EventOrigin(kind=ORIGIN_KNX_INDIVIDUAL_ADDRESS, address=address)
 
     async def _handle_read_request(self, ga: str) -> None:
         """Respond to a GroupValueRead with the current datapoint value if quality is 'good'."""
@@ -1103,7 +1201,7 @@ class KnxAdapter(AdapterBase):
                 except Exception:
                     self._local_read_responses.pop(id(telegram), None)
                     raise
-                logger.info(
+                logger.debug(
                     "KNX read response: GA=%s dp=%s value=%s raw=%s",
                     ga,
                     binding.datapoint_id,
@@ -1531,7 +1629,7 @@ class KnxAdapter(AdapterBase):
                 self._pending_transmissions.pop(id(telegram), None)
                 self._pending_telegram_refs.pop(id(telegram), None)
                 raise
-            logger.info("KNX write: GA=%s value=%s raw=%s", bc.group_address, value, raw.hex())
+            logger.debug("KNX write: GA=%s value=%s raw=%s", bc.group_address, value, raw.hex())
             return binding.direction == "BOTH"
         except Exception:
             logger.exception("KNX write failed for binding %s", binding.id)
@@ -1594,7 +1692,7 @@ def _build_sniffer(xknx_instance: Any, ga_source_map: dict, adapter: KnxAdapter)
             import asyncio
 
             ga = str(telegram.destination_address)
-            logger.info("KNX sniffer.process: GA=%s", ga)
+            logger.debug("KNX sniffer.process: GA=%s", ga)
             asyncio.ensure_future(adapter._on_telegram(telegram))
             return True
 

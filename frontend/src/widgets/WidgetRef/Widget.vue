@@ -12,6 +12,7 @@ import { getJwt, getSessionToken, visu } from '@/api/client'
 import { createWebSocketClient, useWebSocket } from '@/composables/useWebSocket'
 import { useDatapointsStore } from '@/stores/datapoints'
 import { WidgetRegistry } from '@/widgets/registry'
+import { widgetPathProps } from '@/widgets/widgetPath'
 import type { DataPointValue, WidgetRefInstance } from '@/types'
 
 const props = defineProps<{
@@ -179,5 +180,6 @@ const refReadonly = computed(() => props.readonly || sourcePageReadonly.value)
     :page-id="sourcePageId"
     :session-token="sourceSessionToken"
     :write-context="sourceWriteContext"
+    v-bind="widgetPathProps(sourceWidget!.type, sourceWidget!.id)"
   />
 </template>

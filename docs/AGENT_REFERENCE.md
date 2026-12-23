@@ -374,12 +374,14 @@ Services initialize in this fixed order (reverse-order shutdown):
 6. History plugin
 7. WebSocket Manager
 8. WriteRouter (MQTT `dp/{uuid}/set` → adapters; cross-protocol propagation; re-sends the system
-   DataPoint values to every adapter instance that (re)connects, subscribed before step 9, #1370)
-9. Protocol adapters (`@register` decorator triggers self-registration on import)
-10. Logic Engine
-11. Autobackup Scheduler (`init_autobackup_scheduler` from `obs/api/v1/autobackup.py`)
-12. DB maintenance scheduler (`obs/db/maintenance.py`)
-13. Update check (`init_update_service` from `obs/update/service.py`, issue #1370) — publishes the
+   DataPoint values to every adapter instance that (re)connects, subscribed before step 10, #1370)
+9. KNX health diagnostics (`init_knx_health` from `obs/knx_health/service.py`, #1474) — before the
+   adapters, so every KNX instance installs its cEMI observer when it connects; stopped after them
+10. Protocol adapters (`@register` decorator triggers self-registration on import)
+11. Logic Engine
+12. Autobackup Scheduler (`init_autobackup_scheduler` from `obs/api/v1/autobackup.py`)
+13. DB maintenance scheduler (`obs/db/maintenance.py`)
+14. Update check (`init_update_service` from `obs/update/service.py`, issue #1370) — publishes the
     read-only system DataPoints of `obs/core/system_datapoints.py` (created by the DataPoint
     Registry on every load) and schedules the first GitHub check a random 0–719 minutes later.
     `update_check.enabled: false` in `config.yaml` turns every request to GitHub off; the
@@ -473,7 +475,7 @@ One file per external library. Each test verifies the exact import paths and API
 | `test_holidays_contract.py` | `holidays` | `country_holidays()`, `.items()`, date membership, `subdiv` kwarg |
 | `test_jose_contract.py` | `python-jose` | `jwt.encode/decode` roundtrip, `JWTError`, expiry handling |
 | `test_pydantic_contract.py` | `pydantic` | v2 APIs: `model_dump()`, `model_validate()`, `field_validator(mode=)`, `model_config` |
-| `test_pymodbus_contract.py` | `pymodbus` | Import path `from pymodbus.client import Async*`, all read/write method names, `connected` |
+| `test_pymodbus_contract.py` | `pymodbus` | Import path `from pymodbus.client import Async*`, all read/write method names, `connected`; TLS: `CommParams` TLS fields, MBAP-over-TLS subclass keeps preset `comm_params` and uses `FramerSocket`, `ctx.call_create` |
 | `test_slowapi_contract.py` | `slowapi` | `Limiter`, `_rate_limit_exceeded_handler`, `RateLimitExceeded` |
 | `test_socketio_contract.py` | `python-socketio` | `AsyncClient`, `@sio.event`, `connect/emit/disconnect` as coroutines |
 | `test_xknx_contract.py` | `xknx` | `Telegram`, `GroupAddress`, `DPTArray/DPTBinary`, APCI types |
@@ -564,6 +566,18 @@ Mosquitto is installed as a systemd service alongside OBS. Key paths:
 **First-boot credential setup:** `obs-first-boot.service` is a oneshot unit that runs once before `mosquitto.service` and `obs.service` on the first boot. It generates a 32-character random MQTT password, creates the Mosquitto passwd file for the `obs` service account, and appends all `OBS_MQTT__*` / `OBS_MOSQUITTO__*` / `OBS_SECURITY__*` variables to `/etc/obs.env`. A flag file `/etc/obs-first-boot-done` prevents it from running again on subsequent boots.
 
 OBS reloads Mosquitto after passwd file changes via `OBS_MOSQUITTO__RELOAD_COMMAND=systemctl reload mosquitto`.
+
+#### Logs in the LXC template — issue #1555
+
+The journal is the only log store: `/etc/systemd/journald.conf.d/obs.conf` caps it at
+`SystemMaxUse=200M` and sets `ForwardToSyslog=no`, and the install stage purges `rsyslog` if the
+base system contains it; it would otherwise copy every journal line into a
+`/var/log/syslog` that logrotate only rotates daily. Both the release workflow
+(`.github/workflows/lxc-template.yml`) and `tools/_lxc-inner.sh` carry this block, in their install
+stage rather than the cached base system so a cached build picks it up;
+`tests/unit/test_disk_space.py` checks both copies. In OBS itself, per-value messages (value
+events, telegrams, writes) belong on DEBUG, guarded by `tests/adapters/test_log_volume.py`, and
+`obs/db/disk_space.py` logs an error when less than 100 MiB are free next to the database.
 
 #### owserver (1-Wire) in the LXC template — issue #1040
 

@@ -233,7 +233,10 @@ async function submit() {
       external_write_enabled: form.external_write_enabled,
     })
   } catch (e) {
-    error.value = e.response?.data?.detail ?? e.message ?? t('datapoints.form.saveError')
+    const detail = e.response?.data?.detail
+    error.value = detail?.code === 'mqttAliasReadTopic'
+      ? t('datapoints.form.mqttAliasReadTopic', { alias: detail.alias, topic: detail.topic, datapoint: detail.datapoint_name })
+      : detail ?? e.message ?? t('datapoints.form.saveError')
   } finally {
     saving.value = false
   }

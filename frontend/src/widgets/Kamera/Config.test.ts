@@ -59,7 +59,7 @@ describe('Kamera Config.vue', () => {
   it('shows username/password fields when Basic Auth is selected', async () => {
     const wrapper = mountConfig()
     const selects = wrapper.findAll('select')
-    await selects[1].setValue('basic')
+    await selects[2].setValue('basic')
 
     expect(wrapper.text()).toContain('Username')
     expect(wrapper.text()).toContain('Password')
@@ -69,7 +69,7 @@ describe('Kamera Config.vue', () => {
   it('shows API key fields when API key auth is selected', async () => {
     const wrapper = mountConfig()
     const selects = wrapper.findAll('select')
-    await selects[1].setValue('apikey')
+    await selects[2].setValue('apikey')
 
     expect(wrapper.text()).toContain('Parameter name')
     expect(wrapper.text()).not.toContain('Username')
@@ -78,7 +78,7 @@ describe('Kamera Config.vue', () => {
   it('emits canonical authType after user selects Basic Auth', async () => {
     const wrapper = mountConfig()
     const selects = wrapper.findAll('select')
-    await selects[1].setValue('basic')
+    await selects[2].setValue('basic')
 
     const emitted = wrapper.emitted('update:modelValue')
     expect(emitted).toHaveLength(1)
@@ -117,7 +117,7 @@ describe('Kamera Config.vue', () => {
     expect(wrapper.text()).not.toContain('Refresh interval')
 
     const selects = wrapper.findAll('select')
-    await selects[0].setValue('snapshot')
+    await selects[1].setValue('snapshot')
     expect(wrapper.text()).toContain('Refresh interval')
   })
 
@@ -137,6 +137,68 @@ describe('Kamera Config.vue', () => {
       aspectRatio: '16/9',
       objectFit: 'contain',
       useProxy: false,
+    })
+  })
+
+  describe('HLS through the proxy (#1480)', () => {
+    const hint = '[data-testid="kamera-hls-proxy-hint"]'
+
+    it('warns when HLS is combined with the proxy', () => {
+      const wrapper = mountConfig({ url: 'http://cam/live.m3u8', streamType: 'hls', useProxy: true })
+      expect(wrapper.get(hint).text()).toBe('widgets.kamera.hlsProxyUnsupported')
+    })
+
+    it('does not warn for HLS without proxy', () => {
+      const wrapper = mountConfig({ url: 'http://cam/live.m3u8', streamType: 'hls', useProxy: false })
+      expect(wrapper.find(hint).exists()).toBe(false)
+    })
+
+    it('does not warn for other stream types through the proxy', () => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', streamType: 'mjpeg', useProxy: true })
+      expect(wrapper.find(hint).exists()).toBe(false)
+    })
+  })
+
+  describe('credentials stay on the server (#1504)', () => {
+    const proxyBox = '#cam-proxy'
+    const credentialHint = '[data-testid="kamera-credentials-proxy-hint"]'
+    const hlsCredentialHint = '[data-testid="kamera-hls-credentials-hint"]'
+
+    it.each([
+      ['basic', { authType: 'basic', username: 'admin', password: '[redacted]' }],
+      ['api key', { authType: 'apikey', apiKeyParam: 'token', apiKeyValue: '[redacted]' }],
+    ])('shows the proxy as forced for %s credentials without changing the config', (_name, auth) => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', useProxy: false, ...auth })
+      const box = wrapper.get(proxyBox).element as HTMLInputElement
+
+      expect(box.checked).toBe(true)
+      expect(box.disabled).toBe(true)
+      expect(wrapper.get(credentialHint).text()).toBe('Credential warning')
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    })
+
+    it('leaves the proxy optional without credentials and emits the choice', async () => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', authType: 'basic', username: '', useProxy: false })
+      const box = wrapper.get(proxyBox)
+
+      expect((box.element as HTMLInputElement).disabled).toBe(false)
+      expect(wrapper.find(credentialHint).exists()).toBe(false)
+      await box.setValue(true)
+      const emitted = wrapper.emitted('update:modelValue') ?? []
+      expect((emitted[emitted.length - 1]?.[0] as Record<string, unknown>).useProxy).toBe(true)
+    })
+
+    it('replaces the proxy hint with the credential hint for HLS', () => {
+      const wrapper = mountConfig({
+        url: 'http://cam/live.m3u8', streamType: 'hls', useProxy: true, authType: 'basic', username: 'admin',
+      })
+      expect(wrapper.get(hlsCredentialHint).text()).toBe('widgets.kamera.hlsCredentialsUnsupported')
+      expect(wrapper.find('[data-testid="kamera-hls-proxy-hint"]').exists()).toBe(false)
+    })
+
+    it('shows no HLS credential hint for other stream types', () => {
+      const wrapper = mountConfig({ url: 'http://cam/stream', streamType: 'mjpeg', authType: 'basic', username: 'admin' })
+      expect(wrapper.find(hlsCredentialHint).exists()).toBe(false)
     })
   })
 

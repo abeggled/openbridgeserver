@@ -23,6 +23,7 @@ Typ-Routen (unverändert):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -31,7 +32,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from obs.adapters import registry as adapter_registry
 from obs.adapters.base import AdapterDelegationCapability
@@ -60,7 +61,7 @@ from obs.api.v1.bindings import (
     _validate_adapter_binding,
     system_datapoint_bindable,
 )
-from obs.api.v1.redaction import REDACTED, redact_sensitive_fields
+from obs.api.v1.redaction import REDACTED, redact_sensitive_fields, restore_redacted_fields, secret_field_names
 from obs.db.database import Database, get_db
 
 logger = logging.getLogger(__name__)
@@ -141,8 +142,24 @@ class AdapterConfigOut(BaseModel):
     updated_at: str | None
 
 
+class UnitScanRange(BaseModel):
+    """Unit IDs one request scans. Kept short, so that a client can stop between two requests."""
+
+    first: int = Field(ge=1, le=247)
+    last: int = Field(ge=1, le=247)
+
+    @model_validator(mode="after")
+    def _check_range(self) -> UnitScanRange:
+        if not self.first <= self.last < self.first + 16:
+            raise ValueError("A scan covers 1 to 16 unit IDs in ascending order")
+        return self
+
+
 class TestRequest(BaseModel):
     config: dict
+    # MODBUS_TCP only, read-only requests (#1448); other adapter types ignore both.
+    unit_id: int | None = Field(default=None, ge=1, le=247, description="Unit ID to ask instead of those of the bindings")
+    unit_scan: UnitScanRange | None = Field(default=None, description="Scan these unit IDs instead of testing the connection")
 
 
 class TestResult(BaseModel):
@@ -150,12 +167,61 @@ class TestResult(BaseModel):
     detail: str  # non-localized fallback (issue #779)
     detail_code: str | None = None  # key suffix under adapters.testResult.*
     detail_params: dict = {}
+    # MODBUS_TCP: unit IDs by outcome — answered, gateway (device unreachable), silent, untested.
+    units: dict[str, list[int]] | None = None
 
 
 def _failed_test_result(request: Request | None, result: TestResult) -> TestResult:
     if request is not None:
         set_contract_audit_outcome(request, AuditOutcome.FAILED)
     return result
+
+
+def _connect_failed_result(test_instance: Any) -> TestResult:
+    """TestResult for a test connection that did not connect, read before disconnect().
+
+    An adapter class may list status codes in ``test_failure_status_codes`` that name
+    the cause precisely enough to replace the generic connectFailed (issue #1448).
+    """
+    code = getattr(test_instance, "last_detail_code", None)
+    if code and code in getattr(type(test_instance), "test_failure_status_codes", ()):
+        return TestResult(
+            success=False,
+            detail=test_instance.last_detail,
+            detail_code=code,
+            detail_params=dict(test_instance.last_detail_params),
+        )
+    return TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed")
+
+
+async def _test_connection_result(
+    test_instance: Any, adapter_type: str, body: TestRequest | None = None, bindings: list[tuple[str, dict]] | None = None
+) -> TestResult:
+    """Result of a test connection, read before disconnect().
+
+    ``connected`` alone can be too optimistic: an adapter may define
+    ``verify_test_connection()`` to prove the session, e.g. Modbus over TLS 1.3, where a
+    server rejects the client certificate only after the handshake (issue #1448).
+    """
+    if not test_instance.connected:
+        return _connect_failed_result(test_instance)
+    verify = getattr(test_instance, "verify_test_connection", None)
+    check = None
+    if verify is not None:
+        scan = body.unit_scan if body else None
+        check = await verify(
+            bindings=bindings or [],
+            unit_id=body.unit_id if body else None,
+            unit_scan=(scan.first, scan.last) if scan else None,
+        )
+    if check is None:
+        return TestResult(
+            success=True,
+            detail=f"Verbindung zu {adapter_type} erfolgreich",
+            detail_code="connectOk",
+            detail_params={"type": adapter_type},
+        )
+    return TestResult(success=check.success, detail=check.detail, detail_code=check.code, detail_params=check.params, units=check.units)
 
 
 def _bulk_summary(request: Request | None, *, count: int, payload: Any, error_count: int | None = None) -> None:
@@ -393,20 +459,25 @@ def _preserve_redacted_message_config_secrets(stored_config: dict[str, Any], inc
     return merged
 
 
+def _secret_config_fields(adapter_type: str) -> tuple[str, ...]:
+    """Secret config fields of an adapter type, as its ``config_schema`` marks them (#1400)."""
+    cls = adapter_registry.get_class(adapter_type)
+    return secret_field_names(getattr(cls, "config_schema", None))
+
+
 def _redact_instance_config(adapter_type: str, config: dict[str, Any], *, privileged: bool = False) -> dict[str, Any]:
     if adapter_type == "MESSAGE":
         return _redact_message_config(config)
-    if adapter_type == "HOME_ASSISTANT" and not privileged:
-        # Only admins configure HA instances; a delegated reader never sees the token (#1392).
-        return redact_sensitive_fields(config, ("token",))
-    return config
+    if privileged:
+        # Admins configure instances in the Admin GUI and keep seeing the real values.
+        return config
+    # Delegated readers never see a secret the schema marks with `format: password` (#1392, #1400).
+    return redact_sensitive_fields(config, _secret_config_fields(adapter_type))
 
 
-def _restore_redacted_token(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Keep the stored HA token when a client sends the redacted placeholder back."""
-    if adapter_type == "HOME_ASSISTANT" and incoming.get("token") == REDACTED:
-        return {**incoming, "token": stored.get("token", "")}
-    return incoming
+def _restore_redacted_secrets(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Keep the stored secrets wherever a client sends the redacted placeholder back."""
+    return restore_redacted_fields(stored, incoming, _secret_config_fields(adapter_type))
 
 
 def _instance_out(row: Any, instance: Any | None, *, privileged: bool) -> AdapterInstanceOut:
@@ -670,7 +741,7 @@ async def update_instance(
         enabled_new = body.enabled if body.enabled is not None else bool(row["enabled"])
         config_raw = row["config"]
         if body.config is not None:
-            config_new = _restore_redacted_token(row["adapter_type"], json.loads(config_raw) if config_raw else {}, body.config)
+            config_new = _restore_redacted_secrets(row["adapter_type"], json.loads(config_raw) if config_raw else {}, body.config)
             if row["adapter_type"] == "MESSAGE":
                 stored_config = json.loads(config_raw) if config_raw else {}
                 try:
@@ -703,13 +774,27 @@ async def update_instance(
                 await _validate_message_config_preserves_binding_targets(str(instance_id), config_new, db)
             config_raw = json.dumps(config_new)
 
+        from obs.api.v1.mqtt_alias import conflict_error, find_alias_read_by_instance, instance_change_needs_alias_check
+
         now = datetime.now(UTC).isoformat()
-        await db.execute_and_commit(
-            """UPDATE adapter_instances
-               SET name=?, config=?, enabled=?, updated_at=?
-               WHERE id=?""",
-            (name_new, config_raw, int(enabled_new), now, str(instance_id)),
-        )
+        async with contextlib.AsyncExitStack() as stack:
+            if row["adapter_type"] == "MQTT" and instance_change_needs_alias_check(row["config"], config_raw, bool(row["enabled"]), enabled_new):
+                # A broker change can make an existing reading binding read a
+                # DataPoint's MQTT alias on the broker OBS publishes to (#1556).
+                # Checked and stored under the lock binding create/update check
+                # their alias under, so neither slips in between.
+                from obs.core.registry import get_registry
+
+                await stack.enter_async_context(get_registry().external_write_lock)
+                conflict = await find_alias_read_by_instance(db, str(instance_id), json.loads(config_raw or "{}"))
+                if conflict is not None:
+                    raise conflict_error(conflict)
+            await db.execute_and_commit(
+                """UPDATE adapter_instances
+                   SET name=?, config=?, enabled=?, updated_at=?
+                   WHERE id=?""",
+                (name_new, config_raw, int(enabled_new), now, str(instance_id)),
+            )
 
         # Hot-reload: Instanz neu starten
         from obs.core.event_bus import get_event_bus
@@ -756,6 +841,10 @@ async def delete_instance(
         )
         await db.execute("DELETE FROM adapter_instances WHERE id=?", (str(instance_id),))
     _HA_IMPORT_LOCKS.pop(str(instance_id), None)
+    # Its KNX diagnostics went with the row (ON DELETE CASCADE, #1474); drop the in-memory copy.
+    from obs.knx_health.service import forget_knx_health_instance
+
+    forget_knx_health_instance(str(instance_id))
 
 
 @router.post(
@@ -797,7 +886,7 @@ async def test_instance(
 
     if body and body.config:
         stored = json.loads(row["config"]) if row["config"] else {}
-        config_dict = _restore_redacted_token(row["adapter_type"], stored, body.config)  # bereits dict durch Pydantic
+        config_dict = _restore_redacted_secrets(row["adapter_type"], stored, body.config)  # bereits dict durch Pydantic
     else:
         raw = row["config"] or "{}"
         config_dict = json.loads(raw) if isinstance(raw, str) else raw
@@ -811,6 +900,11 @@ async def test_instance(
             TestResult(success=False, detail=f"Config-Fehler: {exc}", detail_code="configError", detail_params={"error": str(exc)}),
         )
 
+    rows = await db.fetchall(
+        "SELECT direction, config FROM adapter_bindings WHERE adapter_instance_id=? AND enabled=1 ORDER BY created_at", (str(instance_id),)
+    )
+    bindings = [(binding["direction"], json.loads(binding["config"])) for binding in rows]
+
     from obs.core.event_bus import EventBus
 
     dummy_bus = EventBus()
@@ -821,17 +915,14 @@ async def test_instance(
         # started by connect(). Poll briefly so that task gets a chance to run.
         deadline = asyncio.get_event_loop().time() + 5.0
         while not test_instance.connected and asyncio.get_event_loop().time() < deadline:
+            if _connect_failed_result(test_instance).detail_code != "connectFailed":
+                break  # the adapter already reported a definitive cause (e.g. TLS config)
             await asyncio.sleep(0.1)
-        connected = test_instance.connected
-        await test_instance.disconnect()
-        if connected:
-            return TestResult(
-                success=True,
-                detail=f"Verbindung zu {row['adapter_type']} erfolgreich",
-                detail_code="connectOk",
-                detail_params={"type": row["adapter_type"]},
-            )
-        return _failed_test_result(request, TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed"))
+        try:
+            result = await _test_connection_result(test_instance, row["adapter_type"], body, bindings)
+        finally:
+            await test_instance.disconnect()
+        return result if result.success else _failed_test_result(request, result)
     except Exception as exc:
         logger.exception("Verbindungstest für Instanz %s fehlgeschlagen", instance_id)
         return _failed_test_result(request, TestResult(success=False, detail=str(exc)))
@@ -2503,17 +2594,14 @@ async def test_adapter(
         # started by connect(). Poll briefly so that task gets a chance to run.
         deadline = asyncio.get_event_loop().time() + 5.0
         while not test_instance.connected and asyncio.get_event_loop().time() < deadline:
+            if _connect_failed_result(test_instance).detail_code != "connectFailed":
+                break  # the adapter already reported a definitive cause (e.g. TLS config)
             await asyncio.sleep(0.1)
-        connected = test_instance.connected
-        await test_instance.disconnect()
-        if connected:
-            return TestResult(
-                success=True,
-                detail=f"Verbindung zu {adapter_type} erfolgreich",
-                detail_code="connectOk",
-                detail_params={"type": adapter_type},
-            )
-        return _failed_test_result(request, TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed"))
+        try:
+            result = await _test_connection_result(test_instance, adapter_type, body)
+        finally:
+            await test_instance.disconnect()
+        return result if result.success else _failed_test_result(request, result)
     except Exception as exc:
         logger.exception("Verbindungstest für Adapter-Typ %s fehlgeschlagen", adapter_type)
         return _failed_test_result(request, TestResult(success=False, detail=str(exc)))
@@ -2533,13 +2621,10 @@ async def update_adapter_config(
     cls = adapter_registry.get_class(adapter_type)
     if cls is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Adapter '{adapter_type}' nicht registriert")
-    config_new = body.config
-    if adapter_type == "HOME_ASSISTANT":
-        row = await db.fetchone("SELECT config FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
-        config_new = _restore_redacted_token(adapter_type, json.loads(row["config"]) if row is not None and row["config"] else {}, body.config)
+    row = await db.fetchone("SELECT config FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
+    stored_config = json.loads(row["config"]) if row is not None and row["config"] else {}
+    config_new = _restore_redacted_secrets(adapter_type, stored_config, body.config)
     if adapter_type == "MESSAGE":
-        row = await db.fetchone("SELECT * FROM adapter_configs WHERE adapter_type=?", (adapter_type,))
-        stored_config = json.loads(row["config"]) if row is not None and row["config"] else {}
         try:
             config_new = _preserve_redacted_message_config_secrets(stored_config, body.config)
             _reject_unresolved_redacted_message_config(config_new)
@@ -2580,7 +2665,7 @@ async def get_adapter_config(
         return AdapterConfigOut(adapter_type=adapter_type, config={}, enabled=True, updated_at=None)
     return AdapterConfigOut(
         adapter_type=adapter_type,
-        # Readable by every authenticated user: never show the HA token here.
+        # Readable by every authenticated user: never show a schema-marked secret here.
         config=_redact_instance_config(adapter_type, json.loads(row["config"])),
         enabled=bool(row["enabled"]),
         updated_at=row["updated_at"],

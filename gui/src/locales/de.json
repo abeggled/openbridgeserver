@@ -17,7 +17,8 @@
     "logs": "Logs",
     "logic": "Logikmodul",
     "settings": "Einstellungen",
-    "visu": "Visu"
+    "visu": "Visu",
+    "knxDiagnostics": "KNX-Diagnose"
   },
   "sidebar": {
     "productName": "open bridge server",
@@ -34,7 +35,8 @@
     "password": "Passwort",
     "submit": "Anmelden",
     "submitting": "Anmelden …",
-    "logoAlt": "open bridge server"
+    "logoAlt": "open bridge server",
+    "celebrate": "Konfetti zum Geburtstag von open bridge server"
   },
   "setup": {
     "title": "Ersteinrichtung",
@@ -159,7 +161,8 @@
         "time": "Zeit",
         "radiation": "Strahlung",
         "other": "Sonstiges"
-      }
+      },
+      "mqttAliasReadTopic": "Der MQTT-Alias „{alias}“ ist das Topic „{topic}“, das eine MQTT-Verknüpfung des Datenpunkts „{datapoint}“ liest. OBS würde seine eigenen Werte zurücklesen. Bitte einen anderen Alias wählen."
     },
     "delete": {
       "confirm": "Objekt wirklich löschen?",
@@ -430,7 +433,8 @@
         "knxGroupAddressMissing": "Bitte eine Gruppenadresse angeben, zum Beispiel {example}.",
         "knxGroupAddressInvalid": "„{value}“ ist keine gültige {field}. So sieht eine Adresse in diesem Projekt aus: {example}",
         "knxFieldGroupAddress": "Gruppenadresse",
-        "knxFieldStateGroupAddress": "Rückmelde-Gruppenadresse"
+        "knxFieldStateGroupAddress": "Rückmelde-Gruppenadresse",
+        "mqttAliasReadTopic": "Das Topic „{topic}“ liest den MQTT-Alias „{alias}“ des Datenpunkts „{datapoint}“. OBS würde seine eigenen Werte zurücklesen. Bitte ein anderes Topic wählen oder den Alias entfernen."
       },
       "knxSection": "KNX-Verknüpfung",
       "dptLabel": "DPT *",
@@ -474,6 +478,15 @@
       "modbusHoldingRegister": "Holding Register",
       "modbusInputRegister": "Input Register",
       "modbusDiscreteInput": "Discrete Input",
+      "modbusTextGroup": "Text",
+      "modbusFormatString": "Text (ASCII)",
+      "modbusStringCountHint": "Anzahl Register des Textblocks, 1 bis {n}. Jedes Register enthält 2 Zeichen.",
+      "modbusStringHint": "Der Text wird in einer Anfrage ab der Startadresse gelesen. Er endet am ersten NUL-Byte; Leerzeichen bleiben erhalten. Zeichen außerhalb von druckbarem ASCII ergeben einen Lesefehler.",
+      "modbusStringByteOrderHint": "Big Endian: das höherwertige Byte eines Registers ist das erste Zeichen.",
+      "modbusStringAscending": "Aufsteigende Adressen",
+      "modbusStringDescending": "Absteigende Adressen",
+      "modbusStringWordOrderHint": "Reihenfolge, in der die Register zum Text zusammengesetzt werden.",
+      "modbusStringReadOnlyHint": "Textregister werden nur gelesen.",
       "bigEndian": "Big Endian",
       "littleEndian": "Little Endian",
       "samplePayloadLabel": "Sample Payload",
@@ -912,11 +925,35 @@
         },
         "port": {
           "title": "Port",
-          "description": "Modbus-TCP-Port (Standard: 502)"
+          "description": "Modbus-TCP-Port (Standard: 502, mit TLS: 802)"
         },
         "timeout": {
           "title": "Timeout (s)",
           "description": "Anfrage-Timeout in Sekunden"
+        },
+        "tls": {
+          "title": "TLS verwenden",
+          "description": "Verschlüsselte Verbindung nach Modbus/TCP Security (MBAP-Framing innerhalb von TLS, Standard-Port 802). Schlägt TLS fehl, wird nicht auf unverschlüsseltes Modbus TCP zurückgefallen."
+        },
+        "tls_verify": {
+          "title": "Serverzertifikat prüfen",
+          "description": "Prüft Zertifikatskette, Gültigkeit und Hostname des Servers. Nur für Testumgebungen oder Geräte mit selbstsigniertem Zertifikat deaktivieren."
+        },
+        "tls_ca_file": {
+          "title": "CA-Datei (PEM)",
+          "description": "Pfad zu einer eigenen CA auf dem OBS-Host bzw. im Container, z. B. /data/certs/ca.pem. Ist sie gesetzt, wird nur dieser CA vertraut; leer = Zertifikatsspeicher des Systems."
+        },
+        "tls_client_cert_file": {
+          "title": "Clientzertifikat (PEM)",
+          "description": "Optional: Pfad zum Clientzertifikat für gegenseitige Authentifizierung (mTLS). Wird auch bei deaktivierter Serverprüfung verwendet."
+        },
+        "tls_client_key_file": {
+          "title": "Privater Schlüssel (PEM)",
+          "description": "Pfad zum privaten Schlüssel des Clientzertifikats. Leer, wenn der Schlüssel in der Zertifikatsdatei enthalten ist."
+        },
+        "tls_client_key_password": {
+          "title": "Passwort des privaten Schlüssels",
+          "description": "Nur für verschlüsselte Schlüsseldateien."
         }
       },
       "SNMP": {
@@ -1293,6 +1330,40 @@
         "autoreset_delay_ms": {
           "title": "Reset-Verzögerung (ms)"
         }
+      },
+      "GO2RTC": {
+        "server_type": {
+          "title": "Server-Typ",
+          "description": "go2rtc: eigenständige go2rtc-Instanz, jeder Stream ist eine eigene Auswahl. frigate: Frigate-NVR, das Widget bietet die Kameras mit Haupt- und Substream an."
+        },
+        "host": {
+          "title": "Host",
+          "description": "Hostname oder IP-Adresse des go2rtc- bzw. Frigate-Servers"
+        },
+        "port": {
+          "title": "Port",
+          "description": "Leer = Standard des Server-Typs: go2rtc 1984, Frigate 5000 (interne API ohne Anmeldung). Frigate mit Anmeldung: 8971, meist mit SSL/TLS."
+        },
+        "ssl": {
+          "title": "SSL/TLS verwenden",
+          "description": "Verbindung über HTTPS/WSS statt HTTP/WS"
+        },
+        "verify_tls": {
+          "title": "Zertifikat prüfen",
+          "description": "Bei selbst signierten Zertifikaten ausschalten"
+        },
+        "username": {
+          "title": "Benutzername",
+          "description": "Optional. go2rtc: api.username aus der go2rtc-Konfiguration. Frigate: Benutzer für die Anmeldung auf Port 8971."
+        },
+        "password": {
+          "title": "Passwort",
+          "description": "Passwort zum Benutzernamen"
+        },
+        "mse_mode": {
+          "title": "MSE-Übertragung",
+          "description": "direct: der Browser holt den MSE-Stream selbst (keine Last auf OBS, nur ohne Anmeldung und ohne HTTPS-Visu). proxy: OBS reicht den Stream durch (für Fernzugriff, HTTPS-Visu oder mit Anmeldung). WebRTC-Medien laufen immer direkt."
+        }
       }
     },
     "statusDetail": {
@@ -1336,14 +1407,29 @@
       "webhookPrefixConflict": "Pfad-Präfix {prefix} überschneidet sich mit dem Präfix einer anderen Instanz",
       "webhookDuplicateSlug": "Doppelte Slugs ignoriert: {slugs}",
       "webhookInvalidConfig": "Ungültige Instanz-Konfiguration",
-      "haActionFailed": "Home Assistant hat {action} abgelehnt"
+      "haActionFailed": "Home Assistant hat {action} abgelehnt",
+      "modbusTlsConfigError": "TLS-Konfiguration ungültig: {error}",
+      "modbusTlsCertificateRejected": "TLS-Zertifikat von {host}:{port} abgelehnt: {reason}",
+      "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}",
+      "streamSourceNoHost": "Kein Host konfiguriert",
+      "streamSourceConnected": "Verbunden",
+      "streamSourceDisconnected": "Getrennt",
+      "streamSourceUnreachable": "Nicht erreichbar: {error}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter-Typ '{type}' nicht registriert",
       "configError": "Konfigurationsfehler: {error}",
       "configValidationError": "Konfigurations-Validierungsfehler: {error}",
       "connectOk": "Verbindung zu {type} erfolgreich",
-      "connectFailed": "Verbindungsversuch fehlgeschlagen"
+      "connectFailed": "Verbindungsversuch fehlgeschlagen",
+      "modbusTlsConfigError": "TLS-Konfiguration ungültig: {error}",
+      "modbusTlsCertificateRejected": "TLS-Zertifikat von {host}:{port} abgelehnt: {reason}",
+      "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}",
+      "modbusTlsNoResponse": "TLS-Verbindung zu {host}:{port} aufgebaut, aber keine Modbus-Antwort: {reason}. Verlangt der Server ein Clientzertifikat, Zertifikat, Schlüssel und CA prüfen.",
+      "modbusConnectionClosed": "{host}:{port} hat die Verbindung ohne Modbus-Antwort geschlossen: {reason}",
+      "modbusGatewayOnly": "Das Gateway {host}:{port} antwortet, erreicht aber das Zielgerät nicht.",
+      "modbusUnitsSilent": "Verbindung zu {host}:{port} steht, aber keine abgefragte Unit-ID antwortet. Unit-ID prüfen oder suchen.",
+      "modbusUnitScanDone": "Suche nach Unit-IDs an {host}:{port} abgeschlossen."
     },
     "allowlist": {
       "bindingLabel": "Erlaubte Netze (CIDR)",
@@ -1529,6 +1615,32 @@
       "nameLabel": "Objektname",
       "resetName": "Vorschlag wiederherstellen: {name}",
       "nameHint": "Namen neuer Objekte lassen sich hier vor dem Import ändern."
+    },
+    "modbusTcp": {
+      "tlsVerifyDisabledHint": "Die Verbindung ist verschlüsselt, die Identität des Servers wird jedoch nicht geprüft.",
+      "unitIdLabel": "Unit-ID für den Test",
+      "unitIdHintTls": "Leer: Der Test fragt die Unit-IDs der aktiven Verknüpfungen ab.",
+      "unitIdHintPlain": "Leer: Ohne TLS prüft der Test nur den Verbindungsaufbau.",
+      "scanHint": "Die Suche liest die Unit-IDs 1–247 nacheinander, schreibt nichts und dauert bis zu etwa zwei Minuten.",
+      "scanStart": "Unit-ID suchen",
+      "scanCancel": "Suche abbrechen",
+      "scanFound": "Gefundene Unit-IDs:",
+      "scanUse": "Unit-ID {unit} für den Test übernehmen",
+      "scanNothingFound": "Keine Unit-ID gefunden.",
+      "scanGateway": "Für {n} Unit-IDs meldet das Gateway, dass das Zielgerät nicht erreichbar ist.",
+      "scanUntested": "{n} Unit-IDs wurden nicht geprüft.",
+      "scanState": {
+        "running": "Suche läuft: {scanned} von {total} Unit-IDs geprüft",
+        "done": "Suche beendet: {scanned} Unit-IDs geprüft",
+        "cancelled": "Suche abgebrochen: {scanned} von {total} Unit-IDs geprüft",
+        "failed": "Suche fehlgeschlagen: {scanned} von {total} Unit-IDs geprüft"
+      },
+      "units": {
+        "answered": "Antwort von Unit-ID: {units}",
+        "gateway": "Gateway antwortet, Zielgerät nicht erreichbar, Unit-ID: {units}",
+        "silent": "Keine Antwort von Unit-ID: {units}",
+        "untested": "Nicht geprüft, Unit-ID: {units}"
+      }
     }
   },
   "history": {
@@ -1584,7 +1696,8 @@
     "colValue": "Wert",
     "colPrevValue": "Vorheriger Wert",
     "colQuality": "Qualität",
-    "colAdapter": "Adapter",
+    "colSource": "Quelle",
+    "sourceLocal": "lokal",
     "configureTitle": "Monitor konfigurieren",
     "storageMemory": "memory (RAM, kein Neustart-Persistenz)",
     "storageDisk": "disk (SQLite, persistent)",
@@ -1700,6 +1813,11 @@
       "expandingDeviceShort": "Lädt",
       "tagsLabel": "Tags",
       "adapterLabel": "Adapter",
+      "sourcesLabel": "Quelle (Adresse/ID)",
+      "sourcesPlaceholder": "z. B. 1.1.42 oder sensor.wohnzimmer",
+      "sourcesHint": "Filtert nach der konkreten Quelle eines Eintrags, z. B. der PA des sendenden KNX-Geräts, einer Entity-ID oder einem Topic. Eine Adresse pro Feld; sie wird so verglichen, wie sie eingegeben ist, auch mit Komma oder Leerzeichen.",
+      "addSource": "+ Quelle",
+      "removeSource": "Quelle entfernen",
       "fulltextLabel": "Volltextsuche (q)",
       "fulltextPlaceholder": "z. B. Temperatur",
       "valueFilterTitle": "Wertfilter",
@@ -1819,6 +1937,12 @@
     "segmentRatioHint": "Damit die Aufbewahrung segmentgenau greifen kann, muss jedes gesetzte Retention-Limit (Größe, Zeilen, Alter) mindestens das Dreifache der zugehörigen Segment-Schwelle betragen.",
     "segmentRatioError": "Die Segmentierung ist zu grob für die gewählte Aufbewahrung: Jedes gesetzte Retention-Limit (Größe, Zeilen, Alter) muss mindestens das Dreifache der zugehörigen Segment-Schwelle betragen.",
     "validationSegmentMaxAge": "Das Segment-Alter muss mindestens 5 Minuten betragen.",
+    "batchWindow": "Sammelfenster beim Schreiben (Sekunden)",
+    "batchWindowHint": "Der Monitor sammelt Ereignisse und schreibt sie als einen Block: nach dieser Zeit oder sobald die Blockgröße erreicht ist. Das schont den Datenträger. Bei einem Absturz oder Stromausfall gehen höchstens die gesammelten Ereignisse verloren. 0 schreibt jedes Ereignis sofort.",
+    "validationBatchWindow": "Das Sammelfenster muss zwischen 0 und 60 Sekunden liegen.",
+    "batchMaxEvents": "Blockgröße beim Schreiben (Ereignisse)",
+    "batchMaxEventsHint": "Sind so viele Ereignisse gesammelt, schreibt der Monitor sofort, auch vor Ablauf des Sammelfensters.",
+    "validationBatchMaxEvents": "Die Blockgröße muss zwischen 1 und 1000 Ereignissen liegen.",
     "validationSegmentMaxBytes": "Die Segmentgröße muss größer als 0 sein.",
     "validationSegmentMaxRows": "Die Segment-Zeilenzahl muss größer als 0 sein.",
     "segmentsButton": "Segmente",
@@ -4128,5 +4252,271 @@
     },
     "statusLoadError": "Der Update-Status konnte nicht geladen werden.",
     "retry": "Erneut versuchen"
+  },
+  "knxHealth": {
+    "unknownSourcesHint": "{count} physikalische Adressen senden auf dem Bus, sind aber nicht im importierten Projekt.",
+    "openDiagnostics": "KNX-Diagnose öffnen",
+    "table": {
+      "state": "Zustand",
+      "lastSeen": "Letzte Aktivität"
+    },
+    "passive": {
+      "unknown": "Nicht beobachtet",
+      "seen": "Gesehen",
+      "stale": "Länger still"
+    },
+    "active": {
+      "unknown": "Ungeprüft",
+      "reachable": "Erreichbar",
+      "suspect": "Verdächtig",
+      "unreachable": "Nicht erreichbar",
+      "blocked": "Prüfung blockiert",
+      "unsupported": "Prüfung nicht möglich"
+    },
+    "gaState": {
+      "unknown": "Ungeprüft",
+      "reachable": "Liefert Werte",
+      "suspect": "Verdächtig",
+      "unreachable": "Liefert keine Werte",
+      "blocked": "Prüfung blockiert",
+      "unsupported": "Prüfung nicht möglich"
+    },
+    "method": {
+      "none": "Keine Überwachung",
+      "pa_check": "Physikalische Adresse prüfen",
+      "ga_read": "Aktiv lesen (GroupValueRead)",
+      "ga_passive": "Passiv überwachen"
+    },
+    "cause": {
+      "ok": "Antwort erhalten.",
+      "noResponse": "Keine Antwort innerhalb von {timeout_s} s.",
+      "addressConflict": "{responses} Antworten auf dieselbe Adresse — möglicher Adresskonflikt.",
+      "invalidAddress": "Ungültige physikalische Adresse.",
+      "busy": "Eine andere Prüfung dieser Adresse läuft gerade.",
+      "sendFailed": "Telegramm konnte nicht gesendet werden: {error}",
+      "unexpectedResponder": "Antwort nur von anderen Geräten ({responders}) — nicht vom erwarteten Absender.",
+      "dataSecure": "Data-Secure-Telegramme auf der Adresse — Antwort nicht auswertbar.",
+      "notSeenInWindow": "Kein passendes Telegramm auf der Gruppenadresse innerhalb von {window_s} s.",
+      "maintenance": "Wartungsmodus aktiv — keine Prüfung.",
+      "adapterDisconnected": "KNX-Verbindung getrennt — keine Prüfung.",
+      "rateLimited": "Rate-Limit — bitte in {retry_after_s} s erneut versuchen.",
+      "noInstance": "Keine eindeutige KNX-Adapterinstanz — bitte in der Überwachung wählen.",
+      "internalError": "Interner Fehler bei der Prüfung: {error}",
+      "requestFailed": "Die Prüfung konnte nicht angefordert werden.",
+      "windowNotElapsed": "Noch kein ganzes Fenster beobachtet — Befund in {remaining_s} s möglich."
+    },
+    "events": {
+      "device_state_changed": "Prüfzustand: {current}",
+      "device_unreachable": "Gerät nicht erreichbar ({failures} Fehlschläge in Folge)",
+      "device_recovered": "Gerät wieder erreichbar",
+      "address_conflict": "Möglicher Adresskonflikt ({responses} Antworten)",
+      "ga_state_changed": "Prüfzustand der Gruppenadresse: {current}",
+      "ga_unreachable": "Gruppenadresse liefert keine Werte ({failures} Fehlschläge in Folge)",
+      "ga_recovered": "Gruppenadresse liefert wieder Werte",
+      "bus_repeat_ratio_high": "Wiederholungsquote über Schwelle ({percent} %)",
+      "bus_repeat_ratio_normal": "Wiederholungsquote wieder normal ({percent} %)",
+      "bus_confirmation_errors_high": "Gehäufte Bestätigungsfehler ({errors} Fehler, {timeouts} Timeouts)",
+      "bus_confirmation_errors_normal": "Bestätigungsfehler wieder normal",
+      "connection_lost": "KNX-Verbindung verloren",
+      "connection_restored": "KNX-Verbindung wiederhergestellt",
+      "maintenance_on": "Wartungsmodus eingeschaltet",
+      "maintenance_off": "Wartungsmodus ausgeschaltet"
+    },
+    "availability": {
+      "available": "Verfügbar",
+      "limited": "Eingeschränkt",
+      "interface_dependent": "Interface-abhängig",
+      "not_exposed": "Von xknx nicht bereitgestellt",
+      "unavailable": "Nicht verfügbar"
+    },
+    "capability": {
+      "frames": "Beobachtete Frames",
+      "repeat_flag": "Wiederholungs-Bit",
+      "hop_count": "Hop Count",
+      "priority": "Priorität",
+      "confirmations": "Bestätigungen (L_Data.con)",
+      "confirmation_timeouts": "Bestätigungs-Timeouts",
+      "parse_errors": "cEMI-Parse-Fehler",
+      "secure_undecodable": "Nicht entschlüsselbare Data-Secure-Telegramme",
+      "connection_losses": "Verbindungsabbrüche",
+      "tunnel_sequence_errors": "Tunnel-Sequenzfehler",
+      "pa_check": "Aktive PA-Prüfung",
+      "ga_read": "Aktives GA-Lesen",
+      "busmonitor": "Busmonitor-Modus",
+      "collisions": "Kollisionen",
+      "bit_errors": "Bitfehler",
+      "bus_voltage": "Busspannung",
+      "bus_load_percent": "Buslast in %"
+    },
+    "depth": {
+      "telegram": "Telegrammebene",
+      "cemi": "cEMI-Ebene",
+      "busmonitor": "Busmonitor"
+    },
+    "panel": {
+      "title": "Gerätegesundheit",
+      "passive": "Passiv",
+      "lastSeen": "Zuletzt gesehen",
+      "lastTelegram": "Letztes Telegramm",
+      "secure": "Secure",
+      "repeated": "Wiederholt",
+      "instance": "Adapterinstanz",
+      "staleHint": "„Länger still“ heißt nur: seit über {hours} h nichts beobachtet. Ereignisgesteuerte Geräte dürfen lange still sein — das ist kein Ausfallnachweis.",
+      "active": "Aktive Prüfung",
+      "alarm": "Alarm",
+      "method": "Methode",
+      "lastChecked": "Letzte Prüfung",
+      "lastSuccess": "Letzter Erfolg",
+      "responseTime": "Antwortzeit",
+      "ms": "{ms} ms",
+      "series": "Serie",
+      "seriesValue": "{ok} Erfolge / {fail} Fehler in Folge",
+      "cause": "Ursache",
+      "nextCheck": "Nächste Prüfung",
+      "checking": "Prüfe …",
+      "checkNow": "Jetzt prüfen",
+      "events": "Letzte Diagnoseereignisse",
+      "noEvents": "Keine Diagnoseereignisse.",
+      "unavailable": "Gerätegesundheit ist nicht verfügbar.",
+      "gaHint": "Gruppenadressen werden beim KNX-Binding eines Datenpunkts überwacht, nicht hier: auf eine Gruppenadresse kann jedes Gerät antworten."
+    },
+    "form": {
+      "title": "Überwachung",
+      "enabled": "Überwachung eingeschaltet",
+      "enabledDevice": "Physikalische Adresse regelmäßig prüfen",
+      "method": "Methode",
+      "passiveWindow": "Erwartungsfenster (s)",
+      "passiveWindowHint": "Spätestens nach dieser Zeit muss ein Telegramm kommen. Ein Telegramm meldet sofort „Liefert Werte“; ausgewertet wird einmal pro Fenster.",
+      "expectedSource": "Erwarteter Absender (optional)",
+      "expectedSourceHint": "Leer lassen: Jedes Gerät, das antwortet oder sendet, zählt.",
+      "expectedSourcePlaceholder": "beliebiges Gerät, z. B. 1.1.5",
+      "interval": "Intervall (s)",
+      "timeout": "Timeout (s)",
+      "failThreshold": "Alarm nach Fehlschlägen",
+      "recoverThreshold": "Entwarnung nach Erfolgen",
+      "staleAfter": "„Länger still“ nach (s)",
+      "staleAfterDefault": "Standard der Adapterinstanz",
+      "instance": "Adapterinstanz",
+      "instanceAuto": "Automatisch",
+      "busLoadHint": "Jede PA-Prüfung sendet ein Telegramm; die passive Beobachtung belastet den Bus nicht.",
+      "saveError": "Überwachung konnte nicht gespeichert werden.",
+      "remove": "Überwachung entfernen"
+    },
+    "trend": {
+      "logical": "Logische Telegramme",
+      "repeated": "Wiederholte Frames",
+      "unit": "Frames pro Minute",
+      "empty": "Noch keine Daten.",
+      "aria": "Frames pro Minute, logisch und wiederholt",
+      "own": "OBS-eigene Frames",
+      "table": "Als Tabelle",
+      "minute": "Minute",
+      "errors": "Fehler"
+    },
+    "view": {
+      "title": "KNX-Diagnose",
+      "subtitle": "Busgesundheit, Diagnosetiefe und Ereignisse je KNX-Adapterinstanz.",
+      "noInstances": "Keine KNX-Adapterinstanz vorhanden.",
+      "capabilities": "Diagnosetiefe",
+      "depth": "Diagnosetiefe",
+      "connectionType": "Verbindung",
+      "connected": "Verbunden",
+      "disconnected": "Getrennt",
+      "notRunning": "Nicht gestartet",
+      "startupGate": "Anlaufwartezeit: aktive Prüfungen ab {time}.",
+      "repeatImplausible": "Jeder Frame trägt das Wiederholungs-Bit — das Interface reicht vermutlich die Anfrage-Semantik weiter. Wiederholungen sind hier nicht belastbar.",
+      "notLabVerified": "Aus dem xknx-Quellcode abgeleitet, noch nicht im Labor verifiziert.",
+      "evidence": "Seit Start beobachtet: {frames} Frames, davon {repeated} wiederholt, {confirmations} Bestätigungen.",
+      "rates": "Raten",
+      "alarmRepeat": "Wiederholungsquote hoch",
+      "alarmConfirmation": "Bestätigungsfehler gehäuft",
+      "window1m": "1 min",
+      "window5m": "5 min",
+      "notAvailable": "n. v.",
+      "noBusLoad": "Angezeigt werden beobachtete Frames/s — keine elektrisch gemessene Buslast.",
+      "hopCounts": "Hop Count",
+      "priorities": "Priorität",
+      "trend": "Verlauf",
+      "range1h": "1 Stunde",
+      "range6h": "6 Stunden",
+      "range24h": "24 Stunden",
+      "talkers": "Top-Talker (5 min)",
+      "senderNotCause": "Die Quelladresse zeigt, wer einen Frame gesendet hat — nicht zwingend, wer die Wiederholung verursacht.",
+      "unknownSources": "Unbekannte Adressen",
+      "noUnknownSources": "Alle beobachteten Adressen sind im Projekt.",
+      "events": "Diagnoseereignisse",
+      "settings": "Einstellungen der Adapterinstanz",
+      "loadError": "KNX-Diagnose konnte nicht geladen werden."
+    },
+    "rate": {
+      "framesPerS": "Beobachtete Frames/s",
+      "logicalPerS": "Logische Telegramme/s",
+      "frames": "Beobachtete Frames",
+      "repeated": "Wiederholte Frames",
+      "repeatRatio": "Wiederholungsquote",
+      "framesOut": "OBS-eigene Frames",
+      "diagnosticOut": "davon Prüftelegramme",
+      "confirmationErrors": "Bestätigungsfehler",
+      "confirmationTimeouts": "Bestätigungs-Timeouts",
+      "parseErrors": "Parse-/Unsupported-Fehler",
+      "secureUndecodable": "Nicht entschlüsselbar (Data Secure)",
+      "connectionLosses": "Verbindungsabbrüche"
+    },
+    "talkers": {
+      "frames": "Quellen nach Frames",
+      "repeatedSources": "Quellen nach Wiederholungen",
+      "repeatedPairs": "Quelle → Ziel nach Wiederholungen",
+      "none": "Keine Daten."
+    },
+    "settings": {
+      "maintenance": "Wartungsmodus (keine aktiven Prüfungen)",
+      "max_checks_per_minute": "Max. aktive Prüfungen pro Minute",
+      "startup_delay_s": "Anlaufwartezeit (s)",
+      "passive_stale_after_s": "„Länger still“ nach (s)",
+      "repeat_ratio_threshold": "Schwelle Wiederholungsquote (0–1)",
+      "repeat_min_frames": "Mindestanzahl Frames für die Quote",
+      "confirmation_error_threshold": "Schwelle Bestätigungsfehler (5 min)",
+      "saveError": "Einstellungen konnten nicht gespeichert werden."
+    },
+    "ga": {
+      "title": "Überwachte Gruppenadressen",
+      "notMonitored": "Nicht überwacht",
+      "paused": "pausiert",
+      "monitor": "Überwachen …",
+      "edit": "Überwachung bearbeiten",
+      "lastChecked": "Geprüft {time}",
+      "lastSeen": "Letztes Telegramm {time} von {source}",
+      "none": "Keine Gruppenadresse überwacht. Die Überwachung wird beim KNX-Binding eines Datenpunkts eingerichtet.",
+      "address": "Gruppenadresse",
+      "datapoints": "Datenpunkte",
+      "method": "Methode",
+      "state": "Zustand",
+      "busLoadHint": "Aktives Lesen sendet ein Telegramm; ein Gerät mit gesetztem Lese-Flag antwortet. Die passive Überwachung belastet den Bus nicht."
+    }
+  },
+  "occasions": {
+    "birthday": "Heute wird open bridge server {n} Jahr alt! | Heute wird open bridge server {n} Jahre alt!",
+    "newYear": "Frohes neues Jahr!",
+    "lunarNewYear": "Frohes chinesisches Neujahr!",
+    "eidAlFitr": "Eid Mubarak – frohes Fest des Fastenbrechens!",
+    "passover": "Chag Pessach Sameach – frohes Pessachfest!",
+    "easter": "Frohe Ostern!",
+    "vesak": "Frohes Vesakfest!",
+    "eidAlAdha": "Eid Mubarak – frohes Opferfest!",
+    "roshHashanah": "Schana Tova – frohes Rosch ha-Schana!",
+    "diwali": "Frohes Diwali!",
+    "christmas": "Frohe Weihnachten!"
+  },
+  "occasionLinks": {
+    "newYear": "https://de.wikipedia.org/wiki/Neujahr",
+    "lunarNewYear": "https://de.wikipedia.org/wiki/Chinesisches_Neujahrsfest",
+    "eidAlFitr": "https://de.wikipedia.org/wiki/Fest_des_Fastenbrechens",
+    "passover": "https://de.wikipedia.org/wiki/Pessach",
+    "easter": "https://de.wikipedia.org/wiki/Ostern",
+    "vesak": "https://de.wikipedia.org/wiki/Vesakh",
+    "eidAlAdha": "https://de.wikipedia.org/wiki/Opferfest",
+    "roshHashanah": "https://de.wikipedia.org/wiki/Rosch_ha-Schana",
+    "diwali": "https://de.wikipedia.org/wiki/Diwali",
+    "christmas": "https://de.wikipedia.org/wiki/Weihnachten"
   }
 }

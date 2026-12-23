@@ -60,7 +60,7 @@ from obs.adapters.homeassistant.profiles import (
 )
 from obs.adapters.homeassistant.ws_client import HaAuthError, HaCommandError, HaConnection
 from obs.adapters.registry import register
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_HA_ENTITY, DataValueEvent, EventOrigin
 from obs.core.transformation import apply_value_map
 
 logger = logging.getLogger(__name__)
@@ -520,13 +520,13 @@ class HomeAssistantAdapter(AdapterBase):
     async def _publish_entity(self, entity_id: str) -> None:
         for binding in list(self._entity_map.get(entity_id, [])):
             # Read per binding: a newer state may arrive while an earlier publish awaits.
-            await self._publish_binding(binding, self._entity_cache.get(entity_id))
+            await self._publish_binding(binding, self._entity_cache.get(entity_id), entity_id)
 
     async def _mark_connection_lost(self) -> None:
         self._entity_cache.clear()
-        for bindings in list(self._entity_map.values()):
+        for entity_id, bindings in list(self._entity_map.items()):
             for binding in list(bindings):
-                await self._publish_binding(binding, None)
+                await self._publish_binding(binding, None, entity_id)
 
     def _last_known(self, binding: Any) -> Any:
         """The DataPoint's current value (other bindings may have changed it since HA did).
@@ -541,7 +541,7 @@ class HomeAssistantAdapter(AdapterBase):
             state = None
         return state.value if state is not None else self._last_good.get(binding.id)
 
-    async def _publish_binding(self, binding: Any, state_obj: dict[str, Any] | None) -> None:
+    async def _publish_binding(self, binding: Any, state_obj: dict[str, Any] | None, entity_id: str) -> None:
         mapping = self._mappings.get(binding.id)
         if mapping is None:
             return  # removed by a concurrent reload
@@ -587,6 +587,7 @@ class HomeAssistantAdapter(AdapterBase):
                 binding_id=binding.id,
                 suppress_write_propagation=in_sync,
                 suppress_action_triggers=in_sync,
+                origin=EventOrigin(kind=ORIGIN_HA_ENTITY, address=entity_id),
             ),
         )
 
@@ -736,7 +737,7 @@ class HomeAssistantAdapter(AdapterBase):
         except NoActionForValueError as exc:
             raise HaActionError(f"{bc.entity_id}: {exc}") from exc
         if call is None:
-            logger.info("HA adapter: no action configured for value %r of binding %s", logical_value, binding.id)
+            logger.debug("HA adapter: no action configured for value %r of binding %s", logical_value, binding.id)
             return
         action = f"{call.domain}.{call.service}"
         try:
@@ -748,7 +749,7 @@ class HomeAssistantAdapter(AdapterBase):
             await self._report_action_failure(action)
             message = _ha_error_message(resp)
             raise HaActionError(f"{action} for {bc.entity_id} failed: HTTP {resp.status_code} {message}".rstrip())
-        logger.info("HA adapter write: %s entity=%s value=%r", action, bc.entity_id, value)
+        logger.debug("HA adapter write: %s entity=%s value=%r", action, bc.entity_id, value)
         # Clear only our own warning: never a status another component set meanwhile.
         if self._connected and self.last_detail_code == "haActionFailed":
             await self._publish_connected()

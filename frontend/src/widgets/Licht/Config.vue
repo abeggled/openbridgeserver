@@ -25,12 +25,14 @@ const cfg = reactive({
   dp_b_status:      (props.modelValue.dp_b_status      as string) ?? '',
   dp_w:             (props.modelValue.dp_w             as string) ?? '',
   dp_w_status:      (props.modelValue.dp_w_status      as string) ?? '',
+  color_switch_mode: (props.modelValue.color_switch_mode as string) ?? 'switch',
 })
 
 const hasDim   = computed(() => ['dimm', 'tw', 'rgb', 'rgbw'].includes(cfg.mode))
 const hasTw    = computed(() => cfg.mode === 'tw')
 const hasColor = computed(() => ['rgb', 'rgbw'].includes(cfg.mode))
 const hasWhite = computed(() => cfg.mode === 'rgbw')
+const channelSwitching = computed(() => hasColor.value && cfg.color_switch_mode === 'channels')
 
 watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
 </script>
@@ -75,12 +77,29 @@ watch(cfg, () => emit('update:modelValue', { ...cfg }), { deep: true })
     <!-- Schalten -->
     <p class="text-xs font-medium text-gray-600 dark:text-gray-400">{{ $t('widgets.licht.switch') }}</p>
 
+    <!-- RGB/RGBW: Ein/Aus über Schaltobjekt oder über die Farbkanäle (#1373) -->
+    <div v-if="hasColor">
+      <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">{{ $t('widgets.licht.switchMode') }}</label>
+      <select
+        v-model="cfg.color_switch_mode"
+        data-testid="licht-switch-mode"
+        class="w-full bg-gray-50 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded px-2 py-1.5 text-sm text-gray-900 dark:text-gray-100 focus:outline-none focus:border-blue-500"
+      >
+        <option value="switch">{{ $t('widgets.licht.switchModeSwitch') }}</option>
+        <option value="channels">{{ $t('widgets.licht.switchModeChannels') }}</option>
+      </select>
+      <p v-if="channelSwitching" data-testid="licht-switch-mode-hint" class="mt-1 text-xs text-gray-400 dark:text-gray-500">
+        {{ $t('widgets.licht.switchModeChannelsHint') }}
+      </p>
+    </div>
+
     <DataPointPicker
       v-model="cfg.dp_switch"
-      :label="$t('widgets.licht.dpSwitchSend')"
+      :label="channelSwitching ? $t('widgets.licht.dpSwitchSendOptional') : $t('widgets.licht.dpSwitchSend')"
       :compatible-types="['BOOLEAN']"
     />
     <DataPointPicker
+      v-if="!channelSwitching"
       v-model="cfg.dp_switch_status"
       :label="$t('widgets.licht.dpSwitchStatus')"
       :compatible-types="['BOOLEAN']"

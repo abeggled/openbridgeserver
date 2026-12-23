@@ -29,7 +29,7 @@ from obs.adapters.webhook.adapter import (
     resolve_webhook_target,
     token_matches,
 )
-from obs.core.event_bus import DataValueEvent
+from obs.core.event_bus import ORIGIN_LOCAL, ORIGIN_WEBHOOK_SLUG, DataValueEvent, EventOrigin
 from tests.adapters.conftest import make_binding
 
 TOKEN = "s3cr3t-token-value"
@@ -971,6 +971,8 @@ async def test_autoreset_publishes_the_reset_value_after_the_delay(mock_bus, mon
 
     events = _data_events(mock_bus)
     assert [event.value for event in events] == [True, False]
+    # #1472: the call comes from its slug, the reset from OBS itself.
+    assert [event.origin for event in events] == [EventOrigin(kind=ORIGIN_WEBHOOK_SLUG, address="haustuer-klingel"), EventOrigin(kind=ORIGIN_LOCAL)]
     reset = events[-1]
     assert reset.datapoint_id == binding.datapoint_id
     assert reset.binding_id == binding.id

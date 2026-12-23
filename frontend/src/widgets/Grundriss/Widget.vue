@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDatapointsStore } from '@/stores/datapoints'
 import { WidgetRegistry } from '@/widgets/registry'
+import { miniWidgetPathProps } from '@/widgets/widgetPath'
 import type { WriteContext } from '@/api/client'
 import type { DataPointValue } from '@/types'
 import { imageToScreen as _imageToScreen } from './coords'
@@ -44,6 +45,8 @@ const props = defineProps<{
   sessionToken?: string | null
   writeContext?: WriteContext
   readonly?: boolean
+  /** Widget-ID des Grundrisses; Kamera-Mini-Widgets hängen ihre eigene an (#1504). */
+  widgetPath?: string[]
 }>()
 
 const router  = useRouter()
@@ -249,7 +252,7 @@ function handleAreaClick(area: GrundrissArea) {
           :editor-mode="editorMode"
           :readonly="props.readonly"
           :h="Math.round(mw.hPx / 80)"
-          v-bind="{ pageId: props.pageId, sessionToken: props.sessionToken, writeContext: props.writeContext }"
+          v-bind="{ pageId: props.pageId, sessionToken: props.sessionToken, writeContext: props.writeContext, ...miniWidgetPathProps(props.widgetPath, mw.widgetType, mw.id) }"
         />
         <div v-else class="flex items-center justify-center h-full text-xs text-gray-500">
           {{ mw.widgetType }}?

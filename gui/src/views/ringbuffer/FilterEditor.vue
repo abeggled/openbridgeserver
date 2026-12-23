@@ -159,6 +159,34 @@
       </section>
 
       <section class="flex flex-col gap-1">
+        <span id="filter-editor-sources-label" class="text-xs text-slate-500">{{ $t('ringbuffer.filterEditor.sourcesLabel') }}</span>
+        <div v-for="(_, index) in form.sources" :key="index" class="flex items-center gap-2">
+          <input
+            v-model="form.sources[index]"
+            class="input font-mono flex-1"
+            aria-labelledby="filter-editor-sources-label"
+            :data-testid="`filter-editor-source-${index}`"
+            :placeholder="$t('ringbuffer.filterEditor.sourcesPlaceholder')"
+            @input="markDirty"
+          />
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            :data-testid="`filter-editor-source-remove-${index}`"
+            :title="$t('ringbuffer.filterEditor.removeSource')"
+            :aria-label="$t('ringbuffer.filterEditor.removeSource')"
+            @click="removeSource(index)"
+          >✕</button>
+        </div>
+        <div>
+          <button type="button" class="btn-secondary btn-sm" data-testid="filter-editor-source-add" @click="addSource">
+            {{ $t('ringbuffer.filterEditor.addSource') }}
+          </button>
+        </div>
+        <p class="text-xs text-slate-500">{{ $t('ringbuffer.filterEditor.sourcesHint') }}</p>
+      </section>
+
+      <section class="flex flex-col gap-1">
         <label class="text-xs text-slate-500">{{ $t('ringbuffer.filterEditor.fulltextLabel') }}</label>
         <input
           v-model="form.q"
@@ -351,6 +379,7 @@ import KnxDeviceCombobox from '@/components/ui/KnxDeviceCombobox.vue'
 import TagCombobox from '@/components/ui/TagCombobox.vue'
 import AdapterCombobox from '@/components/ui/AdapterCombobox.vue'
 import { isEmptyFilter } from '@/composables/useClientSideMatch'
+import { cleanSourceList } from '@/utils/eventSource'
 import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
@@ -401,6 +430,7 @@ function makeEmptyForm() {
     devices: [],
     tags: [],
     adapters: [],
+    sources: [''], // one field per address (#1472)
     q: '',
     valueDataType: 'number',
     valueOperator: '',
@@ -459,6 +489,7 @@ const filterIsEmpty = computed(() =>
     devices: form.devices,
     tags: form.tags,
     adapters: form.adapters,
+    sources: cleanSourceList(form.sources),
     q: form.q,
     value_filter: buildValueFilter(),
   }),
@@ -496,6 +527,16 @@ function operatorsFor(dataType) {
 
 function markDirty() {
   dirty.value = true
+}
+
+function addSource() {
+  form.sources.push('')
+}
+
+function removeSource(index) {
+  form.sources.splice(index, 1)
+  if (!form.sources.length) form.sources.push('')
+  markDirty()
 }
 
 const hierarchyIds = computed(() =>
@@ -678,6 +719,7 @@ function buildPayload() {
       devices: [...form.devices],
       tags: [...form.tags],
       adapters: [...form.adapters],
+      sources: cleanSourceList(form.sources),
       q: form.q ? form.q.trim() : null,
       value_filter: buildValueFilter(),
     },
@@ -707,6 +749,7 @@ function hydrateForm(payload) {
   form.devices = Array.isArray(flt.devices) ? flt.devices.map((v) => String(v).trim()).filter(Boolean) : []
   form.tags = Array.isArray(flt.tags) ? [...flt.tags] : []
   form.adapters = Array.isArray(flt.adapters) ? [...flt.adapters] : []
+  form.sources = Array.isArray(flt.sources) && flt.sources.length ? flt.sources.map(String) : ['']
   form.q = flt.q || ''
 
   const vf = flt.value_filter
