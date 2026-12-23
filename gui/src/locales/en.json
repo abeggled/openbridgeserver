@@ -35,7 +35,8 @@
     "password": "Password",
     "submit": "Sign in",
     "submitting": "Signing in …",
-    "logoAlt": "open bridge server"
+    "logoAlt": "open bridge server",
+    "celebrate": "Confetti for open bridge server's birthday"
   },
   "setup": {
     "title": "Initial setup",
@@ -4487,5 +4488,30 @@
       "state": "State",
       "busLoadHint": "Reading actively sends a telegram; a device with the read flag set answers. Watching passively puts no load on the bus."
     }
+  },
+  "occasions": {
+    "birthday": "open bridge server turns {n} year old today! | open bridge server turns {n} years old today!",
+    "newYear": "Happy New Year!",
+    "lunarNewYear": "Happy Chinese New Year!",
+    "eidAlFitr": "Eid Mubarak – happy Eid al-Fitr!",
+    "passover": "Chag Pesach Sameach – happy Passover!",
+    "easter": "Happy Easter!",
+    "vesak": "Happy Vesak!",
+    "eidAlAdha": "Eid Mubarak – happy Eid al-Adha!",
+    "roshHashanah": "Shana Tova – happy Rosh Hashanah!",
+    "diwali": "Happy Diwali!",
+    "christmas": "Merry Christmas!"
+  },
+  "occasionLinks": {
+    "newYear": "https://en.wikipedia.org/wiki/New_Year%27s_Day",
+    "lunarNewYear": "https://en.wikipedia.org/wiki/Chinese_New_Year",
+    "eidAlFitr": "https://en.wikipedia.org/wiki/Eid_al-Fitr",
+    "passover": "https://en.wikipedia.org/wiki/Passover",
+    "easter": "https://en.wikipedia.org/wiki/Easter",
+    "vesak": "https://en.wikipedia.org/wiki/Vesak",
+    "eidAlAdha": "https://en.wikipedia.org/wiki/Eid_al-Adha",
+    "roshHashanah": "https://en.wikipedia.org/wiki/Rosh_Hashanah",
+    "diwali": "https://en.wikipedia.org/wiki/Diwali",
+    "christmas": "https://en.wikipedia.org/wiki/Christmas"
   }
 }

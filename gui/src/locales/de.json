@@ -35,7 +35,8 @@
     "password": "Passwort",
     "submit": "Anmelden",
     "submitting": "Anmelden …",
-    "logoAlt": "open bridge server"
+    "logoAlt": "open bridge server",
+    "celebrate": "Konfetti zum Geburtstag von open bridge server"
   },
   "setup": {
     "title": "Ersteinrichtung",
@@ -4487,5 +4488,30 @@
       "state": "Zustand",
       "busLoadHint": "Aktives Lesen sendet ein Telegramm; ein Gerät mit gesetztem Lese-Flag antwortet. Die passive Überwachung belastet den Bus nicht."
     }
+  },
+  "occasions": {
+    "birthday": "Heute wird open bridge server {n} Jahr alt! | Heute wird open bridge server {n} Jahre alt!",
+    "newYear": "Frohes neues Jahr!",
+    "lunarNewYear": "Frohes chinesisches Neujahr!",
+    "eidAlFitr": "Eid Mubarak – frohes Fest des Fastenbrechens!",
+    "passover": "Chag Pessach Sameach – frohes Pessachfest!",
+    "easter": "Frohe Ostern!",
+    "vesak": "Frohes Vesakfest!",
+    "eidAlAdha": "Eid Mubarak – frohes Opferfest!",
+    "roshHashanah": "Schana Tova – frohes Rosch ha-Schana!",
+    "diwali": "Frohes Diwali!",
+    "christmas": "Frohe Weihnachten!"
+  },
+  "occasionLinks": {
+    "newYear": "https://de.wikipedia.org/wiki/Neujahr",
+    "lunarNewYear": "https://de.wikipedia.org/wiki/Chinesisches_Neujahrsfest",
+    "eidAlFitr": "https://de.wikipedia.org/wiki/Fest_des_Fastenbrechens",
+    "passover": "https://de.wikipedia.org/wiki/Pessach",
+    "easter": "https://de.wikipedia.org/wiki/Ostern",
+    "vesak": "https://de.wikipedia.org/wiki/Vesakh",
+    "eidAlAdha": "https://de.wikipedia.org/wiki/Opferfest",
+    "roshHashanah": "https://de.wikipedia.org/wiki/Rosch_ha-Schana",
+    "diwali": "https://de.wikipedia.org/wiki/Diwali",
+    "christmas": "https://de.wikipedia.org/wiki/Weihnachten"
   }
 }
