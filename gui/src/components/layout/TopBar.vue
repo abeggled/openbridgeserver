@@ -16,6 +16,8 @@
       <HelpButton v-if="pageHelpId" :help-id="pageHelpId" />
     </div>
 
+    <OccasionGreeting class="hidden md:flex text-xs text-slate-500 dark:text-slate-400" />
+
     <!-- Version badge -->
     <span class="hidden sm:inline text-xs text-slate-400 dark:text-slate-500 font-mono">{{ version }}</span>
 
@@ -56,6 +58,7 @@ import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useWebSocketStore } from '@/stores/websocket'
 import HelpButton from '@/components/ui/HelpButton.vue'
+import OccasionGreeting from '@/components/ui/OccasionGreeting.vue'
 
 defineEmits(['toggle-sidebar'])
 
