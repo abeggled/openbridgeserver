@@ -78,6 +78,8 @@ def test_an_expression_croniter_6_2_could_not_fire_stays_as_it_is(case):
         ("@daily", "0 0 * * *"),
         ("0 0 ? * 1", "0 0 * * 1"),
         ("0 0 0-5 * * 0", "0 0 1-5 * *"),
+        ("0 8 * * 0,6 30", "30 0 8 * * 0,6"),
+        ("0 0 1,31 * * 30", "30 0 0 1,31 * *"),
     ],
 )
 def test_migration_examples(expression, migrated):
@@ -102,6 +104,8 @@ def test_migration_examples(expression, migrated):
         ("70-80 * * * *", "croniter 6.2 rejected it"),
         ("* * * *", "croniter 6.2 rejected it"),
         (None, "croniter 6.2 rejected it"),
+        ("0 7 * * \u00b2", "croniter 6.2 rejected it"),  # "²".isdigit(), but int("²") fails
+        ("*/\u00b2 * * * *", "croniter 6.2 rejected it"),
     ],
 )
 def test_expressions_that_stay(expression, problem):

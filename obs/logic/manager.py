@@ -121,11 +121,6 @@ def _cron_fire_overrides(node_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
     return {node_id: {"trigger": True} for node_id in node_ids}
 
 
-def _cron_schedule_problem(cron_expr: Any, now: datetime) -> str | None:
-    """Why *cron_expr* can never fire from *now* on, or ``None`` if it can (OBS cron dialect, #1567)."""
-    return cron_schedule_problem(cron_expr, now)
-
-
 class _ObsoleteGraphExecution(Exception):
     """Stop a pass whose captured graph generation has been replaced."""
 
@@ -2965,7 +2960,7 @@ class LogicManager:
                     if key in self._cron_tasks and not self._cron_tasks[key].done():
                         continue  # already running
                     cron_expr = node.data.get("cron", "0 7 * * *")
-                    problem = _cron_schedule_problem(cron_expr, datetime.now(self._cron_timezone()))
+                    problem = cron_schedule_problem(cron_expr, datetime.now(self._cron_timezone()))
                     if problem is not None:
                         # Reported once per (re)load instead of a traceback every
                         # minute from _cron_loop; fixing the block reschedules it.

@@ -78,6 +78,7 @@ class TestParse:
             ("0 0 * * 5", False),
             ("0 0 13 * *", False),
             ("0 0 * * *", False),
+            ("0 0 13 * 0-6", False),
         ],
     )
     def test_day_and_weekday_combine_with_or_when_both_are_restricted(self, expression, day_or):
@@ -163,10 +164,24 @@ class TestFormatSchedule:
         assert format_schedule(parse(expression)) == formatted
         assert croniter_expression(formatted) == croniter_expression(expression)
 
-    def test_day_or_with_an_unrestricted_day_field_formats_as_every_day(self):
-        schedule = CronSchedule(_set(0), _set(0), _set(0), None, None, _set(1), day_or=True)
+    @pytest.mark.parametrize("expression", ["0 0 */5 * 0-6", "0 0 1-31 * 1"])
+    def test_a_day_field_covering_every_day_makes_every_day_fire(self, expression):
+        schedule = parse(expression)
+        assert (schedule.days, schedule.weekdays, schedule.day_or) == (None, None, False)
         assert format_schedule(schedule) == "0 0 * * *"
         assert schedule.croniter_expression() == "0 0 * * * 0"
+
+    @pytest.mark.parametrize(
+        ("expression", "formatted"),
+        [
+            ("0 8 * * 0,6", "0 8 * * 0,6"),
+            ("0 0 1,31 * *", "0 0 1,31 * *"),
+            ("0 0 1 1,12 *", "0 0 1 1,12 *"),
+            ("0,30 * * * *", "0,30 * * * *"),
+        ],
+    )
+    def test_two_values_stay_a_list(self, expression, formatted):
+        assert format_schedule(parse(expression)) == formatted
 
 
 class TestNextFire:

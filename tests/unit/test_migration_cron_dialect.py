@@ -46,6 +46,7 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         await _insert(db, "off-graph", json.dumps(_flow("*/15 * * * * *")), enabled=0)
         await _insert(db, "same-graph", json.dumps(_flow("0 7 * * *")))
         await _insert(db, "l-graph", json.dumps(_flow("0 0 L * *")))
+        await _insert(db, "digit-graph", json.dumps(_flow("0 7 * * \u00b2")), enabled=0)
         await _insert(db, "broken-graph", "{not json")
         await _insert(db, "list-graph", "[]")
 
@@ -62,12 +63,15 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         assert flow["nodes"][0]["data"]["cron"] == "0 7 * * *"
         flow, _ = await _flow_of(db, "l-graph")
         assert flow["nodes"][0]["data"]["cron"] == "0 0 L * *"
+        flow, _ = await _flow_of(db, "digit-graph")
+        assert flow["nodes"][0]["data"]["cron"] == "0 7 * * \u00b2"  # left as it is, no crash
         row = await db.fetchone("SELECT flow_data FROM logic_graphs WHERE id='broken-graph'")
         assert row["flow_data"] == "{not json"
 
         messages = [record.getMessage() for record in caplog.records]
         assert any("on-graph (Blatt on-graph)" in message and "'59/15 * * * *' -> '*/15 * * * *'" in message for message in messages)
         assert any("l-graph" in message and "left unchanged" in message for message in messages)
+        assert any("digit-graph" in message and "croniter 6.2 rejected it" in message for message in messages)
     finally:
         await db.disconnect()
 

@@ -197,12 +197,6 @@ def legacy_schedule(expression: Any) -> CronSchedule:
     return CronSchedule(*obs_fields, day_or=day_or)
 
 
-def _normalised(schedule: CronSchedule) -> CronSchedule:
-    if schedule.day_or and (schedule.days is None or schedule.weekdays is None):
-        return CronSchedule(schedule.seconds, schedule.minutes, schedule.hours, None, schedule.months, None, day_or=False)
-    return schedule
-
-
 @dataclass(frozen=True)
 class CronMigration:
     """What happens to one stored expression."""
@@ -216,13 +210,13 @@ def migrate_expression(expression: Any) -> CronMigration:
     """The OBS dialect expression with the croniter 6.2 schedule of *expression*."""
     try:
         legacy = legacy_schedule(expression)
-    except LegacyCronError as exc:
-        # It never fired; the dialect decides about it from now on.
-        return CronMigration(expression, None, f"croniter 6.2 rejected it ({exc})")
     except UnmigratableCronError as exc:
         return CronMigration(expression, None, str(exc))
+    except ValueError as exc:  # LegacyCronError, or int() on a digit like "²"
+        # It never fired; the dialect decides about it from now on.
+        return CronMigration(expression, None, f"croniter 6.2 rejected it ({exc})")
     try:
-        if _normalised(parse(expression)) == legacy:
+        if parse(expression) == legacy:
             return CronMigration(expression, None)
     except CronSyntaxError:
         pass

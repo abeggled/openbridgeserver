@@ -88,11 +88,7 @@ class CronSchedule:
         Only plain number lists and ``*`` occur, and never a list covering a whole
         field, so no croniter version applies its own wildcard or day rules.
         """
-        days, weekdays = self.days, self.weekdays
-        if self.day_or and (days is None or weekdays is None):
-            # Either day field covers every day: every day fires.
-            days = weekdays = None
-        parts = (self.minutes, self.hours, days, self.months, weekdays, self.seconds)
+        parts = (self.minutes, self.hours, self.days, self.months, self.weekdays, self.seconds)
         return " ".join(_list_text(values) for values in parts)
 
 
@@ -106,10 +102,10 @@ def _compact(values: frozenset[int] | None, field: int) -> str:
         return "*"
     _name, low, high = FIELDS[field]
     ordered = sorted(values)
-    for step in range(2, high - low + 1):
-        if set(range(low, high + 1, step)) == values:
-            return f"*/{step}"
-    if len(ordered) >= 3:
+    if len(ordered) >= 3:  # two values stay a list: "0,6" reads better than "*/6"
+        for step in range(2, high - low + 1):
+            if set(range(low, high + 1, step)) == values:
+                return f"*/{step}"
         step = ordered[1] - ordered[0]
         if step > 1 and ordered == list(range(ordered[0], ordered[-1] + 1, step)):
             return f"{ordered[0]}-{ordered[-1]}/{step}"
@@ -130,11 +126,9 @@ def _compact(values: frozenset[int] | None, field: int) -> str:
 
 def format_schedule(schedule: CronSchedule) -> str:
     """An OBS dialect expression for *schedule*; 5 fields when the second is 0."""
-    days, weekdays = schedule.days, schedule.weekdays
-    if schedule.day_or and (days is None or weekdays is None):
-        days = weekdays = None
     texts = [
-        _compact(values, field) for field, values in enumerate((schedule.seconds, schedule.minutes, schedule.hours, days, schedule.months, weekdays))
+        _compact(values, field)
+        for field, values in enumerate((schedule.seconds, schedule.minutes, schedule.hours, schedule.days, schedule.months, schedule.weekdays))
     ]
     if schedule.seconds == frozenset({0}):
         texts.pop(SECOND)
@@ -215,6 +209,10 @@ def parse(expression: Any) -> CronSchedule:
             )
     values = [_field_values(text, index, expression) for index, text in enumerate(fields)]
     day_or = fields[DAY] != "*" and fields[WEEKDAY] != "*"
+    if day_or and (values[DAY] is None or values[WEEKDAY] is None):
+        # One day field covers every day, so every day fires.
+        values[DAY] = values[WEEKDAY] = None
+        day_or = False
     return CronSchedule(*values, day_or=day_or)
 
 

@@ -14,7 +14,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from obs.logic.manager import LogicManager, _cron_schedule_problem
+from obs.logic.cron_dialect import schedule_problem
+from obs.logic.manager import LogicManager
 from obs.logic.models import FlowData
 
 ZURICH = ZoneInfo("Europe/Zurich")
@@ -41,24 +42,24 @@ def _cancel(mgr):
 
 class TestScheduleProblem:
     def test_schedulable_expression(self):
-        assert _cron_schedule_problem("0 7 * * *", NOW) is None
+        assert schedule_problem("0 7 * * *", NOW) is None
 
     def test_six_fields_carry_the_second_first(self):
-        assert _cron_schedule_problem("0 0 0 * * *", NOW) is None
+        assert schedule_problem("0 0 0 * * *", NOW) is None
 
     @pytest.mark.parametrize("expr", ["", "not a cron", "0 0 L * *", "٥ * * * *", "0 0 * * 1#0", "@daily", None, 7])
     def test_invalid_expression(self, expr):
-        assert _cron_schedule_problem(expr, NOW).startswith("invalid cron expression: ")
+        assert schedule_problem(expr, NOW).startswith("invalid cron expression: ")
 
     def test_expression_without_future_match(self):
         # Day 31 of February: 31/5 is day 31 alone.
-        assert _cron_schedule_problem("0 0 31/5 2 *", NOW) == "the cron expression has no future match"
+        assert schedule_problem("0 0 31/5 2 *", NOW) == "the cron expression has no future match"
 
     def test_unexpected_error_is_left_to_the_cron_loop(self):
         from croniter import croniter
 
         with patch.object(croniter, "get_next", side_effect=RuntimeError("boom")):
-            assert _cron_schedule_problem("0 7 * * *", NOW) is None
+            assert schedule_problem("0 7 * * *", NOW) is None
 
 
 class TestStartCronTasksAudit:
