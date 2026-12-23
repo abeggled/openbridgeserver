@@ -68,6 +68,11 @@
               v-else-if="newForm.adapter_type === 'MESSAGE'"
               v-model="newForm.config"
             />
+            <ModbusTcpConfigForm
+              v-else-if="newForm.adapter_type === 'MODBUS_TCP'"
+              :schema="newSchema"
+              v-model="newForm.config"
+            />
             <template v-else>
               <SchemaForm
                 :schema="newSchema"
@@ -188,6 +193,11 @@
                 v-else-if="a.adapter_type === 'MESSAGE'"
                 v-model="drafts[a.id].config"
               />
+              <ModbusTcpConfigForm
+                v-else-if="a.adapter_type === 'MODBUS_TCP'"
+                :schema="schemas[a.adapter_type]"
+                v-model="drafts[a.id].config"
+              />
               <template v-else>
                 <SchemaForm
                   :schema="schemas[a.adapter_type]"
@@ -221,11 +231,26 @@
               <path v-if="feedback[a.id].success" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>
               <path v-else stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
             </svg>
-            {{ feedbackText(feedback[a.id]) }}
+            <div class="flex flex-col gap-1">
+              <span>{{ feedbackText(feedback[a.id]) }}</span>
+              <span v-for="line in unitLines(feedback[a.id])" :key="line.outcome" :data-testid="`unit-result-${line.outcome}`">
+                {{ $t(`adapters.modbusTcp.units.${line.outcome}`, { units: line.units }) }}
+              </span>
+            </div>
           </div>
 
+          <ModbusUnitCheck
+            v-if="a.adapter_type === 'MODBUS_TCP' && !isDemo"
+            v-model="testUnitIds[a.id]"
+            :instance-id="a.id"
+            :config="drafts[a.id].config"
+            :disabled="busy[a.id] === 'test'"
+            @scanning="scanning[a.id] = $event"
+            @failure="onScanFailure(a, $event)"
+          />
+
           <div v-if="!isDemo" class="flex gap-3 flex-wrap">
-            <button v-if="!NO_CONNECTION_TEST_TYPES.includes(a.adapter_type)" @click="testConnection(a)" class="btn-secondary btn-sm" :disabled="busy[a.id] === 'test'"
+            <button v-if="!NO_CONNECTION_TEST_TYPES.includes(a.adapter_type)" @click="testConnection(a)" class="btn-secondary btn-sm" :disabled="busy[a.id] === 'test' || scanning[a.id]"
               :title="$t('adapters.testConnectionTitle')">
               <Spinner v-if="busy[a.id] === 'test'" size="xs" color="slate" />
               {{ $t('adapters.testConnection') }}
@@ -429,6 +454,8 @@ import AnwesenheitDatapointSelector from '@/components/adapters/AnwesenheitDatap
 import AnwesenheitConfigForm from '@/components/adapters/AnwesenheitConfigForm.vue'
 import KnxConfigForm        from '@/components/adapters/KnxConfigForm.vue'
 import MessageConfigForm    from '@/components/adapters/MessageConfigForm.vue'
+import ModbusTcpConfigForm  from '@/components/adapters/ModbusTcpConfigForm.vue'
+import ModbusUnitCheck      from '@/components/adapters/ModbusUnitCheck.vue'
 import HomeAssistantImport  from '@/components/adapters/HomeAssistantImport.vue'
 import Modal         from '@/components/ui/Modal.vue'
 import { adapterDotClass as dotClass, adapterBadgeVariant as statusBadgeVariant, adapterStatusLabel as statusLabel, adapterStatusDetailText } from '@/utils/adapterStatus'
@@ -462,6 +489,12 @@ function feedbackText(fb) {
   }
   return fb.detail ?? ''
 }
+// Modbus TCP connection test: which unit IDs answered and which did not (#1448).
+function unitLines(fb) {
+  return ['answered', 'gateway', 'silent', 'untested']
+    .filter((outcome) => fb.units?.[outcome]?.length)
+    .map((outcome) => ({ outcome, units: fb.units[outcome].join(', ') }))
+}
 // Adapter types without an outbound connection to test: they either run
 // entirely inside OBS or are driven by incoming traffic (WEBHOOK, #1256).
 const NO_CONNECTION_TEST_TYPES = ['ANWESENHEITSSIMULATION', 'SNMP', 'MESSAGE', 'WEBHOOK']
@@ -474,6 +507,8 @@ const expanded       = reactive({})
 const drafts         = reactive({})   // id → { name, config, enabled }
 const feedback       = reactive({})   // id → { success, detail }
 const busy           = reactive({})   // id → 'test' | 'save' | 'restart' | null
+const testUnitIds    = reactive({})   // id → Modbus unit ID for the connection test
+const scanning       = reactive({})   // id → true while a unit ID scan runs
 const schemas        = reactive({})   // adapter_type → JSON Schema
 
 // Neue Instanz erstellen
@@ -561,7 +596,8 @@ async function refreshInstances({ silent = false } = {}) {
   initDrafts()
   for (const a of store.instances) {
     const fb = feedback[a.id]
-    if (a.connected && fb && fb.success === false) {
+    // A connection test checks the draft config, not the live adapter: its result stays.
+    if (a.connected && fb && fb.success === false && !fb.fromTest) {
       delete feedback[a.id]
     }
   }
@@ -680,14 +716,20 @@ async function testConnection(a) {
   busy[a.id] = 'test'
   delete feedback[a.id]
   try {
-    const result = await store.testInstance(a.id, drafts[a.id].config)
-    feedback[a.id] = result
+    const result = await store.testInstance(a.id, drafts[a.id].config, testUnitIds[a.id])
+    feedback[a.id] = { ...result, fromTest: true }
     await refreshInstances()
   } catch (e) {
-    feedback[a.id] = { success: false, detail: e.response?.data?.detail ?? t('common.error') }
+    feedback[a.id] = { success: false, detail: e.response?.data?.detail ?? t('common.error'), fromTest: true }
   } finally {
     busy[a.id] = null
   }
+}
+
+function onScanFailure(a, failure) {
+  feedback[a.id] = failure.detail_code
+    ? { ...failure, fromTest: true }
+    : { success: false, detail: failure.response?.data?.detail ?? t('common.error'), fromTest: true }
 }
 
 // ---------- Speichern ----------

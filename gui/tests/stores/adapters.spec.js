@@ -136,7 +136,10 @@ describe('useAdapterStore', () => {
     const result = await store.testInstance(1, { host: '127.0.0.1' })
 
     expect(result).toEqual({ success: true, detail: 'ok' })
-    expect(adapterApiMock.testInstance).toHaveBeenCalledWith(1, { host: '127.0.0.1' })
+    expect(adapterApiMock.testInstance).toHaveBeenCalledWith(1, { host: '127.0.0.1' }, null)
+
+    await store.testInstance(1, { host: '127.0.0.1' }, 7)
+    expect(adapterApiMock.testInstance).toHaveBeenLastCalledWith(1, { host: '127.0.0.1' }, 7)
   })
 
   it('restartInstance replaces the matching entry and returns it', async () => {
