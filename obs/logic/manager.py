@@ -8230,8 +8230,8 @@ class LogicManager:
 
         import json as _json
 
-        # The place of this run's request of each API Client among all requests
-        # (when it was sent, or refused: other runs wait for theirs meanwhile).
+        # The place of this run's request of each API Client among all requests:
+        # one for the whole request, whatever its name lookup and retries take.
         api_request_orders: dict[str, int] = {}
 
         async def _run_api_client_node(node: Any, target_set: set[str]) -> bool:
@@ -8368,7 +8368,6 @@ class LogicManager:
                     for request_url in request_urls:
                         try:
                             _mark_side_effect()
-                            api_request_orders[node.id] = next(self._hems_run_ids)
                             resp, resp_body = await _send_api_client_request(client, method, request_url, **req_kwargs)
                             break
                         except httpx.RequestError as req_exc:
@@ -8861,7 +8860,6 @@ class LogicManager:
                         for request_url in request_urls:
                             try:
                                 _mark_side_effect()
-                                api_request_orders[node.id] = next(self._hems_run_ids)
                                 resp, resp_body = await _send_api_client_request(client, method, request_url, **req_kwargs)
                                 break
                             except httpx.RequestError as req_exc:

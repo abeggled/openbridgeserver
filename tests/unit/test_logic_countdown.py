@@ -5847,6 +5847,87 @@ def test_a_tick_computes_with_the_answer_to_the_newest_request(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("chained", [False, True])
+@pytest.mark.parametrize("delay", ["lookup", "retry"])
+def test_an_older_request_stays_the_older_one_however_long_it_takes(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, delay: str, chained: bool
+) -> None:
+    """The name lookup of the older request, or its first address, takes until the newer one is answered."""
+
+    async def exercise() -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        calls: list[str] = []
+        client = httpx.AsyncClient
+
+        async def wait() -> None:
+            started.set()
+            await release.wait()
+
+        async def receive(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "before" in url:
+                return httpx.Response(200, json={})
+            calls.append(url)
+            if url == "https://first.example.org/old" and delay == "retry":
+                await wait()
+                raise httpx.ConnectError("first address unavailable", request=request)
+            return httpx.Response(503 if "old" in url else 200, json={})
+
+        async def resolve_targets(_resolve: object, url: str) -> tuple:
+            if "old" in url and delay == "lookup":
+                await wait()
+            return [url, url.replace("first", "second")], {}, {}
+
+        monkeypatch.setattr("obs.logic.manager.httpx.AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(receive), **kwargs))
+        monkeypatch.setattr("obs.logic.manager._resolve_api_client_targets_in_worker", resolve_targets)
+        monkeypatch.setattr("obs.logic.manager._ping_host", AsyncMock(return_value=(True, 1.0)))
+        manager = _manager()
+        source, target = uuid.uuid4(), uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(source)}),
+                node("before", "api_client", {"url": "https://before.example.org/", "method": "GET"}),
+                node("ping", "host_check", _ACTIONS["host_check"]),
+                node(
+                    "ask",
+                    "api_client",
+                    {"url": "https://first.example.org/###OBS1###", "method": "GET", "variables": [{"datapoint_id": str(source)}]},
+                ),
+                node("and", "and"),
+                node("w_and", "datapoint_write", {"datapoint_id": str(target)}),
+            ],
+            extra_edges=[
+                _edge("x", "before", "value", "trigger"),
+                _edge("before", "ping", "success", "trigger"),
+                _edge("ping", "ask", "reachable", "trigger") if chained else _edge("x", "ask", "value", "trigger"),
+                _edge("ask", "and", "success", "in1"),
+                _edge("cd", "and", "running", "in2"),
+                _edge("and", "w_and", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        older = asyncio.create_task(send(manager, flow, "x", "old"))
+        await asyncio.wait_for(started.wait(), 2)
+        await send(manager, flow, "x", "new")
+        assert _published_to(manager, target)[-1][0] is True
+        release.set()
+        await older
+        old = ["https://first.example.org/old", "https://second.example.org/old"]
+        new = "https://first.example.org/new"
+        assert calls == ([new, old[0]] if delay == "lookup" else [old[0], new, old[1]])
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value="new", quality="good", ts=None) if dp == source else None
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:59" and len(calls) == (2 if delay == "lookup" else 3)
+        assert _published_to(manager, target)[-1][0] is True
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("other", ["ical", "ical_refreshed", "hems", "hems_sent", "running"])
 def test_a_tick_leaves_a_change_to_its_event_also_where_another_block_joins(clock: _Clock, monkeypatch: pytest.MonkeyPatch, other: str) -> None:
     """OR(object, calendar / Surplus Control / countdown) -> filter: only news from the second input lets a tick take the object's change."""
