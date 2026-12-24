@@ -456,6 +456,12 @@ def _edge_detect_sends_value(node: Any) -> bool:
     return str(d.get("on_rising", "value")) not in silent or str(d.get("on_falling", "value")) not in silent
 
 
+def _input_source(flow: FlowData, node_id: str, handle: str) -> tuple[str, str | None] | None:
+    """The output connected to an input; the last edge into it is the effective one."""
+    edges = [edge for edge in flow.edges if edge.target == node_id and edge.targetHandle == handle]
+    return (edges[-1].source, edges[-1].sourceHandle) if edges else None
+
+
 def _downstream_closure(start: set[str], edges: list[Any]) -> set[str]:
     """Node ids reachable from *start* (inclusive) following edges forward."""
     reached = set(start)
@@ -2120,9 +2126,9 @@ class LogicManager:
         # what that and older runs show of it is outdated.
         self._countdown_cutoffs: dict[tuple[str, str], int] = {}
         self._countdowns_on_hold = False  # start(hold_countdowns=True) until release_countdowns()
-        # From stop(restoring=True) until the sheets of the backup are loaded: nothing is saved.
-        self._restoring = False
-        self._restored = False  # the database is replaced: the next load takes the backup
+        # From stop(restoring=True) until the sheets of the backup are loaded nothing is saved.
+        self._restoring = False  # the database is about to be replaced
+        self._restored = False  # it is: the next load takes the backup, however long that takes
         # The last run before that: it and older ones neither save their state nor
         # touch a countdown any more.
         self._runs_since = 0
@@ -2154,7 +2160,8 @@ class LogicManager:
         self._hems_stopping = False
         self._timers_stopping = False
         await self._load_app_config()
-        self._restored = True
+        if self._restoring:
+            self._restoring, self._restored = False, True
         await self._load_graphs()
         kept, self._hysteresis_before = self._hysteresis_before, {}
         for graph_id, (_name, _enabled, flow) in self._graphs.items():
@@ -2191,11 +2198,12 @@ class LogicManager:
         try:
             await self._stop()
         finally:
-            self._restoring, self._restored = restoring, False
+            self._restoring = restoring
 
     def restore_failed(self, *, replaced: bool) -> None:
         """Save again; if the database is *replaced* all the same, not before its sheets are loaded."""
-        self._restoring, self._restored = replaced, replaced
+        self._restoring = False
+        self._restored |= replaced
 
     async def _stop(self) -> None:
         from obs.core.event_bus import DataPointRenamedEvent, DataValueEvent
@@ -2333,7 +2341,7 @@ class LogicManager:
         self._adopt_persisted_timer_state()
         self._resume_timers()
         self._adopt_persisted_countdowns()
-        self._resume_countdowns()
+        self._resume_countdowns(saved=True)
         await self._persist_dirty_timers()
         if show_idle_countdowns:
             await self._show_idle_countdowns()
@@ -3535,13 +3543,8 @@ class LogicManager:
         rewired: set[str] = set()
         if before is not None:
             old, new = ({node_id: self._timer_trigger_signature(sheet, node_id, handle) for node_id in high} for sheet in (before, flow))
-
-            def source(sheet: FlowData, node_id: str) -> tuple[str, str | None] | None:
-                edges = [edge for edge in sheet.edges if edge.target == node_id and edge.targetHandle == handle]
-                return (edges[-1].source, edges[-1].sourceHandle) if edges else None
-
             # A change further up behind an unknown level (a Memory) is no fall: the level may well still be high.
-            rewired = {node_id for node_id in high if source(before, node_id) != source(flow, node_id)}
+            rewired = {node_id for node_id in high if _input_source(before, node_id, handle) != _input_source(flow, node_id, handle)}
             high = {node_id for node_id in high if old[node_id] != new[node_id]}
         levels = self._trigger_levels_now(graph_id, flow, high, handle) if high else {}
         return {node_id for node_id in high if levels.get(node_id, node_id not in rewired) is False}
@@ -3581,30 +3584,47 @@ class LogicManager:
         for node in flow.nodes:
             if node.type != "countdown" or node.id not in fed:
                 continue
-            levels = {
-                edge.targetHandle: self._trigger_levels_now(graph_id, flow, {node.id}, edge.targetHandle, {dp_id: value}, missing_is_low=True).get(
-                    node.id
-                )
-                for edge in flow.edges
-                if edge.target == node.id and edge.targetHandle in ("start", "stop", "pause") and edge.source in fed
-            }
-            inputs = countdown_engine.Inputs(**levels, taken=frozenset(levels), depth=logic_depth + 1)
-            self._enter_countdown_inputs((graph_id, node.id), next(self._hems_run_ids), inputs, None)
+            handles = {edge.targetHandle for edge in flow.edges if edge.target == node.id and edge.source in fed}
+            self._enter_countdown_levels(graph_id, flow, node.id, handles & {"start", "stop", "pause"}, {dp_id: value}, logic_depth + 1)
 
-    def _resume_countdowns(self) -> None:
+    def _enter_countdown_levels(
+        self,
+        graph_id: str,
+        flow: FlowData,
+        node_id: str,
+        handles: set[str],
+        values: dict[str, Any] | None = None,
+        depth: int = 0,
+        *,
+        keep: bool = False,
+    ) -> None:
+        """Take the levels at *handles* as they are now, without an event; with *keep* one that cannot be told stays as it was."""
+        levels: dict[str, bool | None] = {}
+        for handle in handles:
+            level = self._trigger_levels_now(graph_id, flow, {node_id}, handle, values, missing_is_low=True)
+            if node_id in level:
+                levels[handle] = level[node_id]
+        unknown = frozenset() if keep else frozenset(handles - levels.keys() - {"pause"})
+        if levels or unknown:
+            inputs = countdown_engine.Inputs(**levels, taken=unknown, depth=depth)
+            self._enter_countdown_inputs((graph_id, node_id), next(self._hems_run_ids), inputs, None)
+
+    def _resume_countdowns(self, *, saved: bool = False) -> None:
         """Prune countdown state and tick every countdown without a task (save, restart, reactivation).
 
         A countdown whose sheet is gone or disabled, or whose block a save
         removed, is dropped; disabling a sheet aborts its countdowns silently.
         One whose pause input a save disconnected goes on. A block that is back
         (enabled again, also after a restart, or its removal undone) is shown
-        idle: it may have run before.
+        idle: it may have run before. After a save (*saved*) the start and stop
+        inputs it has added or connected differently take their level as it is.
         """
         now = _countdown_now()
         flows_before = self._countdown_flows
         self._countdown_flows = {
             graph_id: flow for graph_id, (_name, _enabled, flow) in self._graphs.items() if any(node.type == "countdown" for node in flow.nodes)
         }
+        fresh: set[tuple[str, str]] = set()
         for graph_id, (_name, enabled, flow) in self._graphs.items():
             blocks = _countdown_keys(graph_id, flow)
             self._dismiss_countdowns(_countdown_keys(graph_id, flows_before.get(graph_id)) - blocks if enabled else blocks)
@@ -3614,6 +3634,7 @@ class LogicManager:
                 for _graph_id, node_id in back:
                     self._show_countdown_idle(graph_id, node_id, flow)
                     self._timer_dirty.add(graph_id)
+                fresh |= blocks - back
         for graph_id, nodes in list(self._countdowns.items()):
             entry = self._graphs.get(graph_id)
             types = {node.id: node.type for node in entry[2].nodes} if entry is not None else {}
@@ -3638,6 +3659,8 @@ class LogicManager:
                 del self._countdowns[graph_id]
             elif (before := flows_before.get(graph_id)) is not None:
                 self._release_fallen_countdown_inputs(graph_id, entry[2], nodes, before)  # type: ignore[index]
+        for graph_id, node_id in fresh if saved else ():
+            self._take_saved_countdown_levels(graph_id, node_id, flows_before.get(graph_id), self._graphs[graph_id][2])
         for key in [key for key in self._countdown_pending if key[1] not in self._countdowns.get(key[0], {})]:
             self._countdown_pending.pop(key, None)
         self._ensure_countdown_tasks()
@@ -3654,6 +3677,15 @@ class LogicManager:
             self._timer_trigger_signature(before, node_id, handle) != self._timer_trigger_signature(flow, node_id, handle)
             for handle in ("start", "stop")
         )
+
+    def _take_saved_countdown_levels(self, graph_id: str, node_id: str, before: FlowData | None, flow: FlowData) -> None:
+        """Take the level of the start and stop input that a save has added (*before*: the sheet before it) or feeds differently."""
+        if before is None or (graph_id, node_id) not in _countdown_keys(graph_id, before):
+            before = FlowData()
+        for handle in ("start", "stop"):
+            source = _input_source(flow, node_id, handle)
+            if source is not None and self._timer_trigger_signature(before, node_id, handle) != self._timer_trigger_signature(flow, node_id, handle):
+                self._enter_countdown_levels(graph_id, flow, node_id, {handle}, keep=source == _input_source(before, node_id, handle))
 
     def _dismiss_countdowns(self, keys: Iterable[tuple[str, str]]) -> None:
         """These blocks are gone, disabled or reset: older runs show nothing of them any more."""
@@ -10045,7 +10077,7 @@ class LogicManager:
         changed, so an idle timer does not cost a database write on every run.
         With *skip_unchanged* a state equal to the last one written is not written again.
         """
-        if self._restoring:
+        if self._restoring or self._restored:
             return
         hyst = self._hysteresis.get(graph_id) or {}
         timers_dirty = graph_id in self._timer_dirty
@@ -10311,9 +10343,9 @@ class LogicManager:
 
     async def _load_graphs(self) -> None:
         rows = await self._db.fetchall("SELECT id, name, enabled, flow_data, node_state FROM logic_graphs")
-        if self._restoring and self._restored:  # not by a save before the database is replaced
+        if self._restored:  # not by a save before the database is replaced
             # No await from here to the state of the backup: a run from before finds no gap.
-            self._restoring = False
+            self._restored = False
             self._runs_since = next(self._hems_run_ids)
             for graph_id in {*self._countdowns, *self._countdowns_adopted}:
                 self._forget_countdowns(graph_id)
