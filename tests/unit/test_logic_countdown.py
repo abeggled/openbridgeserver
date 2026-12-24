@@ -13,13 +13,22 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from obs.core.event_bus import DataValueEvent
 from obs.logic import countdown as engine
 from obs.logic.countdown import CountdownState
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import _PERSIST_STATE_VERSION, _PERSIST_STATE_VERSION_KEY, LogicManager, _countdown_now, _CountdownRun, _event_decides_level
+from obs.logic.manager import (
+    _PERSIST_STATE_VERSION,
+    _PERSIST_STATE_VERSION_KEY,
+    LogicManager,
+    _countdown_now,
+    _CountdownRun,
+    _event_decides_level,
+    _ical_payload_limit_bytes,
+)
 from obs.logic.models import FlowData
 from obs.logic.validation import validate_timer_durations
 from tests.unit.conftest import node
@@ -5587,6 +5596,278 @@ def test_a_tick_leaves_a_change_to_the_run_of_its_event(clock: _Clock, monkeypat
     asyncio.run(exercise())
 
 
+def _count_actions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What API Clients, Host Checks and Wake-on-LAN blocks sent."""
+    sent: list[str] = []
+    client = httpx.AsyncClient
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(200, json={"ok": True})
+
+    async def resolve_targets(_resolve: object, url: str) -> tuple:
+        return [url], {}, {}
+
+    async def ping(host: str, *_args: object) -> tuple[bool, float]:
+        sent.append(host)
+        return True, 1.0
+
+    monkeypatch.setattr("obs.logic.manager.httpx.AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(receive), **kwargs))
+    monkeypatch.setattr("obs.logic.manager._resolve_api_client_targets_in_worker", resolve_targets)
+    monkeypatch.setattr("obs.logic.manager._ping_host", ping)
+    monkeypatch.setattr("obs.logic.manager._send_wol_packet", lambda mac, *_args: sent.append(mac))
+    return sent
+
+
+_ACTIONS = {
+    "api_client": {"url": "https://receiver.example.org/events", "method": "POST"},
+    "host_check": {"host": "192.0.2.1"},
+    "wake_on_lan": {"mac_address": "02:00:00:00:00:01"},
+}
+
+
+@pytest.mark.parametrize("source", ["on", "running"])
+@pytest.mark.parametrize("kind", list(_ACTIONS))
+def test_a_tick_sends_only_what_the_countdown_feeds(clock: _Clock, monkeypatch: pytest.MonkeyPatch, kind: str, source: str) -> None:
+    """Also, a level that stayed high is no new edge afterwards."""
+    sent = _count_actions(monkeypatch)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[node("on", "const_value", {"value": "true", "data_type": "boolean"}), node("or", "or"), node("act", kind, _ACTIONS[kind])],
+            extra_edges=[
+                _edge("on", "or", "value", "in1"),
+                *([_edge("cd", "or", source, "in2")] if source != "on" else []),
+                _edge("or", "act", "out", "trigger"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        assert sent
+        sent.clear()
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:59"
+        assert len(sent) == (1 if kind == "api_client" and source == "running" else 0)
+        sent.clear()
+        await send(manager, flow, "pause", False)
+        await _settle(manager)
+        assert len(sent) == (1 if kind == "api_client" else 0)
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("kind", list(_ACTIONS))
+def test_a_restored_countdown_sends_nothing_it_does_not_feed(clock: _Clock, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    sent = _count_actions(monkeypatch)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[node("on", "const_value", {"value": "true", "data_type": "boolean"}), node("act", kind, _ACTIONS[kind])],
+            extra_edges=[_edge("on", "act", "value", "trigger")],
+        )
+        _restored(manager, {}, {"cd_total_s": 60, "cd_target": clock.now + 40, "cd_prev_start": True})
+        manager._graphs["g"] = ("G", True, flow)
+        manager._adopt_persisted_countdowns()
+        manager._resume_countdowns()
+        await _settle(manager)
+        assert _texts(manager)[-1] == "00:00:40" and not sent
+        await send(manager, flow, "pause", False)  # the edge was left to it
+        await _settle(manager)
+        assert len(sent) == 1
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize(("kind", "handle"), [("api_client", "success"), ("host_check", "reachable")])
+def test_a_tick_computes_with_the_last_answer_of_a_block_it_does_not_feed(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, kind: str, handle: str, saved: bool
+) -> None:
+    """AND(server answers, countdown running) stays true at a tick, unless the API Client asks something else since."""
+    sent = _count_actions(monkeypatch)
+
+    async def exercise() -> None:
+        manager = _manager()
+        combined = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("on", "const_value", {"value": "true", "data_type": "boolean"}),
+                node("ask", kind, dict(_ACTIONS[kind])),
+                node("and", "and"),
+                node("w_and", "datapoint_write", {"datapoint_id": str(combined)}),
+            ],
+            extra_edges=[
+                _edge("on", "ask", "value", "trigger"),
+                _edge("ask", "and", handle, "in1"),
+                _edge("cd", "and", "running", "in2"),
+                _edge("and", "w_and", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        assert _published_to(manager, combined)[-1][0] is True
+        if saved:
+            flow = flow.model_copy(deep=True)
+            next(item for item in flow.nodes if item.id == "ask").data["method"] = "PUT"
+            manager._graphs["g"] = ("G", True, flow)
+        sent.clear()
+        await _tick(manager, clock, 1)
+        assert not sent and _published_to(manager, combined)[-1][0] is not (saved and kind == "api_client")
+        await _stop_tasks(manager)
+        await manager.stop()
+        manager._forget_countdowns("g")
+        assert not manager._countdown_api_results
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("other", ["ical", "ical_refreshed", "hems", "hems_sent", "running"])
+def test_a_tick_leaves_a_change_to_its_event_also_where_another_block_joins(clock: _Clock, monkeypatch: pytest.MonkeyPatch, other: str) -> None:
+    """OR(object, calendar / Surplus Control / countdown) -> filter: only news from the second input lets a tick take the object's change."""
+    calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OBS//Test//EN\r\nEND:VCALENDAR\r\n"
+
+    async def exercise() -> None:
+        manager = _manager()
+        source, written = uuid.uuid4(), uuid.uuid4()
+        values = {source: 1}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.post = AsyncMock(return_value=MagicMock(status_code=200))
+        monkeypatch.setattr("obs.logic.manager.httpx.AsyncClient", lambda **_: client)
+        kind = other.split("_")[0]
+        url = "https://calendar.example.org/events.ics"
+        second = {
+            "ical": node("second", "ical", {"url": url, "filters": '[{"keyword":"Test"}]'}),
+            "hems": node("second", "hems_surplus"),
+        }.get(kind)
+        from_second = {"ical": ("second", "f0_today"), "hems": ("second", "level")}.get(kind, ("cd", kind))
+        sending: list[bool] = []
+
+        def evaluate(_config: dict, _inputs: dict, state: dict, *_: object) -> dict:
+            state["last_out"] = {"level": 0}
+            return {"level": 0} if sending else {}
+
+        monkeypatch.setattr("obs.logic.executor.hems_surplus.evaluate", evaluate)
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(source)}),
+                *([second] if second else []),
+                node("join", "string_concat", {"count": 2}),
+                node("filter", "change_filter"),
+                node("w", "datapoint_write", {"datapoint_id": str(written)}),
+                node("push", "notify_pushover", {"app_token": "a", "user_key": "u", "message": "m"}),
+            ],
+            extra_edges=[
+                _edge("x", "join", "value", "in_1"),
+                _edge(from_second[0], "join", from_second[1], "in_2"),
+                _edge("join", "filter", "result", "in"),
+                _edge("filter", "w", "changed", "trigger"),
+                _edge("secs", "w", "value", "value"),
+                _edge("filter", "push", "changed", "trigger"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        cached = {
+            "raw": calendar,
+            "fetched_url": url,
+            "_ical_last_attempt_url": url,
+            "_ical_last_attempt_limit": _ical_payload_limit_bytes(second["data"]) if kind == "ical" else 0,
+            "_ical_last_attempt_ts": datetime.now(UTC).timestamp(),
+        }
+        manager._hysteresis["g"] = {"second": cached} if kind == "ical" else {}
+        await send(manager, flow, "x", 1)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+
+        def acted() -> tuple[int, int]:
+            return len(_published_to(manager, written)), client.post.await_count
+
+        before = acted()
+        values[source] = 2
+        if other == "hems_sent":
+            sending.append(True)
+        if other == "ical_refreshed":
+            cached["_ical_last_attempt_ts"] = 0
+            answer = MagicMock(status_code=200, headers=httpx.Headers({"content-type": "text/calendar"}))
+            answer.__aenter__ = AsyncMock(return_value=answer)
+            answer.__aexit__ = AsyncMock(return_value=None)
+            client.stream = MagicMock(return_value=answer)
+            client.aclose = AsyncMock()
+            monkeypatch.setattr("obs.logic.manager._build_ical_fetch_targets", lambda url: ([url], {}, {}))
+            monkeypatch.setattr("obs.logic.manager._read_limited_response_body", AsyncMock(return_value=calendar.encode()))
+        await _tick(manager, clock, 1)
+        async with asyncio.timeout(10):  # the calendar is fetched in a thread
+            while _texts(manager)[-1] != "00:00:59":
+                await asyncio.sleep(0.01)
+        await _settle(manager)
+        news = other in ("ical_refreshed", "hems_sent")
+        once = (before[0] + 1, before[1] + 1)
+        assert acted() == (once if news else before)
+        sending.clear()
+        await send(manager, flow, "x", 2)
+        await _settle(manager)
+        assert acted() == once
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_a_tick_does_not_advance_a_memory_it_does_not_feed(clock: _Clock) -> None:
+    """NOT(memory) -> memory changes with every event, not every second; behind the countdown the value still passes on."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        late = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("mem", "memory"),
+                node("not", "not"),
+                node("mem_cd", "memory"),
+                node("filter", "change_filter"),
+                node("w_late", "datapoint_write", {"datapoint_id": str(late)}),
+            ],
+            extra_edges=[
+                _edge("mem", "not", "out", "in1"),
+                _edge("not", "mem", "out", "in"),
+                _edge("cd", "mem_cd", "running", "in"),
+                _edge("mem_cd", "filter", "out", "in"),
+                _edge("filter", "w_late", "changed", "trigger"),
+                _edge("filter", "w_late", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        before = deepcopy(manager._hysteresis["g"]["mem"])
+        await _tick(manager, clock, 1)
+        assert manager._hysteresis["g"]["mem"] == before
+        assert _published_to(manager, late)[-1][0] is True
+        await _tick(manager, clock, 1)
+        assert manager._hysteresis["g"]["mem"] == before
+        await send(manager, flow, "pause", False)
+        assert manager._hysteresis["g"]["mem"] != before
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
 def test_a_tick_leaves_the_closing_of_a_gate_to_the_run_of_its_event(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
     """A Gate that closes sends its default value once; a tick before the event reaches the sheet must not use that up."""
 
@@ -5634,13 +5915,6 @@ def test_a_tick_leaves_the_closing_of_a_gate_to_the_run_of_its_event(clock: _Clo
 @pytest.mark.parametrize("sent", [True, False])
 def test_a_tick_writes_what_a_hems_block_sends_in_it(clock: _Clock, monkeypatch: pytest.MonkeyPatch, sent: bool) -> None:
     """Its output is news of its own, which no later run may repeat."""
-    execute = GraphExecutor.execute
-
-    def sending(self: GraphExecutor, *args: object, **kwargs: object) -> dict:
-        outputs = execute(self, *args, **kwargs)  # type: ignore[arg-type]
-        outputs["hems"] = {"level": 5, "_emitted": {"level"} if sent else set()}
-        outputs["w_hems"] = {"_write_value": 5}
-        return outputs
 
     async def exercise() -> None:
         manager = _manager()
@@ -5654,7 +5928,7 @@ def test_a_tick_writes_what_a_hems_block_sends_in_it(clock: _Clock, monkeypatch:
         await send(manager, flow, "start", True)
         await _settle(manager)
         manager._event_bus.publish.reset_mock()
-        monkeypatch.setattr(GraphExecutor, "execute", sending)
+        monkeypatch.setattr("obs.logic.executor.hems_surplus.evaluate", lambda *_: {"level": 5} if sent else {})
         await _tick(manager, clock, 1)
         assert _texts(manager) == ["00:00:59"]
         assert len(_published_to(manager, hems)) == (1 if sent else 0)

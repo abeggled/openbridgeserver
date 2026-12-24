@@ -131,9 +131,9 @@ startet den Countdown; nicht verbundene Zeiteingänge zählen als 0. Liefert ein
 Zeiteingang keinen Wert, z. B. weil sein Objekt noch keinen hat, wird der Start ignoriert.
 
 ::: tip Eigenes Logikblatt
-Bei jeder Ausgabe wird das ganze Logikblatt berechnet. Geschrieben oder gestartet wird dabei aber nur,
-was vom Countdown abhängt. Mit Statistikblöcken den Countdown besser auf ein eigenes Blatt legen, damit
-sie unveränderte Werte nicht bei jedem Ausgabetakt erneut zählen.
+Bei jeder Ausgabe wird das ganze Logikblatt berechnet. Geschrieben, gesendet oder gestartet wird
+dabei aber nur, was vom Countdown abhängt. Mit Statistikblöcken den Countdown besser auf ein eigenes
+Blatt legen, damit sie unveränderte Werte nicht bei jedem Ausgabetakt erneut zählen.
 :::
 
 - **Ausgänge:** **Stunden**, **Minuten** und **Sekunden** teilen die Restzeit auf, **Text** zeigt sie

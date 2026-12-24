@@ -335,9 +335,16 @@ class GraphExecutor:
         # Set by LogicManager per graph run: what each countdown block shows
         # (obs.logic.countdown.view, plus the pulses of the run that sends them).
         self.countdowns: dict[str, dict[str, Any]] = {}
-        # Change Filter and Edge Detection blocks this run is no event for: they
-        # report nothing and keep what they remember for the run of the event.
-        self.resting_filters: frozenset[str] = frozenset()
+        # The blocks this run is no event for, set by the manager for a run a
+        # countdown started for itself. An API Client, a Host Check or a
+        # Wake-on-LAN among them does not act and shows its last result
+        # (api_results); a Change Filter or an Edge Detection reports nothing
+        # and keeps what it remembers for the run of the event.
+        self.resting: set[str] = set()
+        self.resting_filters: set[str] = set()
+        self.api_results: dict[str, dict[str, Any]] = {}
+        # Told what a hems_surplus block sends, before the blocks behind it are evaluated.
+        self.on_hems_sent: Callable[[str, list[str]], None] | None = None
         self.app_config = app_config or {}
         self.input_capture = input_capture
         # Parsed/filtered calendar results are runtime-only and intentionally
@@ -600,6 +607,10 @@ class GraphExecutor:
                 if node.type == "python_script":
                     inputs = {port: _replay_known_output_value(val) for port, val in inputs.items()}
                 result = self._eval_node(node, inputs)
+                if node.id in self.resting:
+                    result = self._at_rest(node, result)
+                if node.type == "hems_surplus" and self.on_hems_sent is not None:
+                    self.on_hems_sent(node.id, result["_emitted"])
                 if node.type == "datapoint_write" and _skips_unchanged(edge_map.get(node.id, {}), hems_only_on_change):
                     # A Write Object fed straight from a hems_surplus block with
                     # "output only on change" (and no trigger of its own) gets the
@@ -642,6 +653,18 @@ class GraphExecutor:
         if commit_memory:
             self._commit_memory_inputs(outputs, input_overrides, edge_map)
         return outputs
+
+    def _at_rest(self, node: LogicNode, result: dict[str, Any]) -> dict[str, Any]:
+        """*result* of a block that must not act in this run, though its trigger may be high."""
+        if node.type not in ("api_client", "host_check", "wake_on_lan") or not self._to_bool(result["_trigger"]):
+            return result
+        shown: dict[str, Any] = {}
+        if node.type == "api_client":
+            shown = {port: _replay_known_output_value(value) for port, value in self.api_results.get(node.id, {}).items()}
+        elif node.type == "host_check":
+            state = self.hysteresis_state.get(node.id) or {}
+            shown = {"reachable": state.get("hc_last_reachable", False), "latency_ms": state.get("hc_last_latency_ms")}
+        return {**result, **shown, "_trigger": False}
 
     @staticmethod
     def _resolve_effective_inputs(node: LogicNode, inputs: dict[str, Any], executor: GraphExecutor | None = None) -> dict[str, Any]:
