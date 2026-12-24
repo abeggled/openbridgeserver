@@ -145,6 +145,50 @@ im selben Lauf aus, der auch den Impuls startet, schreibt es noch den Zustand vo
 - **Löschen:** Wird das Logikblatt oder der Impuls-Block gelöscht, endet auch der Impuls; ein
   Datenpunkt, den er geschrieben hat, behält seinen letzten Wert.
 
+## Countdown {#logic-block-countdown}
+
+Zählt eine Restzeit herunter und gibt sie als Zahl und als fertigen Text aus — z. B. für
+„Bewässerung läuft noch 20 Minuten“ oder die Restlaufzeit der Sauna. Eine steigende Flanke oder ein
+erneutes Wahr-Telegramm am Eingang **Start** übernimmt **Stunden**, **Minuten** und **Sekunden** und
+startet den Countdown; nicht verbundene Zeiteingänge zählen als 0. Liefert ein verbundener
+Zeiteingang keinen Wert, z. B. weil sein Objekt noch keinen hat, wird der Start ignoriert.
+
+::: tip Eigenes Logikblatt
+Bei jeder Ausgabe wird das ganze Logikblatt berechnet. Geschrieben, gesendet oder gestartet wird
+dabei aber nur, was vom Countdown abhängt. Mit Statistikblöcken den Countdown besser auf ein eigenes
+Blatt legen, damit sie unveränderte Werte nicht bei jedem Ausgabetakt erneut zählen.
+:::
+
+- **Ausgänge:** **Stunden**, **Minuten** und **Sekunden** teilen die Restzeit auf, **Text** zeigt sie
+  formatiert, **Restzeit (s)** und **Fortschritt (%)** eignen sich für Balken und Vergleiche.
+  **Läuft** ist auch während einer Pause wahr.
+- **Ende und Abbruch:** Bei 0 löst **Abgelaufen** einmal aus. **Stopp** vor dem Ablauf löst
+  stattdessen **Abgebrochen** aus. Kommen Start und Stopp im selben Durchlauf, gewinnt Stopp. Ein
+  Start mit der Dauer 0 löst **Abgelaufen** sofort aus. Beide Ausgänge sind Impulse: Ein
+  angeschlossenes **Objekt schreiben** schreibt nur, wenn sie auslösen.
+- **Pause:** Solange der Eingang wahr ist, bleibt die Restzeit stehen; danach läuft sie ohne Verlust
+  weiter.
+- **Bei erneutem Start:** **Neu starten** beginnt mit der vollen Zeit neu, **Ignorieren** ignoriert
+  den Start, **Zeit addieren** addiert die neue Zeit zur Restzeit, **Neu starten, wenn länger**
+  startet nur neu, wenn die neue Zeit länger ist als die Restzeit.
+- **Ausgabetakt (s):** Abstand der Ausgaben in Sekunden, mindestens 0,5. Das
+  Logikblatt läuft nur, wenn sich die angezeigte Restzeit ändert.
+- **Textformat:** `hh:mm:ss`, `mm:ss` oder automatisch (Stunden nur bei Bedarf).
+- **Ruhetext:** Ohne laufenden Countdown zeigt **Text** den Wert des Eingangs **Ruhetext**, sonst den
+  konfigurierten Ruhetext.
+- **Nach Server-Neustart:** **Fortsetzen** setzt den Countdown mit der richtigen
+  Restzeit fort; ist er inzwischen abgelaufen, löst **Abgelaufen** einmal nach. **Abbrechen**
+  verwirft ihn. Ist **Zustand über Neustart erhalten** aus, wird sein Zustand nicht gespeichert. In
+  beiden Fällen gibt der Block nach dem Neustart einmal den Ruhezustand aus. Startet der ganze
+  Rechner neu, bestimmt seine Uhr die Restzeit. Geht sie falsch, wird die Restzeit korrigiert, sobald
+  die Uhr gestellt ist; ist das nicht eindeutig möglich, endet der Countdown eher zu früh als zu spät.
+- **Deaktivieren oder Löschen** des Logikblatts verwirft den Countdown, ohne **Abgebrochen**
+  auszulösen. Nach dem erneuten Aktivieren gibt der Block einmal den Ruhezustand aus; ein Start, der
+  noch wahr ist, startet ihn nicht. Hängt der Start an einem Block, der erst mit einem Ereignis einen
+  Wert liefert (z. B. **Python Script**), zählt das erste Ereignis, das ihn wahr macht, als Start.
+- **Speichern** eines Logikblatts löst weder Start noch Stopp aus, auch wenn der Eingang danach wahr
+  ist, etwa weil der Block neu ist oder anders verbunden wurde. Erst das nächste Ereignis zählt.
+
 ## Betriebsstunden {#logic-block-operating-hours}
 
 Zählt Betriebsstunden, solange der **Aktiv**-Eingang wahr ist. Der **Reset**-Eingang setzt den
