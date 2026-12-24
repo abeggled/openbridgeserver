@@ -730,7 +730,7 @@ async def import_db(
         try:
             from obs.logic.manager import get_logic_manager
 
-            await get_logic_manager().stop()
+            await get_logic_manager().stop(restoring=True)
         except Exception:
             logger.exception("Logic engine stop before DB restore failed — continuing restore anyway")
 

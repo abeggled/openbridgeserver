@@ -2120,12 +2120,13 @@ class LogicManager:
         # what that and older runs show of it is outdated.
         self._countdown_cutoffs: dict[tuple[str, str], int] = {}
         self._countdowns_on_hold = False  # start(hold_countdowns=True) until release_countdowns()
-        self._stopped = False  # between stop() and start(), when a restore may replace the saved state
-        self._countdowns_since = 0  # the same for all of them: the last run before start()
+        # The last run before a restore replaced the database: it and older ones neither save
+        # their state nor touch a countdown any more.
+        self._runs_since = 0
         # Countdowns whose pulse waits for an older run to read its inputs.
         self._countdowns_held: set[tuple[str, str]] = set()
-        # Per sheet the blocks still to show idle -> are their start and stop levels to be read?
-        self._countdowns_to_show_idle: dict[str, dict[str, bool]] = {}
+        # Per sheet the blocks still to show idle.
+        self._countdowns_to_show_idle: dict[str, set[str]] = {}
         # Sheets whose persisted countdown state has been taken over.
         self._countdowns_adopted: set[str] = set()
         # application-level config (e.g. timezone) — loaded from app_settings table
@@ -2145,14 +2146,11 @@ class LogicManager:
         release_countdowns(): the adapters that take it to the devices are not
         connected yet.
         """
-        self._stopped = False
         self._countdowns_on_hold = hold_countdowns
         self._hems_stopping = False
         self._timers_stopping = False
         await self._load_app_config()
-        # Started again after a database restore, the countdowns are those of the backup;
-        # a run from before (stop() does not wait for all of them) must not touch these.
-        self._countdowns_since = next(self._hems_run_ids)
+        # Started again after a database restore, the countdowns are those of the backup.
         for graph_id in list(self._countdowns_adopted):
             self._forget_countdowns(graph_id)
         kept, self._hysteresis = self._hysteresis, {}
@@ -2181,7 +2179,12 @@ class LogicManager:
         self._ensure_countdown_tasks()
         await self._show_idle_countdowns()
 
-    async def stop(self) -> None:
+    async def stop(self, *, restoring: bool = False) -> None:
+        """Stop all schedulers and save what is pending.
+
+        *restoring*: the database is replaced next. What this does not wait for,
+        a run at an API client, must then leave the restored state alone.
+        """
         from obs.core.event_bus import DataPointRenamedEvent, DataValueEvent
 
         self._event_bus.unsubscribe(DataValueEvent, self._on_value_event)
@@ -2222,7 +2225,8 @@ class LogicManager:
         self._timer_dirty.update(graph_id for graph_id, nodes in self._countdowns.items() if any(state.active for state in nodes.values()))
         # Pending timers resume after the restart only from what is saved.
         await self._persist_dirty_timers()
-        self._stopped = True
+        if restoring:
+            self._runs_since = next(self._hems_run_ids)
 
     async def reload(self, *, show_idle_countdowns: bool = True) -> None:
         """Reload graph cache from DB and restart cron schedulers."""
@@ -2774,8 +2778,20 @@ class LogicManager:
                     if levels.get(node.id) is False:
                         self._set_timer_level(graph_id, node, False)
 
-    def _trigger_levels_now(self, graph_id: str, flow: FlowData, node_ids: set[str], handle: str = "trigger") -> dict[str, bool]:
+    def _trigger_levels_now(
+        self,
+        graph_id: str,
+        flow: FlowData,
+        node_ids: set[str],
+        handle: str = "trigger",
+        values: dict[str, Any] | None = None,
+        *,
+        missing_is_low: bool = False,
+    ) -> dict[str, bool]:
         """The level at the trigger input *handle* of the blocks *node_ids* as the registry now stands.
+
+        *values*, by data point id, are those of an event the registry may not have stored yet.
+        With *missing_is_low* a Read Object without a value counts as it does in a run: as false.
 
         A side-effect-free pass like initialize_graph's. A trigger behind a Read
         Object without a value, a block excluded from initialization (actions,
@@ -2789,6 +2805,9 @@ class LogicManager:
                 unknown.add(node.id)
             if node.type != "datapoint_read":
                 continue
+            if values and node.data.get("datapoint_id") in values:
+                seeds[node.id] = {"value": values[node.data["datapoint_id"]], "changed": False}
+                continue
             value_state = None
             try:
                 value_state = self._registry.get_value(uuid.UUID(node.data.get("datapoint_id") or ""))
@@ -2796,7 +2815,7 @@ class LogicManager:
                 pass
             if value_state is not None and value_state.value is not None:
                 seeds[node.id] = {"value": value_state.value, "changed": False}
-            else:
+            elif not missing_is_low:
                 unknown.add(node.id)
         effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
         unknown.update(edge.target for edge in effective if edge.sourceHandle == "changed" and edge.target not in node_ids)
@@ -2829,7 +2848,7 @@ class LogicManager:
         for node_id, (source_id, source_handle) in sources.items():
             source_out = outputs.get(source_id, {})
             value = GraphExecutor._get_output_value(source_out, source_handle)
-            if "__error__" not in source_out and value is not None:
+            if "__error__" not in source_out and (value is not None or missing_is_low):
                 levels[node_id] = GraphExecutor._to_bool(value)
         return levels
 
@@ -3320,7 +3339,7 @@ class LogicManager:
 
     def _countdown_cutoff(self, key: tuple[str, str]) -> int:
         """The tag up to which runs have nothing to say about this countdown any more."""
-        return max(self._countdowns_since, self._countdown_cutoffs.get(key, 0))
+        return max(self._runs_since, self._countdown_cutoffs.get(key, 0))
 
     def _countdown_stale_handles(self, graph_id: str, node_id: str, order: tuple[int, int], output: dict[str, Any]) -> set[str]:
         """The levels in *output* of the run *order* that are outdated by now: a newer run has written them differently."""
@@ -3429,7 +3448,7 @@ class LogicManager:
                 if node.type != "countdown":
                     continue
                 if restart and node.data.get("persist_state") is False:
-                    self._show_countdown_idle(graph_id, node.id)
+                    self._show_countdown_idle(graph_id, node.id, flow)
                 saved = hyst.pop(node.id, None)
                 if not adopting or not isinstance(saved, dict) or node.data.get("persist_state") is False:
                     if isinstance(saved, dict):
@@ -3442,7 +3461,7 @@ class LogicManager:
                     state.total_s = 0
                     state.pulses.clear()
                     self._timer_dirty.add(graph_id)
-                    self._countdowns_to_show_idle.setdefault(graph_id, {})[node.id] = False
+                    self._countdowns_to_show_idle.setdefault(graph_id, set()).add(node.id)
                     show = False
                 elif state.active:
                     self._countdown_reported[(graph_id, node.id)] = {"running": (0, True)}  # no news after the restart
@@ -3467,11 +3486,16 @@ class LogicManager:
             self._release_fallen_countdown_inputs(graph_id, flow, restored)
 
     def _release_fallen_countdown_inputs(
-        self, graph_id: str, flow: FlowData, states: dict[str, countdown_engine.CountdownState], before: FlowData | None = None
+        self,
+        graph_id: str,
+        flow: FlowData,
+        states: dict[str, countdown_engine.CountdownState],
+        before: FlowData | None = None,
+        values: dict[str, Any] | None = None,
     ) -> None:
         """Take the inputs that are no longer high (_fallen_countdown_inputs) as low; without its pause a countdown goes on."""
         for handle in ("start", "stop", "pause"):
-            for node_id in self._fallen_countdown_inputs(graph_id, flow, states, handle, before):
+            for node_id in self._fallen_countdown_inputs(graph_id, flow, states, handle, before, values):
                 if handle == "pause":
                     countdown_engine.set_pause(states[node_id], False, _countdown_now())
                 else:
@@ -3480,7 +3504,13 @@ class LogicManager:
                 self._timer_dirty.add(graph_id)
 
     def _fallen_countdown_inputs(
-        self, graph_id: str, flow: FlowData, states: dict[str, countdown_engine.CountdownState], handle: str, before: FlowData | None = None
+        self,
+        graph_id: str,
+        flow: FlowData,
+        states: dict[str, countdown_engine.CountdownState],
+        handle: str,
+        before: FlowData | None = None,
+        values: dict[str, Any] | None = None,
     ) -> set[str]:
         """The blocks whose input *handle* was last seen high, but is no longer.
 
@@ -3499,7 +3529,7 @@ class LogicManager:
             # A change further up behind an unknown level (a Memory) is no fall: the level may well still be high.
             rewired = {node_id for node_id in high if source(before, node_id) != source(flow, node_id)}
             high = {node_id for node_id in high if old[node_id] != new[node_id]}
-        levels = self._trigger_levels_now(graph_id, flow, high, handle) if high else {}
+        levels = self._trigger_levels_now(graph_id, flow, high, handle, values) if high else {}
         return {node_id for node_id in high if levels.get(node_id, node_id not in rewired) is False}
 
     async def _show_idle_countdowns(self) -> None:
@@ -3513,8 +3543,7 @@ class LogicManager:
             return
         while (graph_id := next(iter(self._countdowns_to_show_idle.keys() & self._graphs.keys()), None)) is not None:
             await self.initialize_graph(graph_id, idle_countdowns=self._countdowns_to_show_idle.pop(graph_id))
-            self._timer_dirty.add(graph_id)  # with the levels read, or a restart would take one that stayed high as a new edge
-            await self._persist_dirty_timers()
+        await self._persist_dirty_timers()  # the levels taken, or a restart would take one that stayed high as a new edge
 
     def _countdown_active(self, graph_id: str, node_id: str) -> bool:
         state = self._countdowns.get(graph_id, {}).get(node_id)
@@ -3526,23 +3555,17 @@ class LogicManager:
         history = self._countdown_histories.get((graph_id, node_id))
         return (state.unread if state is not None else set()) | (history.unread if history is not None else set())
 
-    def _read_idle_countdown_levels(self, graph_id: str, node_id: str, output: dict[str, Any], unknown: set[str]) -> None:
-        """Take the start and stop level of a block without saved state from the initialization pass.
+    async def _release_countdowns(self, graph_id: str, values: dict[str, Any]) -> None:
+        """After an initialization pass, which leaves the countdowns alone: go on with one whose pause is over.
 
-        An input in *unknown* (its source is not evaluated there) stays unread,
-        and both do while a run is on its way that may have raised them.
+        A paused countdown has no tick that would see it. Also takes a start or
+        stop that fell as low, or its next rise would be none.
         """
-        state = self._countdowns.get(graph_id, {}).get(node_id)
-        if state is None or self._countdown_awaits_inputs(graph_id, node_id, max(self._countdown_open_runs.get(graph_id, ()), default=0)):
-            return
-        if "start" not in unknown:
-            state.prev_start = GraphExecutor._to_bool(output.get("_start"))
-        if "stop" not in unknown:
-            state.prev_stop = GraphExecutor._to_bool(output.get("_stop"))
-        state.unread &= unknown
-        self._countdown_histories.pop((graph_id, node_id), None)
-        if state.idle:
-            self._drop_idle_countdown(graph_id, node_id, state)
+        entry, states = self._graphs.get(graph_id), self._countdowns.get(graph_id)
+        if entry is not None and entry[1] and states:
+            self._release_fallen_countdown_inputs(graph_id, entry[2], states, values=values)
+            self._ensure_countdown_tasks()
+            await self._persist_dirty_timers()
 
     def _resume_countdowns(self) -> None:
         """Prune countdown state and tick every countdown without a task (save, restart, reactivation).
@@ -3564,8 +3587,9 @@ class LogicManager:
             if enabled:
                 back = blocks if (graph_id, None) in self._countdowns_unshown else blocks & self._countdowns_unshown
                 self._countdowns_unshown -= {*back, (graph_id, None)}
-                for key in back:
-                    self._show_countdown_idle(*key)
+                for _graph_id, node_id in back:
+                    self._show_countdown_idle(graph_id, node_id, flow)
+                    self._timer_dirty.add(graph_id)
         for graph_id, nodes in list(self._countdowns.items()):
             entry = self._graphs.get(graph_id)
             types = {node.id: node.type for node in entry[2].nodes} if entry is not None else {}
@@ -3612,18 +3636,23 @@ class LogicManager:
         for key in keys:
             self._countdown_cutoffs[key] = next(self._hems_run_ids)
             self._countdowns_unshown.add(key)
-            self._countdowns_to_show_idle.get(key[0], {}).pop(key[1], None)
+            self._countdowns_to_show_idle.get(key[0], set()).discard(key[1])
 
-    def _show_countdown_idle(self, graph_id: str, node_id: str) -> None:
-        """Have the initialization pass show a block without state idle and read its input levels.
+    def _show_countdown_idle(self, graph_id: str, node_id: str, flow: FlowData) -> None:
+        """Have the initialization pass show a block without state idle, and take its input levels as they are now.
 
-        They are taken as high until they are read, so that a start that stayed
-        true starts nothing.
+        So a start that stayed true starts nothing.
         """
-        self._countdowns_to_show_idle.setdefault(graph_id, {})[node_id] = True
-        self._countdowns.setdefault(graph_id, {})[node_id] = countdown_engine.CountdownState(
-            prev_start=True, prev_stop=True, unread={"start", "stop"}
-        )
+        self._countdowns_to_show_idle.setdefault(graph_id, set()).add(node_id)
+        state = countdown_engine.CountdownState()
+        for handle in ("start", "stop"):
+            if self._countdown_input_wired(graph_id, node_id, handle):
+                level = self._trigger_levels_now(graph_id, flow, {node_id}, handle, missing_is_low=True).get(node_id)
+                setattr(state, f"prev_{handle}", level is not False)
+                if level is None:
+                    state.unread.add(handle)
+        if not state.idle:
+            self._countdowns.setdefault(graph_id, {})[node_id] = state
 
     def _drop_countdown_runtime(self, key: tuple[str, str]) -> None:
         task = self._countdown_tasks.pop(key, None)
@@ -4307,6 +4336,7 @@ class LogicManager:
                 # fires because a different sheet was saved. The cascade
                 # depth guard above still bounds chains between sheets.
                 await self.initialize_graph(graph_id, logic_depth=logic_depth, seed_overrides={dp_id: event.value})
+                await self._release_countdowns(graph_id, {dp_id: event.value})
                 continue
             await self._execute_graph(graph_id, name, flow, overrides, logic_depth=logic_depth)
 
@@ -4422,7 +4452,7 @@ class LogicManager:
         logic_depth: int = 0,
         seed_overrides: dict[str, Any] | None = None,
         *,
-        idle_countdowns: dict[str, bool] | None = None,
+        idle_countdowns: set[str] | None = None,
     ) -> None:
         """Seed Read Object nodes with their current registry values right
         after a graph is saved or activated (issue #1031).
@@ -4443,8 +4473,7 @@ class LogicManager:
 
         With *idle_countdowns* the pass runs after a restart instead (issue
         #1165): it publishes only what descends from a level output of these
-        countdown blocks, shown idle. The value tells whether to take the
-        block's start and stop levels from this pass.
+        countdown blocks, shown idle.
         """
         entry = self._graphs.get(graph_id)
         if not entry:
@@ -4771,12 +4800,6 @@ class LogicManager:
                             settled = False
                 if settled:
                     break
-
-            for node_id in idle_ids:
-                if idle_countdowns and idle_countdowns[node_id]:
-                    unevaluated = excluded_ids | _downstream_closure(excluded_ids, all_edges_init)
-                    unknown = {e.targetHandle for e in all_edges_init if e.target == node_id and e.source in unevaluated}
-                    self._read_idle_countdown_levels(graph_id, node_id, outputs.get(node_id, {}), unknown)
 
             # Start/stop the operating-hours accumulators exactly like
             # _execute_graph's _apply_operating_hours_state, but only for
@@ -9920,7 +9943,8 @@ class LogicManager:
 
         # ── Persist node state (statistics / hysteresis) to DB ───────────
         # A countdown runs the sheet every second: no write if that changed nothing.
-        await self._persist_node_state(graph_id, skip_unchanged=bool(overrides) and overrides.keys() <= _countdown_ids)
+        if run_tag > self._runs_since:
+            await self._persist_node_state(graph_id, skip_unchanged=bool(overrides) and overrides.keys() <= _countdown_ids)
 
         # Select each node's capture from the execution pass whose output was
         # retained. Async replay passes may execute unrelated branches whose
@@ -9988,10 +10012,7 @@ class LogicManager:
         A sheet without hysteresis state is written only when its timer state
         changed, so an idle timer does not cost a database write on every run.
         With *skip_unchanged* a state equal to the last one written is not written again.
-        A run that outlasts stop() saves nothing: the row may be that of a restored backup by then.
         """
-        if self._stopped:
-            return
         hyst = self._hysteresis.get(graph_id) or {}
         timers_dirty = graph_id in self._timer_dirty
         if not hyst and not timers_dirty:
