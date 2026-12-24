@@ -17,6 +17,7 @@ MISSING_NODE_TYPE = "missing_node"
 _DURATION_FIELDS = {
     "timer_delay": ("delay_s", 0),
     "timer_pulse": ("duration_s", 0),
+    "countdown": ("output_interval_s", 0.5),
     "api_client": ("timeout_s", 1),
 }
 

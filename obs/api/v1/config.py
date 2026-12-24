@@ -17,6 +17,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -687,12 +688,22 @@ async def export_db(
     )
 
 
+_db_restore_lock = asyncio.Lock()
+
+
+async def _one_db_restore_at_a_time() -> AsyncIterator[None]:
+    """A second upload waits: it must neither stop nor release what the first one has stopped."""
+    async with _db_restore_lock:
+        yield
+
+
 @router.post("/import/db", status_code=status.HTTP_200_OK)
 async def import_db(
     request: Request = None,  # type: ignore[assignment]
     file: UploadFile = File(...),
     _admin: str = Depends(get_admin_user),
     db: Database = Depends(lambda: get_db()),
+    _turn: None = Depends(_one_db_restore_at_a_time),
 ) -> dict:
     """SQLite-Datenbank aus hochgeladener Datei wiederherstellen.
 
@@ -703,6 +714,7 @@ async def import_db(
 
     dst_path = get_settings().database.path
     audit_context = build_audit_context(request, _admin)
+    db_replaced = False
     db_disconnected = False
     operation_succeeded = False
     knx_health_suspended = False
@@ -730,7 +742,7 @@ async def import_db(
         try:
             from obs.logic.manager import get_logic_manager
 
-            await get_logic_manager().stop()
+            await get_logic_manager().stop(restoring=True)
         except Exception:
             logger.exception("Logic engine stop before DB restore failed — continuing restore anyway")
 
@@ -754,6 +766,7 @@ async def import_db(
                 src_conn = sqlite3.connect(tmp.name)
                 dst_conn = sqlite3.connect(dst_path)
                 src_conn.backup(dst_conn)
+                db_replaced = True
                 dst_conn.close()
                 src_conn.close()
             except Exception as exc:
@@ -777,12 +790,12 @@ async def import_db(
         except Exception:
             logger.exception("KNX diagnostics reload after DB restore failed")
 
-        # Logic Engine neu starten
+        # Logic Engine neu starten — vor den Adaptern, damit sie deren erste Werte sieht. Countdowns
+        # aus dem Backup warten auf die Adapter: Was sie schreiben, soll die Geräte erreichen (#1165)
         try:
             from obs.logic.manager import get_logic_manager
 
-            logic_mgr = get_logic_manager()
-            await logic_mgr.start()
+            await get_logic_manager().start(hold_countdowns=True)
         except Exception:
             logger.exception("Logic engine restart after DB restore failed")
 
@@ -797,6 +810,13 @@ async def import_db(
             adapters_restarted = len(adapter_registry.get_all_instances())
         except Exception:
             logger.exception("Adapter restart after DB restore failed")
+        finally:
+            try:
+                from obs.logic.manager import get_logic_manager
+
+                await get_logic_manager().release_countdowns()
+            except Exception:
+                logger.exception("Countdown restart after DB restore failed")
 
         # Update-Kanal und -Status (#1370) gehören zur Installation, nicht zum Backup:
         # zurückschreiben und die Systemdatenpunkte neu befüllen — erst nach dem
@@ -821,6 +841,12 @@ async def import_db(
         if db_disconnected:
             await db.connect()
             db_disconnected = False
+        try:
+            from obs.logic.manager import get_logic_manager
+
+            get_logic_manager().restore_failed(replaced=db_replaced)
+        except Exception:
+            logger.exception("Logic engine: resuming after a failed DB restore failed")
         if knx_health_suspended:
             # The restore failed: the diagnostics run on with the database that is back now.
             try:
@@ -1231,7 +1257,8 @@ async def import_config(
             for graph_id in imported_graph_ids:
                 manager.invalidate_cache(graph_id)
                 await manager.reset_node_state(graph_id)
-            await manager.reload()
+            # initialize_graphs below shows the dropped countdowns idle, once the adapters are back.
+            await manager.reload(show_idle_countdowns=False)
         except Exception as exc:
             logger.exception("Logic manager reload failed")
             result.errors.append(f"Logic manager reload: {exc}")
