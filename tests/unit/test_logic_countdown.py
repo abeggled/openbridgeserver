@@ -4285,6 +4285,7 @@ def test_a_start_level_nobody_has_read_yet_rises_with_an_event_that_reaches_it(c
 
     async def exercise() -> None:
         manager = _manager()
+        manager._registry.get_value.side_effect = lambda _dp: SimpleNamespace(value=False, quality="good", ts=None)
         flow = _flow(
             {"persist_state": through == "enabled"},
             seconds=60,
@@ -4526,6 +4527,7 @@ def test_a_start_that_raised_an_unread_level_counts_when_it_was_overtaken(clock:
 
     async def exercise() -> None:
         manager = _manager()
+        manager._registry.get_value.side_effect = lambda _dp: SimpleNamespace(value=False, quality="good", ts=None)
         flow = _flow(
             seconds=60,
             extra_nodes=[
@@ -5286,6 +5288,145 @@ def test_two_events_on_their_way_and_a_read_object_without_an_object(clock: _Clo
         assert not manager._countdown_events_coming and manager._countdown_values["g"][str(x)] == 2
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("handle", ["start", "stop", "pause"])
+def test_an_object_without_a_value_after_a_restart_moves_nothing_behind_a_not(clock: _Clock, handle: str, known: bool) -> None:
+    """Contact -> NOT -> input: only a telegram, or a value the object has, raises it."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        contact, other = uuid.uuid4(), uuid.uuid4()
+        manager._registry.get_value.side_effect = lambda dp: (
+            SimpleNamespace(value=False, quality="good", ts=None) if known and dp == contact else None
+        )
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("contact", "datapoint_read", {"datapoint_id": str(contact)}),
+                node("other", "datapoint_read", {"datapoint_id": str(other)}),
+                node("not", "not"),
+            ],
+            extra_edges=[_edge("contact", "not", "value", "in1"), _edge("not", "cd", "out", handle)],
+        )
+        saved = CountdownState(total_s=600, target=clock.now + 300)
+        _rows(manager, _row(flow, state={} if handle == "start" else {"cd": engine.to_persisted(saved)}))
+        await manager.start()
+        await _settle(manager)
+        flow = manager._graphs["g"][2]
+
+        def moved() -> bool:
+            state = manager._countdowns.get("g", {}).get("cd", CountdownState())
+            return {"start": state.active, "stop": not state.active, "pause": state.paused}[handle]
+
+        await manager._execute_graph("g", "G", flow, _event("other", 1))
+        assert moved() is known
+        await manager._execute_graph("g", "G", flow, _event("contact", False))
+        assert moved()
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("gate", ["and", "or"])
+def test_a_gate_with_an_object_without_a_value_follows_the_other_input(clock: _Clock, gate: str) -> None:
+    """AND: the held start stays as it was saved. OR: motion alone starts, and starts again."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        motion, missing = uuid.uuid4(), uuid.uuid4()
+        flow = _and_start(motion, missing, gate)
+        saved = CountdownState(total_s=600, target=clock.now + 300, prev_start=True) if gate == "and" else CountdownState()
+        _rows(manager, _row(flow, state={"cd": engine.to_persisted(saved)}))
+        await manager.start()
+        await _settle(manager)
+        flow = manager._graphs["g"][2]
+        await manager._execute_graph("g", "G", flow, _event("motion", True))
+        state = manager._countdowns["g"]["cd"]
+        assert state.prev_start and engine.remaining(state, clock.now) == (300 if gate == "and" else 60)
+        await manager._execute_graph("g", "G", flow, _event("motion", False))
+        assert not state.prev_start  # low whatever the other object is
+        if gate == "or":
+            clock.now += 10
+            await manager._execute_graph("g", "G", flow, _event("motion", True))
+            assert engine.remaining(state, clock.now) == 60
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_an_initialization_with_a_value_the_object_refuses_changes_nothing(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns()
+        pause = next(n for n in flow.nodes if n.id == "pause").data["datapoint_id"]
+        state = CountdownState(total_s=60, target=clock.now + 60)
+        manager._countdowns["g"] = {"cd": state}
+        manager._registry.get.side_effect = lambda _dp: SimpleNamespace(data_type="BOOLEAN")
+        before = dict(manager._countdown_values["g"])
+        await _initialized(manager, flow, "pause", 1.0)
+        assert not state.paused and manager._countdown_values["g"] == before
+        manager._run_value_event = AsyncMock()  # type: ignore[method-assign]
+        for value, known in ((1.0, before[pause]), (True, True)):
+            await manager._on_value_event(DataValueEvent(datapoint_id=uuid.UUID(pause), value=value, quality="good", source_adapter="mqtt"))
+            assert manager._countdown_values["g"][pause] is known
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("dropped", [{"persist_state": False}, {"on_server_restart": "cancel"}])
+def test_a_countdown_the_restart_dropped_starts_no_other(clock: _Clock, dropped: dict) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        other = node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})
+        flow = FlowData.model_validate(
+            {
+                "nodes": [node("a", "countdown", dropped), node("not", "not"), node("b", "countdown", {"default_seconds": 60}), other],
+                "edges": [_edge("a", "not", "running", "in1"), _edge("not", "b", "out", "start")],
+            }
+        )
+        _rows(manager, _row(flow, state={"a": engine.to_persisted(CountdownState(total_s=600, target=clock.now + 300))}))
+        await manager.start()
+        await _settle(manager)
+        assert manager._countdowns["g"]["b"] == CountdownState(prev_start=True)
+        await manager._execute_graph("g", "G", manager._graphs["g"][2], _event("other", 1))
+        assert not manager._countdown_active("g", "b")
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_the_old_countdowns_stay_halted_when_the_backup_cannot_be_loaded(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        _rows(manager, _row(flow))
+        await manager.start()
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await manager.stop(restoring=True)
+        manager._db.fetchall = AsyncMock(side_effect=RuntimeError("no such table"))
+        with pytest.raises(RuntimeError, match="no such table"):
+            await manager.start(hold_countdowns=True)
+        await manager.release_countdowns()
+        assert manager._countdown_active("g", "cd") and not manager._countdown_tasks
+
+    asyncio.run(exercise())
+
+
+def test_a_clock_step_is_followed_once_even_if_it_cannot_be_saved(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    offset = 0.0
+    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+    manager = _manager()
+    state = CountdownState(total_s=60, target=clock.now + 60)
+    manager._countdown_saved_offsets["g"] = 0.0
+    assert not manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
+    offset = 100.0
+    assert manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
+    assert not manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
 
 
 def test_a_dropped_countdown_does_not_hand_its_pulse_to_the_next_one(clock: _Clock) -> None:

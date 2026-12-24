@@ -969,8 +969,10 @@ def _event_decides_level(
     fresh: dict[str, set[str]],
     node_id: str,
     handle: str,
+    *,
+    high: bool = True,
 ) -> bool:
-    """Could the high level at this input be low, had the event brought other values?
+    """Could the *high* level at this input be low (or the low one high), had the event brought other values?
 
     Not if a sibling input holds it, as in OR(NOT pulse, motion), or a closed
     Gate that retains it. *fresh* are the inputs the event reached
@@ -1022,7 +1024,7 @@ def _event_decides_level(
                 results[(node.id, "out")] = probe._eval_node(node, GraphExecutor._resolve_effective_inputs(node, inputs))["out"]
             except (TypeError, ValueError, OverflowError):
                 results[(node.id, "out")] = None  # as in the run itself: a gate with a broken configuration
-        if not GraphExecutor._to_bool(level(origins[node_id][handle], results)):
+        if GraphExecutor._to_bool(level(origins[node_id][handle], results)) is not high:
             return True
     return False
 
@@ -3462,7 +3464,9 @@ class LogicManager:
         if (wake := self._countdown_wakes.get(key)) is not None:
             wake.set()
         task = self._countdown_tasks.get(key)
-        if (task is None or task.done()) and not self._timers_stopping and not self._countdowns_on_hold:
+        # Not while a restored database is not loaded: these would be the countdowns of the old one.
+        halted = self._timers_stopping or self._countdowns_on_hold or self._restoring or self._restored
+        if (task is None or task.done()) and not halted:
             self._countdown_tasks[key] = asyncio.create_task(self._run_countdown(graph_id, node_id), name=f"countdown-{graph_id[:8]}-{node_id[:8]}")
 
     def _countdown_states_to_persist(self, graph_id: str, node_ids: set[str] | None, *, changed: bool = True) -> dict[str, dict[str, Any]]:
@@ -3498,6 +3502,7 @@ class LogicManager:
         now, offset = _countdown_now(), _countdown_wall_offset()
         for graph_id, (_name, _enabled, flow) in list(self._graphs.items()):
             restored: dict[str, countdown_engine.CountdownState] = {}
+            dropped: set[str] = set()
             adopting = graph_id not in self._countdowns_adopted
             self._countdowns_adopted.add(graph_id)
             hyst = self._hysteresis.get(graph_id) or {}
@@ -3517,6 +3522,7 @@ class LogicManager:
                     state.pulses.clear()
                     self._timer_dirty.add(graph_id)
                     self._countdowns_to_show_idle.setdefault(graph_id, set()).add(node.id)
+                    dropped.add(node.id)
                     show = False
                 elif state.active:
                     self._countdown_reported[(graph_id, node.id)] = {"running": (0, True)}  # no news after the restart
@@ -3539,6 +3545,13 @@ class LogicManager:
             for node in flow.nodes if restart else ():  # what they are fed by is back now
                 if node.type == "countdown" and node.data.get("persist_state") is False:
                     self._show_countdown_idle(graph_id, node.id, flow)
+                    dropped.add(node.id)
+            # That one was dropped is no event for another it feeds, as in NOT(running).
+            others = {node.id for node in flow.nodes if node.type == "countdown"} - dropped
+            fed = _downstream_closure(dropped, [edge for edge in flow.edges if edge.source not in others])
+            for node_id in others & fed:
+                handles = {edge.targetHandle for edge in flow.edges if edge.target == node_id and edge.source in fed}
+                self._enter_countdown_levels(graph_id, flow, node_id, handles & {"start", "stop"}, keep=True)
             # The inputs may have fallen while the server was down: a level still
             # taken as high would swallow the next rise.
             self._release_fallen_countdown_inputs(graph_id, flow, restored)
@@ -3613,6 +3626,8 @@ class LogicManager:
         ends, and the next run must not take the level as a new one. Entered
         like a run, so one from before, still on its way, does not undo it.
         """
+        if not self._target_accepts(dp_id, value):
+            return  # the object keeps its value
         reads = {node.id for node in flow.nodes if node.type == "datapoint_read" and node.data.get("datapoint_id") == dp_id}
         known = self._countdown_values.setdefault(graph_id, {})
         same = known.get(dp_id, _NO_VALUE) == value
@@ -3900,8 +3915,12 @@ class LogicManager:
                 if (history := self._countdown_histories.get(key)) is not None:
                     history.retarget(target, corrected)
                 self._countdown_pending.setdefault(key, 0)
+                self._countdown_saved_offsets[key[0]] = offset
                 return True
-        return state.target is not None and abs(offset - self._countdown_saved_offsets.get(key[0], offset)) > _COUNTDOWN_CLOCK_STEP_S
+        stepped = state.target is not None and abs(offset - self._countdown_saved_offsets.get(key[0], offset)) > _COUNTDOWN_CLOCK_STEP_S
+        if stepped:
+            self._countdown_saved_offsets[key[0]] = offset  # once, also when it cannot be saved
+        return stepped
 
     def _start_countdown_run(
         self, graph_id: str, node_id: str, state: countdown_engine.CountdownState, depth: int, *, with_pulse: bool
@@ -4345,7 +4364,7 @@ class LogicManager:
                 self._countdown_events_coming[graph_id].remove(dp_id)
                 if not self._countdown_events_coming[graph_id]:
                     del self._countdown_events_coming[graph_id]
-                if graph_id in self._countdown_values:
+                if graph_id in self._countdown_values and self._target_accepts(dp_id, event.value):
                     self._countdown_values[graph_id][dp_id] = event.value
 
         try:
@@ -9992,6 +10011,21 @@ class LogicManager:
             boundaries = {node.id for node in flow.nodes if node.type in TICK_BOUNDARY_NODE_TYPES or node.type == "countdown"}
             fed_inputs, pulsed_inputs = _pulse_inputs(pulse_outputs), _pulse_inputs(fired)
             level_inputs = _fresh_input_handles(overrides, _effective_edges, boundaries - overrides.keys(), pulse_outputs)
+            # After a restart an object may have no value yet. NOT(object) is no
+            # start then, nor AND(object, ...) the end of one.
+            valueless = {node.id: {} for node in flow.nodes if node.type == "datapoint_read" and outputs.get(node.id, {}).get("value") is None}
+            missing_inputs = _fresh_input_handles(valueless, _effective_edges, boundaries, pulse_outputs)
+
+            def _held_by_missing_value(node_id: str, handle: str) -> bool:
+                """Is the level at this input one that an object without a value decides, and no event of this run?"""
+                high = GraphExecutor._to_bool(outputs[node_id].get(f"_{handle}"))
+                missing, reached = (
+                    handle in inputs.get(node_id, ())
+                    and _event_decides_level(flow, _effective_edges, outputs, debug_overrides, inputs, node_id, handle, high=high)
+                    for inputs in (missing_inputs, level_inputs)
+                )
+                return missing and not reached
+
             for node in flow.nodes:
                 if node.type == "countdown":
                     output = outputs.setdefault(node.id, {})
@@ -10013,8 +10047,11 @@ class LogicManager:
                         for handle in self._unread_countdown_inputs(graph_id, node.id) & reached
                         if _event_decides_level(flow, _effective_edges, outputs, debug_overrides, level_inputs, node.id, handle)
                     }
+                    held = {handle for handle in ("start", "stop", "pause") if handle not in by_hand and _held_by_missing_value(node.id, handle)}
+                    rests = {handle: rest for handle, rest in rests.items() if handle not in held}
+                    fed_output = output | dict.fromkeys((f"_{handle}" for handle in held), None)
                     self._apply_countdown_inputs(
-                        graph_id, node, output, logic_depth, partial(_countdown_event, node.id), run_tag, rests, by_hand, decided
+                        graph_id, node, fed_output, logic_depth, partial(_countdown_event, node.id), run_tag, rests, by_hand, decided
                     )
                     self._note_countdown_writes(
                         graph_id, node.id, countdown_orders[node.id], output, own_run=node.id in overrides, sent_text=node.id in sent_idle_texts
