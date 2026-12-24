@@ -2136,8 +2136,11 @@ class LogicManager:
         # touch a countdown any more.
         self._runs_since = 0
         self._hysteresis_before: dict[str, dict[str, Any]] = {}  # the state in memory then
-        # Per sheet with a countdown the objects with an event that has yet to reach it.
+        # Per sheet the objects with an event that has yet to reach it.
         self._countdown_events_coming: dict[str, list[str]] = {}
+        # Per sheet with a countdown what it knows its objects to be; the registry
+        # is ahead of that while an event is still coming.
+        self._countdown_values: dict[str, dict[str, Any]] = {}
         # Countdowns whose pulse waits for an older run to read its inputs.
         self._countdowns_held: set[tuple[str, str]] = set()
         # Per sheet the blocks still to show idle.
@@ -2802,6 +2805,14 @@ class LogicManager:
                     if levels.get(node.id) is False:
                         self._set_timer_level(graph_id, node, False)
 
+    def _registry_value(self, read_node: Any) -> Any:
+        """The value a Read Object now finds in the registry, None without one."""
+        try:
+            state = self._registry.get_value(uuid.UUID(read_node.data.get("datapoint_id") or ""))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        return state.value if state is not None else None
+
     def _trigger_levels_now(
         self,
         graph_id: str,
@@ -2842,19 +2853,14 @@ class LogicManager:
                 seeds[node.id] = {"value": values[node.data["datapoint_id"]], "changed": False}
                 continue
             if node.data.get("datapoint_id") in coming:
-                filters = self._node_state.get(graph_id, {}).get(node.id, {})
-                if filters.get("last_value") is None:
+                value = self._countdown_values.get(graph_id, {}).get(node.data["datapoint_id"], _NO_VALUE)
+                if value is _NO_VALUE:
                     unknown.add(node.id)
-                else:
-                    seeds[node.id] = {"value": filters["last_value"], "changed": False}
-                continue
-            value_state = None
-            try:
-                value_state = self._registry.get_value(uuid.UUID(node.data.get("datapoint_id") or ""))
-            except (ValueError, TypeError, AttributeError):
-                pass
-            if value_state is not None and value_state.value is not None:
-                seeds[node.id] = {"value": value_state.value, "changed": False}
+                    continue
+            else:
+                value = self._registry_value(node)
+            if value is not None:
+                seeds[node.id] = {"value": value, "changed": False}
             elif not missing_is_low:
                 unknown.add(node.id)
         effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
@@ -3498,8 +3504,6 @@ class LogicManager:
             for node in flow.nodes:
                 if node.type != "countdown":
                     continue
-                if restart and node.data.get("persist_state") is False:
-                    self._show_countdown_idle(graph_id, node.id, flow)
                 saved = hyst.pop(node.id, None)
                 if not adopting or not isinstance(saved, dict) or node.data.get("persist_state") is False:
                     if isinstance(saved, dict):
@@ -3532,6 +3536,9 @@ class LogicManager:
                 if show:
                     # Shown at once: the data points still hold what was written before the restart.
                     self._countdown_pending[(graph_id, node.id)] = 0
+            for node in flow.nodes if restart else ():  # what they are fed by is back now
+                if node.type == "countdown" and node.data.get("persist_state") is False:
+                    self._show_countdown_idle(graph_id, node.id, flow)
             # The inputs may have fallen while the server was down: a level still
             # taken as high would swallow the next rise.
             self._release_fallen_countdown_inputs(graph_id, flow, restored)
@@ -3607,14 +3614,16 @@ class LogicManager:
         like a run, so one from before, still on its way, does not undo it.
         """
         reads = {node.id for node in flow.nodes if node.type == "datapoint_read" and node.data.get("datapoint_id") == dp_id}
-        filters = self._node_state.get(graph_id, {})
-        same = all(filters.get(node_id, {}).get("last_value", _NO_VALUE) == value for node_id in reads)
+        known = self._countdown_values.setdefault(graph_id, {})
+        same = known.get(dp_id, _NO_VALUE) == value
         fed = _downstream_closure(reads, flow.edges)
         for node in flow.nodes:
             if node.type != "countdown" or node.id not in fed:
                 continue
             handles = {edge.targetHandle for edge in flow.edges if edge.target == node.id and edge.source in fed}
             self._enter_countdown_levels(graph_id, flow, node.id, handles & {"start", "stop", "pause"}, {dp_id: value}, logic_depth + 1, keep=same)
+        if reads:
+            known[dp_id] = value
 
     def _enter_countdown_levels(
         self,
@@ -3653,6 +3662,12 @@ class LogicManager:
         self._countdown_flows = {
             graph_id: flow for graph_id, (_name, _enabled, flow) in self._graphs.items() if any(node.type == "countdown" for node in flow.nodes)
         }
+        for graph_id, flow in self._countdown_flows.items():
+            known, coming = self._countdown_values.get(graph_id, {}), self._countdown_events_coming.get(graph_id, ())
+            objects = {node.data.get("datapoint_id"): node for node in flow.nodes if node.type == "datapoint_read"}
+            self._countdown_values[graph_id] = {dp_id: self._registry_value(node) for dp_id, node in objects.items() if dp_id not in coming} | {
+                dp_id: known[dp_id] for dp_id in objects.keys() & known.keys() if dp_id in coming
+            }
         fresh: set[tuple[str, str]] = set()
         for graph_id, (_name, enabled, flow) in self._graphs.items():
             blocks = _countdown_keys(graph_id, flow)
@@ -3771,6 +3786,7 @@ class LogicManager:
             self._countdowns_unshown = {key for key in self._countdowns_unshown if key[0] != graph_id}
             self._countdown_cutoffs = {key: run for key, run in self._countdown_cutoffs.items() if key[0] != graph_id}
         self._countdown_flows.pop(graph_id, None)
+        self._countdown_values.pop(graph_id, None)
         self._countdown_saved_offsets.pop(graph_id, None)
         self._countdown_saved_at.pop(graph_id, None)
         self._persisted_state_hashes.pop(graph_id, None)
@@ -4319,7 +4335,7 @@ class LogicManager:
             return
         # The sheets take their turn one after another, and one may wait for an API call.
         dp_id = str(event.datapoint_id)
-        coming = set() if getattr(event, "initialization", False) is True else set(self._countdown_flows)
+        coming = set() if getattr(event, "initialization", False) is True else set(self._graphs)
         for graph_id in coming:
             self._countdown_events_coming.setdefault(graph_id, []).append(dp_id)
 
@@ -4327,6 +4343,10 @@ class LogicManager:
             if graph_id in coming:
                 coming.discard(graph_id)
                 self._countdown_events_coming[graph_id].remove(dp_id)
+                if not self._countdown_events_coming[graph_id]:
+                    del self._countdown_events_coming[graph_id]
+                if graph_id in self._countdown_values:
+                    self._countdown_values[graph_id][dp_id] = event.value
 
         try:
             await self._run_value_event(event, arrived)

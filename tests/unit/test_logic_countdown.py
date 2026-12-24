@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import uuid
+from collections.abc import Callable
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -5074,7 +5075,7 @@ def test_an_initialization_that_changes_nothing_keeps_a_start_that_was_read(cloc
             extra_edges=[_edge("x", "py", "value", "in1"), _edge("py", "cd", "result", "start")],
         )
         manager._graphs["g"] = ("G", True, flow)
-        manager._node_state["g"] = {"x": {"last_value": 21.0 if same else 10.0}}
+        manager._countdown_values["g"] = {str(x): 21.0 if same else 10.0}
         manager._countdowns["g"] = {"cd": CountdownState(prev_start=True)}
         await _initialized(manager, flow, "x", 21.0)
         assert manager._countdowns["g"]["cd"].unread == (set() if same else {"start"})
@@ -5139,8 +5140,7 @@ def test_an_event_still_on_its_way_to_the_sheet_counts_after_a_level_was_taken(c
         flow = _and_start(motion, enable)
         manager._graphs = {"a": ("A", True, first), "g": ("G", True, flow)}
         manager._resume_countdowns()
-        if known:
-            manager._node_state["g"] = {"motion": {"last_value": False}}
+        manager._countdown_values["g"] = {str(motion): False} if known else {}
         event = DataValueEvent(datapoint_id=motion, value=True, quality="good", source_adapter="mqtt")
         waiting = asyncio.create_task(manager._on_value_event(event))
         await asyncio.wait_for(gate.entered.wait(), 2)
@@ -5163,7 +5163,127 @@ def test_an_event_that_fails_on_the_way_is_no_longer_expected(clock: _Clock) -> 
         manager._run_value_event = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
         with pytest.raises(RuntimeError, match="boom"):
             await manager._on_value_event(DataValueEvent(datapoint_id=uuid.uuid4(), value=1, quality="good", source_adapter="mqtt"))
-        assert manager._countdown_events_coming == {"g": []}
+        assert not manager._countdown_events_coming
+
+    asyncio.run(exercise())
+
+
+def test_a_start_read_before_a_restart_is_not_started_by_an_unchanged_initialization(clock: _Clock) -> None:
+    """No event has reached the sheet since the restart."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        x = uuid.uuid4()
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=21.0, quality="good", ts=None) if dp == x else None
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(x)}),
+                node("py", "python_script", {"script": "result = inputs['in1'] > 20"}),
+            ],
+            extra_edges=[_edge("x", "py", "value", "in1"), _edge("py", "cd", "result", "start")],
+        )
+        saved = CountdownState(total_s=60, target=clock.now + 30, prev_start=True)
+        _rows(manager, _row(flow, state={"cd": engine.to_persisted(saved)}))
+        await manager.start()
+        flow = manager._graphs["g"][2]
+        await _initialized(manager, flow, "x", 21.0)
+        await manager._execute_graph("g", "G", flow, _event("x", 21.5))
+        assert engine.remaining(manager._countdowns["g"]["cd"], clock.now) == 30
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_a_countdown_fed_by_a_resumed_one_starts_nothing_in_either_order(clock: _Clock, first: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        blocks = {"a": node("a", "countdown"), "b": node("b", "countdown", {"persist_state": False})}
+        flow = FlowData.model_validate(
+            {"nodes": sorted(blocks.values(), key=lambda n: n["id"] != first), "edges": [_edge("a", "b", "running", "start")]}
+        )
+        assert flow.nodes[0].id == first
+        _rows(manager, _row(flow, state={"a": engine.to_persisted(CountdownState(total_s=600, target=clock.now + 300))}))
+        await manager.start()
+        assert manager._countdowns["g"]["b"] == CountdownState(prev_start=True)
+        await _settle(manager)
+        assert manager._countdown_active("g", "a") and not manager._countdown_active("g", "b")
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("through", ["initialized", "added", "unloaded"])
+def test_a_waiting_event_and_a_save_agree_on_what_the_sheet_knows(clock: _Clock, monkeypatch: pytest.MonkeyPatch, through: str) -> None:
+    """The event of motion waits at another sheet while this one is initialized, gets its countdown or is loaded."""
+    gate = _Gate()
+    monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+
+    async def exercise() -> None:
+        manager = _manager()
+        motion, enable = uuid.uuid4(), uuid.uuid4()
+        values = {motion: False, enable: True}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        first = FlowData.model_validate(
+            {
+                "nodes": [node("m", "datapoint_read", {"datapoint_id": str(motion)}), node("ping", "host_check", {"host": "192.0.2.1"})],
+                "edges": [_edge("m", "ping", "value", "trigger")],
+            }
+        )
+        flow = _and_start(motion, enable)
+        without = flow.model_copy(deep=True)
+        without.nodes = [n for n in without.nodes if n.id != "cd"]
+        without.edges = [e for e in without.edges if "cd" not in (e.source, e.target)]
+        manager._graphs = {"a": ("A", True, first), "g": ("G", True, without if through == "added" else flow)}
+        manager._resume_countdowns()
+        if through == "unloaded":
+            del manager._graphs["g"]
+        values[motion] = True  # the registry has it at once
+        waiting = asyncio.create_task(manager._on_value_event(DataValueEvent(datapoint_id=motion, value=True, quality="good", source_adapter="mqtt")))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        if through == "initialized":
+            await manager.initialize_graph("g")  # for another object
+            await _initialized(manager, flow, "enable", True)
+        else:
+            if through == "unloaded":
+                manager._countdowns_unshown.add(("g", "cd"))
+            manager._graphs["g"] = ("G", True, flow)
+            manager._resume_countdowns(saved=True)
+        gate.release.set()
+        await waiting
+        # Loaded with motion already true, the sheet gets no event: a start that is true then is none.
+        assert manager._countdown_active("g", "cd") is (through != "unloaded")
+        if through == "unloaded":
+            assert manager._countdowns["g"]["cd"] == CountdownState(prev_start=True)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_two_events_on_their_way_and_a_read_object_without_an_object(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        x = uuid.uuid4()
+        flow = _flow(extra_nodes=[node("x", "datapoint_read", {"datapoint_id": str(x)}), node("none", "datapoint_read", {"datapoint_id": "none"})])
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns()
+        assert manager._countdown_values["g"]["none"] is None
+        gate = asyncio.Event()
+
+        async def wait(_event: object, arrived: Callable[[str], None]) -> None:
+            await gate.wait()
+            arrived("g")
+            assert manager._countdown_events_coming.get("g", []) in ([str(x)], [])
+
+        manager._run_value_event = wait  # type: ignore[method-assign]
+        events = [DataValueEvent(datapoint_id=x, value=value, quality="good", source_adapter="mqtt") for value in (1, 2)]
+        tasks = [asyncio.create_task(manager._on_value_event(event)) for event in events]
+        await asyncio.sleep(0)
+        assert manager._countdown_events_coming == {"g": [str(x)] * 2}
+        gate.set()
+        await asyncio.gather(*tasks)
+        assert not manager._countdown_events_coming and manager._countdown_values["g"][str(x)] == 2
 
     asyncio.run(exercise())
 
