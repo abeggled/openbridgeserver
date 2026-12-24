@@ -1819,7 +1819,9 @@ def _open_runs(manager: LogicManager, flow: FlowData, *runs: int, source: str = 
 
 def _run_inputs(manager: LogicManager, flow: FlowData, run: int, output: dict[str, object], fresh: bool = False) -> None:
     cd = next(item for item in flow.nodes if item.id == "cd")
-    manager._apply_countdown_inputs("g", cd, {"_start": False, "_stop": False, "_pause": False, **output}, 0, lambda _handle: fresh, run)
+    manager._apply_countdown_inputs(
+        "g", cd, {"_start": False, "_stop": False, "_pause": False, "_seconds": 0, **output}, 0, lambda _handle: fresh, run
+    )
 
 
 def test_a_pulse_sent_before_an_older_run_arrives_is_not_sent_twice(clock: _Clock) -> None:
@@ -3384,7 +3386,7 @@ def test_a_sheet_enabled_again_shows_its_dropped_countdown_idle(clock: _Clock) -
         manager._resume_countdowns()
         await manager._show_idle_countdowns()
         assert _texts(manager)[-1] == "00:00:00"
-        assert not _published_to(manager, ABORTED_DP) and not manager._countdowns_disabled
+        assert not _published_to(manager, ABORTED_DP) and not manager._countdowns_unshown
         # Disabled before a restart: whether it ran then is unknown.
         restarted = _manager()
         for enabled in (False, True):
@@ -3393,10 +3395,10 @@ def test_a_sheet_enabled_again_shows_its_dropped_countdown_idle(clock: _Clock) -
             await restarted._show_idle_countdowns()
             assert _texts(restarted) == (["00:00:00"] if enabled else [])
         # A sheet deleted while disabled, or without the block since, has nothing to show.
-        restarted._countdowns_disabled = {"gone", "g"}
+        restarted._countdowns_unshown = {"gone", "g"}
         restarted._graphs["g"] = ("G", True, FlowData.model_validate({"nodes": [], "edges": []}))
         restarted._resume_countdowns()
-        assert not restarted._countdowns_disabled and not restarted._countdowns_to_show_idle
+        assert not restarted._countdowns_unshown and not restarted._countdowns_to_show_idle
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
@@ -3694,3 +3696,96 @@ def test_enabling_a_sheet_updates_the_write_filters_with_the_idle_state(clock: _
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_a_start_without_a_value_at_a_connected_duration_is_ignored(clock: _Clock, active: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            extra_nodes=[node("mins", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})],
+            extra_edges=[_edge("mins", "cd", "value", "minutes")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        state = CountdownState(total_s=600, target=clock.now + 600)
+        if active:
+            manager._countdowns["g"] = {"cd": state}
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert manager._countdown_active("g", "cd") is active
+        assert state.target == clock.now + 600
+        assert not _published_to(manager, FINISHED_DP)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_second_restart_before_the_clock_is_set_keeps_the_saved_target(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    offset = -90 * 86400.0
+    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+    manager = _manager()
+    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 1800))
+    _restored(manager, {}, dict(saved))
+    manager._adopt_persisted_countdowns()
+    state = manager._countdowns["g"]["cd"]
+    assert engine.remaining(state, clock.now) == 3600
+    assert manager._countdown_states_to_persist("g", None)["cd"]["cd_target"] == saved["cd_target"]
+    state.target = clock.now + 100  # an input changed it: from now on its own target counts
+    assert manager._countdown_states_to_persist("g", None)["cd"]["cd_target"] == state.target + offset
+
+
+def test_importing_a_sheet_shows_its_running_countdown_idle(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._db.fetchall.return_value = [{"id": "g", "name": "G", "enabled": True, "flow_data": flow.model_dump_json(), "node_state": "{}"}]
+        await manager.reload()
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert _texts(manager)[-1] == "00:01:00"
+        # As the configuration import does.
+        manager.invalidate_cache("g")
+        await manager.reset_node_state("g")
+        await manager.reload(show_idle_countdowns=False)
+        assert _texts(manager)[-1] == "00:01:00"  # the adapters restart first
+        await manager.initialize_graphs(["g"])
+        assert _texts(manager)[-1] == "00:00:00"
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("source", "active", "sent"),
+    [("start", False, 0), ("stop", True, 0), ("label", False, 1), ("label", True, 0)],
+)
+def test_only_an_event_at_the_idle_text_makes_the_text_news(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, source: str, active: bool, sent: int
+) -> None:
+    """The run of an event, before the countdown's own run reports what it changed."""
+    service = SimpleNamespace(record=AsyncMock())
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("label", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("ma", "message_archive", {"archive_id": "A"}),
+            ],
+            extra_edges=[_edge("label", "cd", "value", "default_text"), _edge("cd", "ma", "text", "message")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        if active:
+            manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 30)}
+        manager._ensure_countdown_task = MagicMock()  # type: ignore[method-assign]
+        await manager._execute_graph("g", "G", flow, _event(source, "ready" if source == "label" else True))
+        assert service.record.await_count == sent
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("source", "feeds"), [("secs", False), ("start", True), ("stop", True), ("pause", True)])
+def test_only_a_run_with_a_start_stop_or_pause_is_waited_for(source: str, feeds: bool) -> None:
+    assert _CountdownRun(0.0, _flow(), frozenset({source})).may_feed("cd") is feeds

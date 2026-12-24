@@ -114,7 +114,8 @@ from before the pulse.
 Counts a remaining time down and outputs it as numbers and as ready-made text — e.g. for "irrigation
 runs for another 20 minutes" or the time left on the sauna. A rising edge or a repeated true telegram
 at the **Start** input takes over **Hours**, **Minutes** and **Seconds** and starts the countdown;
-time inputs that are not connected count as 0.
+time inputs that are not connected count as 0. If a connected time input delivers no value, e.g.
+because its object has none yet, the start is ignored.
 
 - **Outputs:** **Hours**, **Minutes** and **Seconds** split the remaining time, **Text** shows it
   formatted, and **Remaining (s)** and **Progress (%)** suit bars and comparisons.

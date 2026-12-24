@@ -198,7 +198,9 @@ class Inputs:
     # an event reached it together with a pulse. None: only a pulse, or none feeds it.
     start_rest: str | None = None
     stop_rest: str | None = None
-    duration: int = 0
+    # None: a connected duration input delivered nothing, so there is no telling
+    # how long to count and a start is ignored.
+    duration: int | None = 0
     policy: str = "restart"
     depth: int = 0
 
@@ -249,7 +251,7 @@ def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | No
         state.prev_start = start_level
     if stopped:
         stop(state, inputs.depth)
-    elif started:
+    elif started and inputs.duration is not None:
         start(state, inputs.duration, inputs.policy, now, inputs.depth)
 
 

@@ -1231,7 +1231,8 @@ async def import_config(
             for graph_id in imported_graph_ids:
                 manager.invalidate_cache(graph_id)
                 await manager.reset_node_state(graph_id)
-            await manager.reload()
+            # initialize_graphs below shows the dropped countdowns idle, once the adapters are back.
+            await manager.reload(show_idle_countdowns=False)
         except Exception as exc:
             logger.exception("Logic manager reload failed")
             result.errors.append(f"Logic manager reload: {exc}")
