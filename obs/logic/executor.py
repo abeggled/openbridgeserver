@@ -335,6 +335,9 @@ class GraphExecutor:
         # Set by LogicManager per graph run: what each countdown block shows
         # (obs.logic.countdown.view, plus the pulses of the run that sends them).
         self.countdowns: dict[str, dict[str, Any]] = {}
+        # Change Filter and Edge Detection blocks this run is no event for: they
+        # report nothing and keep what they remember for the run of the event.
+        self.resting_filters: frozenset[str] = frozenset()
         self.app_config = app_config or {}
         self.input_capture = input_capture
         # Parsed/filtered calendar results are runtime-only and intentionally
@@ -1948,6 +1951,8 @@ class GraphExecutor:
                     # like "first value received" and fire a spurious pulse.
                     return {"out": prev_value, "changed": False}
                 value = inputs["in"]
+                if node.id in self.resting_filters:
+                    return {"out": value, "changed": False}
                 has_prev = isinstance(state, dict) and "value" in state
                 # `value` is stored as an isolated deep copy — never the same
                 # object (or containing the same nested mutable objects) as
@@ -2066,6 +2071,8 @@ class GraphExecutor:
                     # manager re-run this node once the real value is known.
                     # Checked before "reset" because that input can be fed
                     # from the same unresolved source.
+                    return idle
+                if node.id in self.resting_filters:
                     return idle
                 if self._to_bool(inputs.get("reset")):
                     # Reset wins over a value arriving on the same tick (same

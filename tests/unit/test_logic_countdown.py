@@ -5472,6 +5472,165 @@ def test_a_tick_writes_only_what_the_countdown_feeds(clock: _Clock, end: str) ->
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("on_server_restart", ["resume", "cancel"])
+@pytest.mark.parametrize("source", ["on", "filter", "cd"])
+@pytest.mark.parametrize("kind", ["value_sequence", "timer_delay", "timer_pulse", "countdown"])
+def test_a_restored_countdown_starts_only_what_it_feeds(clock: _Clock, kind: str, source: str, on_server_restart: str) -> None:
+    """An unconnected block with a trigger that is always true stays as it was, and its edge is left to the next event."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        config = {"steps": [{"datapoint_id": str(target), "value": 1}], "delay_s": 600, "duration_s": 600}
+        flow = _flow(
+            {"on_server_restart": on_server_restart},
+            seconds=60,
+            extra_nodes=[
+                node("on", "const_value", {"value": "true", "data_type": "boolean"}),
+                node("filter", "change_filter"),
+                node("next", kind, {} if kind == "countdown" else config),
+            ],
+            extra_edges=[
+                _edge("on", "filter", "value", "in"),
+                _edge(source, "next", {"on": "value", "filter": "changed", "cd": "running"}[source], "start" if kind == "countdown" else "trigger"),
+                *([_edge("secs", "next", "value", "seconds")] if kind == "countdown" else []),
+            ],
+        )
+
+        def started() -> bool:
+            if kind == "value_sequence":
+                return bool(_published_to(manager, target))
+            if kind == "countdown":
+                return manager._countdown_active("g", "next")
+            timer = manager._timers.get("g", {}).get("next")
+            return timer is not None and timer.deadline is not None
+
+        async def load_graphs() -> None:
+            manager._graphs["g"] = ("G", True, flow)
+            manager._hysteresis["g"] = {"cd": engine.to_persisted(CountdownState(total_s=60, target=clock.now + 40, prev_start=True))}
+
+        manager._load_graphs = load_graphs
+        manager._load_app_config = AsyncMock()
+        await manager.start(hold_countdowns=True)
+        await manager.release_countdowns()
+        await _settle(manager)
+        assert _texts(manager)[-1] == ("00:00:40" if on_server_restart == "resume" else "00:00:00")
+        assert started() is (source == "cd" and on_server_restart == "resume")
+        if source != "cd":
+            await send(manager, flow, "pause", False)
+            await _settle(manager)
+            assert started()
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("kind", ["change_filter", "edge_detect"])
+@pytest.mark.parametrize("target", ["datapoint_write", "value_sequence", "notify_pushover"])
+def test_a_tick_leaves_a_change_to_the_run_of_its_event(clock: _Clock, monkeypatch: pytest.MonkeyPatch, kind: str, target: str) -> None:
+    """The registry has the new value of an object before its event reaches the sheet; a tick in between must not use it up."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        source, written, combined = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        values = {source: False}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.post = AsyncMock(return_value=MagicMock(status_code=200))
+        monkeypatch.setattr("obs.logic.manager.httpx.AsyncClient", lambda **_: client)
+        config = {
+            "datapoint_write": {"datapoint_id": str(written)},
+            "value_sequence": {"steps": [{"datapoint_id": str(written), "value": 1}]},
+            "notify_pushover": {"app_token": "a", "user_key": "u", "message": "m"},
+        }[target]
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(source)}),
+                node("filter", kind),
+                node("act", target, config),
+                node("and", "and"),
+                node("w_and", "datapoint_write", {"datapoint_id": str(combined)}),
+            ],
+            extra_edges=[
+                _edge("x", "filter", "value", "in"),
+                _edge("filter", "act", "changed" if kind == "change_filter" else "rising", "trigger"),
+                *([_edge("secs", "act", "value", "value")] if target == "datapoint_write" else []),
+                _edge("filter", "and", "out", "in1"),
+                _edge("cd", "and", "running", "in2"),
+                _edge("and", "w_and", "out", "value"),
+            ],
+        )
+
+        def acted() -> int:
+            return client.post.await_count + len(_published_to(manager, written))
+
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "x", False)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        before = acted()
+        values[source] = True
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:59" and acted() == before
+        if kind == "change_filter":  # what the countdown feeds computes with the value as it stands
+            assert _published_to(manager, combined)[-1][0] is True
+        await send(manager, flow, "x", True)
+        await _settle(manager)
+        assert acted() == before + 1
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_a_tick_leaves_the_closing_of_a_gate_to_the_run_of_its_event(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Gate that closes sends its default value once; a tick before the event reaches the sheet must not use that up."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        source = uuid.uuid4()
+        values = {source: True}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.post = AsyncMock(return_value=MagicMock(status_code=200))
+        monkeypatch.setattr("obs.logic.manager.httpx.AsyncClient", lambda **_: client)
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(source)}),
+                node("open", "const_value", {"value": "open", "data_type": "string"}),
+                node("gate", "gate", {"closed_behavior": "default_value", "default_value": "closed"}),
+                node("push", "notify_pushover", {"app_token": "a", "user_key": "u"}),
+            ],
+            extra_edges=[
+                _edge("x", "gate", "value", "enable"),
+                _edge("open", "gate", "value", "in"),
+                _edge("gate", "push", "out", "message"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "x", True)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        before = client.post.await_count
+        values[source] = False
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:59" and client.post.await_count == before
+        await send(manager, flow, "x", False)
+        await _settle(manager)
+        assert client.post.await_count == before + 1
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("sent", [True, False])
 def test_a_tick_writes_what_a_hems_block_sends_in_it(clock: _Clock, monkeypatch: pytest.MonkeyPatch, sent: bool) -> None:
     """Its output is news of its own, which no later run may repeat."""

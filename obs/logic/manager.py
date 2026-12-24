@@ -5549,6 +5549,17 @@ class LogicManager:
         countdown_views: dict[str, dict[str, Any]] = {}
         countdown_orders: dict[str, tuple[int, int]] = {}
 
+        # A run a countdown started for itself is no event for the rest of the
+        # sheet (_unreached_by_tick below). A calendar or a Surplus Control may
+        # have news of its own in it.
+        own_countdown_run = bool(overrides) and all(values.get("_countdown_tick") for values in overrides.values())
+        resting_filters: frozenset[str] = frozenset()
+        if own_countdown_run:
+            may_have_news = overrides.keys() | {node.id for node in flow.nodes if node.type in ("ical", "hems_surplus")}
+            resting_filters = frozenset(
+                {node.id for node in flow.nodes if node.type in ("change_filter", "edge_detect")} - _downstream_closure(may_have_news, flow.edges)
+            )
+
         def _read_countdowns() -> None:
             countdown_views.update(self._countdown_views(graph_id, flow, overrides))
             countdown_orders.update(self._countdown_orders(graph_id, flow, overrides, run_tag))
@@ -5702,6 +5713,7 @@ class LogicManager:
             executor.run_tag = run_tag
             executor.active_pulses = active_pulses
             executor.countdowns = countdown_views
+            executor.resting_filters = resting_filters
             if not ical_nodes or execution_ical_prepared:
                 return executor
 
@@ -9891,11 +9903,20 @@ class LogicManager:
                 return _follows_stale_countdown(write_id) or _follows_stale_pulse(write_id)
             return _trigger_follows_stale_pulse(write_id)
 
+        # What a run a countdown started for itself neither starts nor writes, and
+        # whose trigger levels it leaves to the next event: all blocks but those
+        # the countdown feeds and those behind a block with news of its own.
+        unreached_by_tick: set[str] = set()
+        if own_countdown_run:
+            news = {node_id for node_id in _hems_node_ids if outputs.get(node_id, {}).get("_emitted")}
+            news |= refreshed_ical_nodes | {node_id for node_id, _handle in _fired_pulse_outputs()}
+            unreached_by_tick = {node.id for node in flow.nodes} - _downstream_closure(overrides.keys() | news, _effective_edges)
+
         # ── Start/cancel value sequences ──────────────────────────────────
         wired_inputs: set[tuple[str, str]] = {(e.target, e.targetHandle or "in") for e in flow.edges}
         pending_sequence_starts: list[tuple[Any, bool]] = []
         for node in flow.nodes:
-            if node.type != "value_sequence":
+            if node.type != "value_sequence" or node.id in unreached_by_tick:
                 continue
             if _trigger_follows_stale_pulse(node.id):
                 continue  # its trigger follows a pulse level that changed meanwhile: the run that changed it acts
@@ -9951,7 +9972,7 @@ class LogicManager:
         for node in flow.nodes:
             # A timer behind a pulse whose level changed since this run began
             # saw the old level: the run that changed it records the new one.
-            if node.type not in TIMER_NODE_TYPES or not timers_live or _trigger_follows_stale_pulse(node.id):
+            if node.type not in TIMER_NODE_TYPES or not timers_live or node.id in unreached_by_tick or _trigger_follows_stale_pulse(node.id):
                 continue
             if self._current_timer_node(graph_id, node) is None:
                 continue  # a save removed the block meanwhile: a level kept for it would greet its re-adding
@@ -10080,9 +10101,10 @@ class LogicManager:
                     held = {handle for handle in ("start", "stop", "pause") if handle not in by_hand and _held_by_missing_value(node.id, handle)}
                     rests = {handle: rest for handle, rest in rests.items() if handle not in held}
                     fed_output = output | dict.fromkeys((f"_{handle}" for handle in held), None)
-                    self._apply_countdown_inputs(
-                        graph_id, node, fed_output, logic_depth, partial(_countdown_event, node.id), countdown_run, rests, by_hand, decided
-                    )
+                    if node.id not in unreached_by_tick:
+                        self._apply_countdown_inputs(
+                            graph_id, node, fed_output, logic_depth, partial(_countdown_event, node.id), countdown_run, rests, by_hand, decided
+                        )
                     self._note_countdown_writes(
                         graph_id, node.id, countdown_orders[node.id], output, own_run=node.id in overrides, sent_text=node.id in sent_idle_texts
                     )
@@ -10091,14 +10113,6 @@ class LogicManager:
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,
         # then publish DataValueEvent so registry, ring-buffer, MQTT and WS all get notified.
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
-        # A run a countdown started for itself is no event for the rest of the
-        # sheet: it writes only what the countdown feeds, and what follows a
-        # block that has news of its own in this run.
-        not_fed: set[str] = set()
-        if overrides and all(values.get("_countdown_tick") for values in overrides.values()):
-            sending = {node_id for node_id in _hems_node_ids if outputs.get(node_id, {}).get("_emitted")}
-            fed = _downstream_closure(overrides.keys() | refreshed_ical_nodes | sending, _effective_edges)
-            not_fed = {node.id for node in flow.nodes if node.type == "datapoint_write"} - fed
         try:
             written = await self._apply_datapoint_write_outputs(
                 graph_id,
@@ -10108,7 +10122,7 @@ class LogicManager:
                 wired_inputs,
                 execute_now,
                 logic_depth,
-                skip_node_ids=not_fed,
+                skip_node_ids=unreached_by_tick,
                 skip_if=_stale_pulse_write if pulse_ids or _countdown_ids else None,
             )
         except BaseException:
@@ -10148,7 +10162,7 @@ class LogicManager:
                 self._start_timer(graph_id, current, logic_depth, triggered_at=run_started_at)
 
         for node in flow.nodes:
-            if node.type == "gate":
+            if node.type == "gate" and node.id not in unreached_by_tick:
                 graph_state.setdefault(node.id, {})["gate_prev_open"] = GraphExecutor._to_bool(_current_input_value(node.id, "enable")) != bool(
                     node.data.get("negate_enable")
                 )
