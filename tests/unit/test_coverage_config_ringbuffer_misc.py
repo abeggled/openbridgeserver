@@ -1563,7 +1563,40 @@ async def test_import_db_failed_restore_restarts_knx_diagnostics(monkeypatch, tm
     # Not suspended: nothing to restart.
     assert resume.await_count == (0 if suspend_fails else 1)
     logic_manager.stop.assert_awaited_once_with(restoring=True)
-    logic_manager.restore_failed.assert_called_once_with()  # the logic saves its state again
+    logic_manager.restore_failed.assert_called_once_with(replaced=False)  # the logic saves its state again
+
+
+@pytest.mark.asyncio
+async def test_import_db_failing_after_the_copy_keeps_the_logic_from_saving_over_the_backup(monkeypatch, tmp_path):
+    """The file is the backup's by then: what the logic still holds belongs to the old one (#1165)."""
+    import sqlite3
+
+    src_path = tmp_path / "upload.sqlite"
+    conn = sqlite3.connect(str(src_path))
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    conn.close()
+    settings = MagicMock()
+    settings.database.path = str(tmp_path / "target.sqlite")
+    monkeypatch.setattr("obs.config.get_settings", lambda: settings)
+    reg = MagicMock()
+    reg.load_from_db = AsyncMock(side_effect=RuntimeError("bad row"))
+    monkeypatch.setattr(config_api, "get_registry", lambda: reg)
+    fake_file = MagicMock()
+    fake_file.read = AsyncMock(return_value=src_path.read_bytes())
+    logic_manager = MagicMock(stop=AsyncMock())
+
+    with (
+        patch("obs.adapters.registry.stop_all", new_callable=AsyncMock),
+        patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
+        patch("obs.knx_health.service.suspend_knx_health", new_callable=AsyncMock),
+        patch("obs.knx_health.service.resume_knx_health", new_callable=AsyncMock),
+        patch.object(config_api, "AuditLogWriter", MagicMock(return_value=MagicMock(write_contract=AsyncMock()))),
+        pytest.raises(RuntimeError, match="bad row"),
+    ):
+        await config_api.import_db(file=fake_file, _admin="admin", db=_DbStub())
+
+    logic_manager.restore_failed.assert_called_once_with(replaced=True)
 
 
 # ===========================================================================

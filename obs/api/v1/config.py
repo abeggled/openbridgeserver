@@ -703,6 +703,7 @@ async def import_db(
 
     dst_path = get_settings().database.path
     audit_context = build_audit_context(request, _admin)
+    db_replaced = False
     db_disconnected = False
     operation_succeeded = False
     knx_health_suspended = False
@@ -754,6 +755,7 @@ async def import_db(
                 src_conn = sqlite3.connect(tmp.name)
                 dst_conn = sqlite3.connect(dst_path)
                 src_conn.backup(dst_conn)
+                db_replaced = True
                 dst_conn.close()
                 src_conn.close()
             except Exception as exc:
@@ -831,7 +833,7 @@ async def import_db(
         try:
             from obs.logic.manager import get_logic_manager
 
-            get_logic_manager().restore_failed()
+            get_logic_manager().restore_failed(replaced=db_replaced)
         except Exception:
             logger.exception("Logic engine: resuming after a failed DB restore failed")
         if knx_health_suspended:

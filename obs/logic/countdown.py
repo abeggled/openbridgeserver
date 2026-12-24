@@ -205,8 +205,9 @@ class Inputs:
     stop_rest: str | None = None
     # The inputs whose level an event decided, also through other blocks.
     decided: frozenset[str] = frozenset()
-    # The levels an initialization pass left behind: known from now on, but no event.
-    taken: bool = False
+    # Set when no run but an initialization pass wrote to these inputs: their
+    # levels are known from now on, but no event.
+    taken: frozenset[str] | None = None
     # None: a connected duration input delivered nothing, so there is no telling
     # how long to count and a start is ignored.
     duration: int | None = 0
@@ -261,7 +262,10 @@ def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | No
     if start_level is not None:
         state.prev_start = start_level
         state.unread.discard("start")
-    if inputs.taken:
+    if inputs.taken is not None:
+        for handle in inputs.taken:
+            if getattr(inputs, handle) is None:
+                state.rest.pop(handle, None)  # behind a pulse: where it rests now shows the next run
         return
     if stopped:
         stop(state, inputs.depth)

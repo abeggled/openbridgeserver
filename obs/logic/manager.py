@@ -2122,6 +2122,7 @@ class LogicManager:
         self._countdowns_on_hold = False  # start(hold_countdowns=True) until release_countdowns()
         # From stop(restoring=True) until the sheets of the backup are loaded: nothing is saved.
         self._restoring = False
+        self._restored = False  # the database is replaced: the next load takes the backup
         # The last run before that: it and older ones neither save their state nor
         # touch a countdown any more.
         self._runs_since = 0
@@ -2153,6 +2154,7 @@ class LogicManager:
         self._hems_stopping = False
         self._timers_stopping = False
         await self._load_app_config()
+        self._restored = True
         await self._load_graphs()
         kept, self._hysteresis_before = self._hysteresis_before, {}
         for graph_id, (_name, _enabled, flow) in self._graphs.items():
@@ -2189,11 +2191,11 @@ class LogicManager:
         try:
             await self._stop()
         finally:
-            self._restoring = restoring
+            self._restoring, self._restored = restoring, False
 
-    def restore_failed(self) -> None:
-        """The database is still the old one: save again."""
-        self._restoring = False
+    def restore_failed(self, *, replaced: bool) -> None:
+        """Save again; if the database is *replaced* all the same, not before its sheets are loaded."""
+        self._restoring, self._restored = replaced, replaced
 
     async def _stop(self) -> None:
         from obs.core.event_bus import DataPointRenamedEvent, DataValueEvent
@@ -2796,11 +2798,12 @@ class LogicManager:
         values: dict[str, Any] | None = None,
         *,
         missing_is_low: bool = False,
-    ) -> dict[str, bool]:
+    ) -> dict[str, bool | None]:
         """The level at the trigger input *handle* of the blocks *node_ids* as the registry now stands.
 
         *values*, by data point id, are those of an event the registry may not have stored yet.
-        With *missing_is_low* a Read Object without a value counts as it does in a run: as false.
+        With *missing_is_low* a Read Object without a value counts as it does in
+        a run, as false in a gate, and an input that nothing arrives at has the level None.
 
         A side-effect-free pass like initialize_graph's. A trigger behind a Read
         Object without a value, a block excluded from initialization (actions,
@@ -2853,12 +2856,12 @@ class LogicManager:
         except Exception:
             logger.warning("Graph %s: could not evaluate timer triggers", graph_id[:8], exc_info=True)
             return {}
-        levels: dict[str, bool] = {}
+        levels: dict[str, bool | None] = {}
         for node_id, (source_id, source_handle) in sources.items():
             source_out = outputs.get(source_id, {})
             value = GraphExecutor._get_output_value(source_out, source_handle)
             if "__error__" not in source_out and (value is not None or missing_is_low):
-                levels[node_id] = GraphExecutor._to_bool(value)
+                levels[node_id] = None if value is None else GraphExecutor._to_bool(value)
         return levels
 
     def _timer_states_to_persist(self, graph_id: str, node_ids: set[str] | None) -> dict[str, dict[str, Any]]:
@@ -3566,7 +3569,7 @@ class LogicManager:
         history = self._countdown_histories.get((graph_id, node_id))
         return (state.unread if state is not None else set()) | (history.unread if history is not None else set())
 
-    async def _take_countdown_levels(self, graph_id: str, flow: FlowData, dp_id: str, value: Any, logic_depth: int) -> None:
+    def _take_countdown_levels(self, graph_id: str, flow: FlowData, dp_id: str, value: Any, logic_depth: int) -> None:
         """An initialization pass wrote *value* to *dp_id*: take the levels at the countdown inputs it feeds.
 
         No event for the sheet: nothing starts or stops, but a pause begins or
@@ -3585,9 +3588,8 @@ class LogicManager:
                 for edge in flow.edges
                 if edge.target == node.id and edge.targetHandle in ("start", "stop", "pause") and edge.source in fed
             }
-            inputs = countdown_engine.Inputs(**levels, taken=True, depth=logic_depth + 1)
+            inputs = countdown_engine.Inputs(**levels, taken=frozenset(levels), depth=logic_depth + 1)
             self._enter_countdown_inputs((graph_id, node.id), next(self._hems_run_ids), inputs, None)
-        await self._persist_dirty_timers()
 
     def _resume_countdowns(self) -> None:
         """Prune countdown state and tick every countdown without a task (save, restart, reactivation).
@@ -3669,9 +3671,9 @@ class LogicManager:
         state = countdown_engine.CountdownState()
         for handle in ("start", "stop"):
             if self._countdown_input_wired(graph_id, node_id, handle):
-                level = self._trigger_levels_now(graph_id, flow, {node_id}, handle, missing_is_low=True).get(node_id)
-                setattr(state, f"prev_{handle}", level is not False)
-                if level is None:
+                levels = self._trigger_levels_now(graph_id, flow, {node_id}, handle, missing_is_low=True)
+                setattr(state, f"prev_{handle}", bool(levels.get(node_id, True)))
+                if node_id not in levels:
                     state.unread.add(handle)
         if not state.idle:
             self._countdowns.setdefault(graph_id, {})[node_id] = state
@@ -4256,6 +4258,12 @@ class LogicManager:
         logic_depth = int(getattr(event, "logic_depth", 0) or 0)
         is_init_event = getattr(event, "initialization", False) is True
         runs_since = self._runs_since
+        if is_init_event:
+            # All sheets before the first await: a newer event must find these levels, not be overruled by them.
+            for graph_id, (_name, enabled, flow) in self._graphs.items():
+                if enabled:
+                    self._take_countdown_levels(graph_id, flow, dp_id, event.value, logic_depth)
+            await self._persist_dirty_timers()
 
         for graph_id in list(self._graphs):
             if self._runs_since != runs_since:
@@ -4266,8 +4274,6 @@ class LogicManager:
             name, enabled, flow = entry
             if not enabled:
                 continue
-            if is_init_event:
-                await self._take_countdown_levels(graph_id, flow, dp_id, event.value, logic_depth)
             if is_init_event and (dp_id in self._initializing_graphs.get(graph_id, ()) or graph_id in self._bulk_init_pending):
                 # This graph's own initialization publish is in flight — or
                 # the graph awaits its turn in a bulk config-restore pass and
@@ -10305,7 +10311,7 @@ class LogicManager:
 
     async def _load_graphs(self) -> None:
         rows = await self._db.fetchall("SELECT id, name, enabled, flow_data, node_state FROM logic_graphs")
-        if self._restoring:
+        if self._restoring and self._restored:  # not by a save before the database is replaced
             # No await from here to the state of the backup: a run from before finds no gap.
             self._restoring = False
             self._runs_since = next(self._hems_run_ids)
