@@ -3236,9 +3236,11 @@ class LogicManager:
         is read anew on every wake, so an acknowledgement or a changed interval
         applies without a reload, and a plan restored after a restart that lies
         in the past fires once at once, without catching up. An alarm restored as
-        open is compared with its input once at the start even without a
-        repetition due, so one that cleared by itself while the server was
-        down ends (with its end message) instead of staying active.
+        open is compared with its input once at the start, whether a repetition
+        is planned or not, so one that cleared by itself while the server was
+        down ends (with its end message) instead of staying active. A
+        repetition still to come is not brought forward by it. The loop's runs
+        write only the Write Objects downstream of the block.
         """
         _IDLE_S = 30.0
         reconcile = True
@@ -3247,10 +3249,12 @@ class LogicManager:
                 state = self._hysteresis.get(graph_id, {}).get(node_id, {})
                 due = alarm_ack.next_due(state) if isinstance(state, dict) else None
                 wait_s = _IDLE_S if due is None else min(_IDLE_S, (due - datetime.now(UTC)).total_seconds())
-                if reconcile:
-                    reconcile = False
-                    if due is None and isinstance(state, dict) and state.get("active"):
-                        wait_s = 0
+                reconciling = reconcile and isinstance(state, dict) and bool(state.get("active"))
+                reconcile = False
+                if reconciling:
+                    # Whatever the plan says: a repetition still to come is not
+                    # brought forward, the block repeats only once it is due.
+                    wait_s = 0
                 if wait_s > 0:
                     await asyncio.sleep(wait_s)
                     continue
@@ -3260,7 +3264,7 @@ class LogicManager:
                     await self._alarm_ack_run(graph_id, node_id, g_name, flow)
                     logger.debug("Alarm acknowledgement graph %s (%s) node %s repeated", graph_id[:8], g_name, node_id[:8])
                     after = self._hysteresis.get(graph_id, {}).get(node_id, {})
-                    if alarm_ack.next_due(after) == due:
+                    if not reconciling and alarm_ack.next_due(after) == due:
                         # The run did not take the repetition (failed or held back): no busy loop.
                         await asyncio.sleep(_IDLE_S)
                 else:
@@ -3280,7 +3284,9 @@ class LogicManager:
         two would lose that repetition: the last one of ``max_repeats`` would
         never be sent. See ``_exclusive_node_run``.
         """
-        await self._exclusive_node_run(self._alarm_runs, (graph_id, node_id), name, flow, {"_tick": True}, "Alarm acknowledgement")
+        await self._exclusive_node_run(
+            self._alarm_runs, (graph_id, node_id), name, flow, {"_tick": True}, "Alarm acknowledgement", writes_from=node_id
+        )
 
     async def _exclusive_node_run(
         self,
@@ -3293,6 +3299,7 @@ class LogicManager:
         *,
         on_start: Callable[[], None] | None = None,
         on_finish: Callable[[], None] | None = None,
+        writes_from: str | None = None,
     ) -> None:
         """Run a sheet for one node's own clock (hems_surplus, alarm_ack): one run per node at a time, never cut short.
 
@@ -3305,7 +3312,8 @@ class LogicManager:
             await asyncio.wait({previous})  # its outcome is logged by its own callback
         if on_start is not None:
             on_start()
-        run = asyncio.ensure_future(self._execute_graph(key[0], name, flow, {key[1]: node_overrides}))
+        scope = {} if writes_from is None else {"writes_from": writes_from}
+        run = asyncio.ensure_future(self._execute_graph(key[0], name, flow, {key[1]: node_overrides}, **scope))
         runs[key] = run
         run.add_done_callback(lambda done: self._exclusive_node_run_finished(runs, key, done, label, on_finish))
         await asyncio.wait({run})  # never cancels the run; a failure is logged once, by the callback
@@ -4275,8 +4283,13 @@ class LogicManager:
         debug_input_capture: dict[str, dict[str, dict[str, Any]]] | None = None,
         *,
         obsolete_report: dict[str, Any] | None = None,
+        writes_from: str | None = None,
     ) -> dict[str, Any]:
         """Run a sheet; {} when a save made the run obsolete (or it failed).
+
+        *writes_from* limits the run's Write Objects to those downstream of
+        that node: the run of a block's own clock (alarm_ack) must not repeat
+        the writes of the sheet's other branches.
 
         *obsolete_report* learns whether the run was obsolete ("obsolete") and
         whether it had acted outside the graph before that or before it was
@@ -4300,6 +4313,7 @@ class LogicManager:
                 debug_overrides,
                 debug_input_capture,
                 run_tag=run_tag,
+                writes_from=writes_from,
             )
         except _ObsoleteGraphExecution:
             if obsolete_report is not None:
@@ -4427,6 +4441,7 @@ class LogicManager:
         debug_input_capture: dict[str, dict[str, dict[str, Any]]] | None = None,
         *,
         run_tag: object | None = None,
+        writes_from: str | None = None,
     ) -> dict[str, Any]:
         execute_now = datetime.now(UTC)
         execution_started = perf_counter()
@@ -8774,7 +8789,17 @@ class LogicManager:
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
         try:
             await self._apply_datapoint_write_outputs(
-                graph_id, flow, outputs, graph_state, wired_inputs, execute_now, logic_depth, skip_if=_stale_pulse_write if pulse_ids else None
+                graph_id,
+                flow,
+                outputs,
+                graph_state,
+                wired_inputs,
+                execute_now,
+                logic_depth,
+                skip_node_ids=frozenset()
+                if writes_from is None
+                else {n.id for n in flow.nodes} - _downstream_closure({writes_from}, _effective_edges),
+                skip_if=_stale_pulse_write if pulse_ids else None,
             )
         except BaseException:
             # The delays below will not start: take their level back (unless

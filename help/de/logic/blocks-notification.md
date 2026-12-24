@@ -100,7 +100,9 @@ bereits quittierter Alarm, statt wiederholt zu werden. Das gilt nur, wenn **Alar
 oder festen Werten stammt; der Ruhewert eines **Triggers** zwischen zwei Impulsen ist keine
 Entwarnung, ebenso wenig der des Ausgangs **Geändert** von **Objekt lesen** zwischen zwei
 Telegrammen. Eine Wiederholung, die gerade versendet wird, geht auch beim Speichern des
-Logikblatts noch hinaus.
+Logikblatts noch hinaus. Bei einer Wiederholung und beim Abgleich nach dem Start schreiben nur
+die **Objekt schreiben**-Bausteine, die vom Baustein aus erreicht werden; die übrigen Zweige des
+Logikblatts schreiben dabei nichts.
 
 Steht der Alarm beim Speichern des Logikblatts oder beim Start schon an, meldet der Baustein
 ihn erst beim nächsten Telegramm des Objekts. Ein gespeicherter Wert allein löst keine

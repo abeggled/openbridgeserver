@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from obs.adapters.message.providers.base import MessageSendResult
+from obs.logic import alarm_ack
 from obs.logic.executor import GraphExecutor
 from obs.logic.manager import LogicManager
 from obs.logic.models import FlowData
@@ -264,13 +265,14 @@ async def test_loop_runs_the_due_repetition_with_its_tick():
     due = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
     manager._hysteresis[GRAPH] = {"aa": {"next_due": due}}
 
-    async def take(graph_id, name, flow_, overrides):
+    async def take(graph_id, name, flow_, overrides, **_kwargs):
         manager._hysteresis[GRAPH]["aa"]["next_due"] = None
         return {}
 
     manager._execute_graph = AsyncMock(side_effect=take)
     waits = await _loop(manager, 1)
-    manager._execute_graph.assert_awaited_once_with(GRAPH, "Alarm", flow, TICK)
+    # Its writes limited to the alarm's own branch.
+    manager._execute_graph.assert_awaited_once_with(GRAPH, "Alarm", flow, TICK, writes_from="aa")
     assert waits == [30.0]
 
 
@@ -573,7 +575,7 @@ async def test_a_restarted_loop_waits_for_the_run_in_flight():
     order = []
     first_started, release_first = asyncio.Event(), asyncio.Event()
 
-    async def execute(*_args):
+    async def execute(*_args, **_kwargs):
         order.append("start")
         if len(order) == 1:
             first_started.set()
@@ -611,7 +613,7 @@ async def test_stop_waits_for_a_repetition_in_flight():
     manager._event_bus.unsubscribe = MagicMock()
     done = []
 
-    async def execute(*_args):
+    async def execute(*_args, **_kwargs):
         await asyncio.sleep(0.01)
         done.append(True)
         return {}
@@ -664,6 +666,92 @@ async def test_restart_keeps_an_open_alarm_whose_input_is_still_true():
     assert waits == [30.0, 30.0]  # compared once only
     assert after.state["active"] is True
     assert after.sent == []
+
+
+def _written(sheet: Sheet, dp: str) -> list[object]:
+    return [c.args[0].value for c in sheet.manager._event_bus.publish.await_args_list if str(c.args[0].datapoint_id) == dp]
+
+
+def _flow_with_other_branch(own: str, unrelated: str, **alarm_data) -> FlowData:
+    """The alarm's state written to *own*, and a branch of its own writing a constant to *unrelated*."""
+    return _flow(
+        [
+            node("own", "datapoint_write", {"datapoint_id": own}),
+            node("const", "const_value", {"value": "1", "data_type": "number"}),
+            node("other", "datapoint_write", {"datapoint_id": unrelated}),
+        ],
+        [edge("aa", "own", "active", "value"), edge("const", "other", "value", "value")],
+        **alarm_data,
+    )
+
+
+@pytest.mark.asyncio
+async def test_restart_ends_an_auto_alarm_with_a_repetition_still_to_come():
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(clear_mode="auto", end_message="Ende"))
+    await before.event(ALARM_DP, True)
+    assert alarm_ack.next_due(before.state) > datetime.now(UTC)
+    after = _restarted(before, {ALARM_DP: False, ACK_DP: False})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        waits = await _loop(after.manager, 1)
+    assert waits == [30.0]  # compared at the start, not only at the planned repetition
+    assert after.state["active"] is False
+    assert after.sent == ["Ende"]
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_bring_a_repetition_still_to_come_forward():
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(clear_mode="auto"))
+    await before.event(ALARM_DP, True)
+    before.backdate(4.75)  # the repetition is due in 15 s
+    planned = before.state["next_due"]
+    after = _restarted(before, {ALARM_DP: True, ACK_DP: False})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        waits = await _loop(after.manager, 1)
+    assert after.sent == []  # still on, and the repetition is not due yet
+    assert after.state["active"] is True
+    assert after.state["next_due"] == planned
+    assert 0 < waits[0] < 30.0  # then sleeps until the repetition, not a whole idle period
+
+
+@pytest.mark.asyncio
+async def test_the_restart_comparison_writes_only_the_alarm_branch():
+    own, unrelated = str(uuid.uuid4()), str(uuid.uuid4())
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow_with_other_branch(own, unrelated, clear_mode="auto", end_message="Ende"))
+    await before.event(ALARM_DP, True)
+    await before.event(ACK_DP, True)
+    after = _restarted(before, {ALARM_DP: False, ACK_DP: True})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await _loop(after.manager, 1)
+    assert after.sent == ["Ende"]
+    assert _written(after, own) == [False]
+    assert _written(after, unrelated) == []
+
+
+@pytest.mark.asyncio
+async def test_a_repetition_writes_only_the_alarm_branch():
+    own, unrelated = str(uuid.uuid4()), str(uuid.uuid4())
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow_with_other_branch(own, unrelated))
+    await sheet.event(ALARM_DP, True)
+    assert _written(sheet, unrelated) == [1.0]  # an event runs the whole sheet, as before
+    sheet.manager._event_bus.publish.reset_mock()
+    sheet.backdate(6)
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await sheet.manager._alarm_ack_run(GRAPH, "aa", "Alarm", sheet.flow)
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+    assert _written(sheet, own) == [True]
+    assert _written(sheet, unrelated) == []
 
 
 @pytest.mark.asyncio

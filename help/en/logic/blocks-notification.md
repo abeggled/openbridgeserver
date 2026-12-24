@@ -95,7 +95,9 @@ once with its **Alarm** input: if the object reports false by then, an alarm wit
 by itself* or one already acknowledged ends instead of being repeated. This applies only when
 **Alarm** comes from objects or fixed values; the resting value of a **Trigger** between two
 pulses is no all-clear, nor is that of the **Changed** output of **Read Object** between two
-telegrams. A repetition being sent when the logic sheet is saved still goes out.
+telegrams. A repetition being sent when the logic sheet is saved still goes out. A repetition
+and the comparison after a start write only the **Write Object** blocks reached from the block;
+the other branches of the logic sheet write nothing then.
 
 If the alarm is already present when the logic sheet is saved or at start, the block reports it
 only with the object's next telegram. A stored value alone does not trigger a first report.
