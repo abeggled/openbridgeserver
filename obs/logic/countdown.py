@@ -1,10 +1,12 @@
 """Countdown engine for the ``countdown`` function block (issue #1165).
 
 Pure and I/O-free: it neither reads the clock nor touches the graph. ``now`` is
-a wall-clock timestamp (``time.time()``) the caller passes in, so a running
-countdown survives a restart as its target time. The LogicManager owns the
-state objects and the task that ticks them; the executor only formats the
-snapshot (:func:`view`) the manager hands each run (:func:`outputs`).
+a monotonic timestamp the caller passes in, so a step of the wall clock (a host
+without RTC before NTP) does not change a running countdown. Only the saved
+state holds the target as a wall-clock instant, to survive a restart. The
+LogicManager owns the state objects and the task that ticks them; the executor
+only formats the snapshot (:func:`view`) the manager hands each run
+(:func:`outputs`).
 
 The remaining time is kept as a target instant, never as a decrementing
 counter: a counter would gather the lateness of every ``asyncio.sleep`` over
@@ -36,7 +38,7 @@ class CountdownState:
 
     # Length of the current run in whole seconds (the base of ``percent``).
     total_s: int = 0
-    # Wall-clock instant the countdown ends while it counts down; None otherwise.
+    # Instant (monotonic) the countdown ends while it counts down; None otherwise.
     target: float | None = None
     # Seconds left while it is paused; None otherwise.
     paused_left: float | None = None
@@ -277,7 +279,6 @@ class History:
             apply(replayed, entry, at, entry_arrived)
         if due(replayed, now):
             finish(replayed)
-        clamp_target(replayed, now)
         self._settle(replayed, list(self._sent))
         for item in fields(CountdownState):  # in place: the block's task holds the object
             setattr(state, item.name, getattr(replayed, item.name))
@@ -318,21 +319,18 @@ class History:
         state.pulses = owed
 
 
-def clamp_target(state: CountdownState, now: float) -> bool:
-    """Hold the target at most one full duration ahead; True when it moved.
+def clamp_target(state: CountdownState, now: float) -> None:
+    """Hold a restored target at most one full duration ahead.
 
-    A wall clock set back (a host without RTC before NTP) must not stretch a
-    countdown beyond its configured length.
+    A wall clock set back while the server was down (a host without RTC before
+    NTP) must not stretch a countdown beyond its configured length.
     """
     if state.target is not None and state.target > now + state.total_s:
         state.target = now + state.total_s
-        state.since = now
-        return True
-    return False
 
 
 def next_wake(state: CountdownState, now: float, interval: float) -> float | None:
-    """The next tick (wall clock) of a running countdown; None while paused or idle.
+    """The next tick of a running countdown; None while paused or idle.
 
     Ticks fall on whole intervals before the target, so each shows a round
     remaining time and the last one is the end itself.
@@ -409,11 +407,15 @@ def outputs(snapshot: dict[str, Any] | None, config: dict[str, Any], default_tex
     }
 
 
-def to_persisted(state: CountdownState) -> dict[str, Any]:
-    """The state as JSON-safe node state (the target stays a wall-clock instant)."""
+def to_persisted(state: CountdownState, wall_offset: float = 0.0) -> dict[str, Any]:
+    """The state as JSON-safe node state.
+
+    *wall_offset* is what the wall clock is ahead of the monotonic one. The
+    target is rounded, or the jitter between the two would make each save differ.
+    """
     return {
         "cd_total_s": state.total_s,
-        "cd_target": state.target,
+        "cd_target": None if state.target is None else round(state.target + wall_offset, 1),
         "cd_paused_left": state.paused_left,
         "cd_prev_start": state.prev_start,
         "cd_prev_stop": state.prev_stop,
@@ -433,16 +435,17 @@ def _finite_or_none(raw: Any) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def from_persisted(saved: dict[str, Any]) -> CountdownState:
+def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> CountdownState:
     """Rebuild a state from :func:`to_persisted`; unusable fields count as idle."""
     try:
         total = int(saved.get("cd_total_s") or 0)
     except (TypeError, ValueError, OverflowError):
         total = 0
     owed = saved.get("cd_pulses")
+    target = _finite_or_none(saved.get("cd_target"))
     state = CountdownState(
         total_s=max(0, min(total, MAX_DURATION_S)),
-        target=_finite_or_none(saved.get("cd_target")),
+        target=None if target is None else target - wall_offset,
         paused_left=_finite_or_none(saved.get("cd_paused_left")),
         prev_start=saved.get("cd_prev_start") is True,
         prev_stop=saved.get("cd_prev_stop") is True,

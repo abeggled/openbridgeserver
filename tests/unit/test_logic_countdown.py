@@ -37,6 +37,7 @@ class _Clock:
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     fake = _Clock()
     monkeypatch.setattr("obs.logic.manager._countdown_now", fake)
+    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: 0.0)
     return fake
 
 
@@ -130,8 +131,10 @@ async def _settle(manager: LogicManager) -> None:
 
 
 async def _stop_tasks(manager: LogicManager) -> None:
-    tasks = list(manager._countdown_tasks.values())
+    tasks = [*manager._countdown_tasks.values(), *(run for runs in manager._countdown_runs.values() for run in runs)]
     manager._cancel_countdown_tasks()
+    for task in tasks:
+        task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
@@ -282,10 +285,12 @@ def test_due_and_finish() -> None:
 
 def test_clamp_target_limits_a_clock_set_back() -> None:
     state = CountdownState()
-    assert not engine.clamp_target(state, 0.0)
+    engine.clamp_target(state, 0.0)
+    assert state.target is None
     engine.start(state, 60, "restart", 1000.0)
-    assert not engine.clamp_target(state, 1000.0)
-    assert engine.clamp_target(state, 500.0)  # the clock went back 500 s
+    engine.clamp_target(state, 1000.0)
+    assert state.target == 1060.0
+    engine.clamp_target(state, 500.0)  # the clock went back 500 s
     assert state.target == 560.0
 
 
@@ -418,9 +423,25 @@ def test_validation_rejects_an_interval_below_half_a_second() -> None:
         validate_timer_durations(FlowData.model_validate({"nodes": [node("cd", "countdown", {"output_interval_s": 0.2})], "edges": []}))
 
 
-def test_countdown_now_is_the_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("obs.logic.manager.wall_time", lambda: 42.0)
-    assert _countdown_now() == 42.0
+def test_a_step_of_the_wall_clock_leaves_a_running_countdown_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    wall, mono = 5_000.0, 100.0
+    monkeypatch.setattr("obs.logic.manager.monotonic", lambda: mono)
+    monkeypatch.setattr("obs.logic.manager.wall_time", lambda: wall)
+    manager = _manager()
+    manager._graphs["g"] = ("G", True, _flow())
+    manager._countdowns["g"] = {"cd": CountdownState(total_s=600, target=_countdown_now() + 600)}
+    assert manager._countdown_states_to_persist("g", None)["cd"]["cd_target"] == 5_600.0
+    wall += 3600  # NTP
+    state = manager._countdowns["g"]["cd"]
+    assert engine.remaining(state, _countdown_now()) == 600
+    saved = manager._countdown_states_to_persist("g", None)["cd"]
+    assert saved["cd_target"] == 9_200.0
+    # A restart 40 s later: the monotonic clock begins anew, the wall clock tells the rest.
+    wall, mono = wall + 40, 7.0
+    restarted = _manager()
+    _restored(restarted, {}, saved)
+    restarted._adopt_persisted_countdowns()
+    assert engine.remaining(restarted._countdowns["g"]["cd"], _countdown_now()) == 560
 
 
 # ── Manager: start, ticks and the end ────────────────────────────────────
@@ -867,24 +888,6 @@ def test_no_task_starts_while_the_manager_stops(clock: _Clock) -> None:
     assert not manager._countdown_tasks
 
 
-def test_the_task_clamps_a_target_after_the_clock_went_back(clock: _Clock) -> None:
-    async def exercise() -> None:
-        manager = _manager()
-        flow = _flow()
-        manager._graphs["g"] = ("G", True, flow)
-        state = CountdownState(total_s=60, target=clock.now + 5000)
-        manager._countdowns["g"] = {"cd": state}
-        manager._execute_graph = AsyncMock(return_value={"ok": True})
-        manager._ensure_countdown_task("g", "cd")
-        await _settle(manager)
-        assert state.target == clock.now + 60
-        assert manager._execute_graph.await_count == 1  # shown once, no busy loop
-        assert "g" in manager._timer_dirty or manager._db.execute_and_commit.await_count
-        await _stop_tasks(manager)
-
-    asyncio.run(exercise())
-
-
 # ── Manager: persistence, restart, save and delete ───────────────────────
 
 
@@ -1025,15 +1028,14 @@ def test_resume_drops_countdowns_of_disabled_sheets_and_removed_blocks(clock: _C
     asyncio.run(exercise())
 
 
-def test_resume_restarts_ticking_and_clamps_the_target(clock: _Clock) -> None:
+def test_resume_restarts_ticking(clock: _Clock) -> None:
     async def exercise() -> None:
         manager = _manager()
         manager._graphs["g"] = ("G", True, _flow())
-        state = CountdownState(total_s=60, target=clock.now + 999)
+        state = CountdownState(total_s=60, target=clock.now + 60)
         idle_levels = CountdownState(prev_start=True)
         manager._countdowns = {"g": {"cd": state}}
         manager._resume_countdowns()
-        assert state.target == clock.now + 60
         assert ("g", "cd") in manager._countdown_tasks
         await _stop_tasks(manager)
         manager._countdowns = {"g": {"cd": idle_levels}}
@@ -2008,14 +2010,6 @@ def test_the_history_ends_with_the_last_overtaken_run(clock: _Clock) -> None:
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
-
-
-def test_a_replay_keeps_a_target_held_after_the_clock_was_set_back() -> None:
-    state = CountdownState()
-    history = engine.History(state)
-    history.add(state, 2, engine.Inputs(start=True, duration=60), 5000.0)
-    history.add(state, 1, engine.Inputs(), 1000.0)
-    assert state.target == 1060.0
 
 
 def test_a_pulse_taken_back_after_it_was_noted_as_sent_is_owed_again() -> None:
@@ -3068,3 +3062,511 @@ def test_an_event_at_the_enable_input_decides_the_level_by_opening(config: dict,
     outs = {"motion": {"value": not enable if by_hand else enable}, "on": {"value": level_in}, "gate": {"out": True}}
     pinned = {"gate": {"enable": enable}} if by_hand else {}
     assert _event_decides_level(flow, flow.edges, outs, pinned, {"gate": {"enable"}, "cd": {"start"}}, "cd", "start") is decides
+
+
+# ── Runs in flight, restarts and saves around them ───────────────────────
+
+
+def _with_blocked_runs(manager: LogicManager, blocks: list[dict | None]) -> list[tuple[dict, dict, asyncio.Event]]:
+    """Replace the runs: each waits for its event, unless *blocks* has a result (and a report) for it."""
+    calls: list[tuple[dict, dict, asyncio.Event]] = []
+
+    async def run(*args: object, obsolete_report: dict, **_kwargs: object) -> dict:
+        number, release = len(calls), asyncio.Event()
+        calls.append((dict(args[3]["cd"]), obsolete_report, release))
+        if number < len(blocks) and blocks[number] is not None:
+            obsolete_report.update(blocks[number])
+            return {}
+        await release.wait()
+        return {"ok": True}
+
+    manager._execute_graph = run  # type: ignore[method-assign]
+    return calls
+
+
+@pytest.mark.parametrize("too_slow", [False, True])
+def test_stop_lets_the_run_with_the_pulse_finish_within_a_bound(clock: _Clock, monkeypatch: pytest.MonkeyPatch, too_slow: bool) -> None:
+    async def exercise() -> None:
+        monkeypatch.setattr("obs.logic.manager._HEMS_STOP_TIMEOUT_S", 0.05 if too_slow else 5)
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        state = CountdownState(pulses=[("finished", 0)])
+        manager._countdowns["g"] = {"cd": state}
+        calls = _with_blocked_runs(manager, [])
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        assert not state.pulses
+        stopping = asyncio.create_task(manager.stop())
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not stopping.done()  # it waits
+        if not too_slow:
+            calls[0][2].set()
+        await asyncio.wait_for(stopping, 5)
+        assert state.pulses == ([("finished", 0)] if too_slow else [])
+        saved = json.loads(manager._db.execute_and_commit.await_args.args[1][0])["state"]
+        assert saved["cd"]["cd_pulses"] == (["finished"] if too_slow else [])
+        assert not manager._countdown_runs and not manager._timer_cut_hooks
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("acted", [False, True])
+def test_a_run_that_cannot_be_cut_leaves_its_pulse_due_once(clock: _Clock, monkeypatch: pytest.MonkeyPatch, acted: bool) -> None:
+    """A script in a worker thread outlasts even the cancellation by stop()."""
+
+    async def exercise() -> None:
+        monkeypatch.setattr("obs.logic.manager._HEMS_STOP_TIMEOUT_S", 0.01)
+        monkeypatch.setattr("obs.logic.manager._TIMER_STOP_CUT_WAIT_S", 0.01)
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        state = CountdownState(pulses=[("finished", 0)])
+        manager._countdowns["g"] = {"cd": state}
+        release = asyncio.Event()
+
+        async def run(*_args: object, obsolete_report: dict, **_kwargs: object) -> dict:
+            obsolete_report["run_tag"] = 7
+            if acted:
+                manager._hems_acted_runs.add(7)
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+                obsolete_report["acted"] = acted
+                raise
+            return {}
+
+        manager._execute_graph = run  # type: ignore[method-assign]
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        await manager.stop()
+        due = [] if acted else [("finished", 0)]
+        assert state.pulses == due
+        release.set()
+        await _settle(manager)
+        assert state.pulses == due
+
+    asyncio.run(exercise())
+
+
+def test_a_run_at_the_cascade_limit_starts_nothing_while_the_manager_stops(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        state = CountdownState(pulses=[("finished", 99)])
+        manager._countdowns["g"] = {"cd": state}
+        manager._execute_graph = AsyncMock(return_value={"ok": True})
+        manager._timers_stopping = True
+        assert await manager._run_countdown_graph("g", "cd", state, 99)
+        assert manager._execute_graph.await_count == 0 and state.pulses
+
+    asyncio.run(exercise())
+
+
+def test_a_pulse_given_back_survives_a_run_that_found_the_countdown_idle(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow()
+        manager._graphs["g"] = ("G", True, flow)
+        state = CountdownState(pulses=[("finished", 0)])
+        manager._countdowns["g"] = {"cd": state}
+        _with_blocked_runs(manager, [])
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        _run_inputs(manager, flow, 10**6, {"_start": False, "_stop": False})
+        assert manager._countdowns["g"]["cd"] is state
+        await _stop_tasks(manager)
+        assert manager._countdown_states_to_persist("g", None)["cd"]["cd_pulses"] == ["finished"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("failures", "attempts"), [(1, 2), (3, 3)])
+def test_a_pulse_whose_run_failed_before_it_acted_is_sent_again_a_few_times(
+    clock: _Clock, caplog: pytest.LogCaptureFixture, failures: int, attempts: int
+) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        manager._countdowns["g"] = {"cd": CountdownState(pulses=[("finished", 0)])}
+        calls = _with_blocked_runs(manager, [{}] * failures)
+        with caplog.at_level(logging.WARNING):
+            manager._ensure_countdown_task("g", "cd")
+            await _settle(manager)
+        assert [call[0]["_finished"] for call in calls] == [True] * attempts
+        assert ("given up" in caplog.text) is (failures == 3)
+        for call in calls:
+            call[2].set()
+        await _settle(manager)
+        assert not manager._countdown_errors and not manager._countdowns
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_an_obsolete_run_that_only_showed_the_time_is_repeated(clock: _Clock, dropped: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        state = CountdownState(total_s=60, paused_left=30.0, paused=True)
+        if not dropped:
+            manager._countdowns["g"] = {"cd": state}
+        _with_blocked_runs(manager, [{"obsolete": True, "acted": False}])
+        assert await manager._run_countdown_graph("g", "cd", state, 2, with_pulse=False)
+        assert manager._countdown_pending == ({} if dropped else {("g", "cd"): 2})
+
+    asyncio.run(exercise())
+
+
+def test_a_slow_block_in_a_tick_does_not_delay_the_end(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 10)}
+        calls = _with_blocked_runs(manager, [])
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        await _tick(manager, clock, 1)
+        assert len(calls) == 1  # the next tick waits for the slow one
+        await _tick(manager, clock, 9)
+        assert [call[0]["_finished"] for call in calls] == [False, True]
+        for call in calls:
+            call[2].set()
+        await _settle(manager)
+        assert len(calls) == 2 and not manager._countdown_runs and not manager._countdowns
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_the_task_ends_when_its_run_was_cancelled(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow())
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 10)}
+        _with_blocked_runs(manager, [])
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        (run,) = manager._countdown_runs[("g", "cd")]
+        manager._countdown_wakes.pop(("g", "cd")).set()  # as when a save drops the block
+        run.cancel()
+        await _settle(manager)
+        assert not manager._countdown_runs
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("handle", "sent"), [("running", 1), ("remaining_s", 3), ("finished", 1)])
+def test_an_archive_block_gets_a_level_only_when_it_changed(clock: _Clock, monkeypatch: pytest.MonkeyPatch, handle: str, sent: int) -> None:
+    service = SimpleNamespace(record=AsyncMock())
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=3,
+            extra_nodes=[node("ma", "message_archive", {"archive_id": "A", "message": "x"})],
+            extra_edges=[_edge("cd", "ma", handle, "trigger")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        for _ in range(3):
+            await _tick(manager, clock, 1)
+        assert service.record.await_count == sent
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_resumed_countdown_does_not_report_running_again(clock: _Clock) -> None:
+    manager = _manager()
+    _restored(manager, {}, engine.to_persisted(CountdownState(total_s=60, target=clock.now + 40)))
+    manager._adopt_persisted_countdowns()
+    assert manager._countdown_reported == {("g", "cd"): (0, {"running": True})}
+
+
+@pytest.mark.parametrize("joined", ["changed", "level"])
+def test_a_stale_level_does_not_drop_an_event_of_this_run(clock: _Clock, joined: str) -> None:
+    """Write.trigger = AND(an event only this run has, countdown running) after a newer tick."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("cf", "change_filter"),
+                node("both", "and"),
+                node("w_t", "datapoint_write", {"datapoint_id": str(target)}),
+            ],
+            extra_edges=[
+                _edge("other", "cf", "value", "in"),
+                _edge("cf", "both", "changed", "in1") if joined == "changed" else _edge("other", "both", "value", "in1"),
+                _edge("cd", "both", "running", "in2"),
+                _edge("both", "w_t", "out", "trigger"),
+                _edge("secs", "w_t", "value", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._countdown_views = lambda *_args: {"cd": {"remaining_s": 30, "total_s": 60, "running": True}}  # type: ignore[method-assign]
+        manager._hysteresis["g"] = {"cf": {"value": 0}}
+        manager._note_countdown_writes("g", "cd", 10**6, {"running": None})
+        await manager._execute_graph("g", "G", flow, _event("other", 1))
+        assert bool(_published_to(manager, target)) is (joined == "changed")
+        # Its stale level may have arrived last: shown once more.
+        assert (("g", "cd") in manager._countdown_pending) is (joined == "changed")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def _compared(threshold: int, handle: str = "start", base: FlowData | None = None) -> FlowData:
+    """A Compare with *threshold* feeds *handle*."""
+    flow = (base or _flow(seconds=60)).model_dump()
+    flow["nodes"].append(node("cmp", "compare", {"operator": ">", "compare_value": str(threshold)}))
+    flow["nodes"].append(node("limit", "const_value", {"value": str(threshold), "data_type": "number"}))
+    flow["edges"] = [edge for edge in flow["edges"] if edge["targetHandle"] != handle]
+    flow["edges"] += [_edge("start", "cmp", "value", "in1"), _edge("limit", "cmp", "value", "in2"), _edge("cmp", "cd", "out", handle)]
+    return FlowData.model_validate(flow)
+
+
+@pytest.mark.parametrize(("value", "high"), [(15, False), (25, True), (None, True)])
+@pytest.mark.parametrize("handle", ["start", "stop"])
+def test_a_level_that_fell_while_the_server_was_down_can_rise_again(clock: _Clock, handle: str, value: int | None, high: bool) -> None:
+    manager = _manager()
+    manager._registry.get_value.return_value = None if value is None else SimpleNamespace(value=value, ts=None)
+    manager._graphs["g"] = ("G", True, _compared(20, handle))
+    saved = CountdownState(total_s=60, paused_left=30.0, paused=True, prev_start=True, prev_stop=True)
+    manager._hysteresis["g"] = {"cd": engine.to_persisted(saved)}
+    manager._adopt_persisted_countdowns()
+    assert getattr(manager._countdowns["g"]["cd"], f"prev_{handle}") is high
+
+
+@pytest.mark.parametrize(
+    ("change", "value", "high"),
+    [
+        ("none", 15, True),  # nothing changed: a run reads it
+        ("threshold", 25, False),
+        ("threshold", 35, True),
+        ("threshold", None, True),
+        ("rewired", None, False),  # to a source without a value
+    ],
+)
+def test_a_save_that_changes_what_feeds_an_input_takes_its_level_anew(clock: _Clock, change: str, value: int | None, high: bool) -> None:
+    manager = _manager()
+    manager._registry.get_value.return_value = None if value is None else SimpleNamespace(value=value, ts=None)
+    state = CountdownState(prev_start=True)
+    manager._countdowns["g"] = {"cd": state}
+    base = _flow(seconds=60)
+    manager._graphs["g"] = ("G", True, _compared(20, base=base))
+    manager._resume_countdowns()
+    assert state.prev_start
+    manager._countdown_histories[("g", "cd")] = engine.History(state)
+    manager._graphs["g"] = ("G", True, {"none": _compared(20, base=base), "threshold": _compared(30, base=base), "rewired": base}[change])
+    manager._resume_countdowns()
+    assert state.prev_start is high
+    assert (("g", "cd") in manager._countdown_histories) is high
+
+
+def test_a_sheet_enabled_again_shows_its_dropped_countdown_idle(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert _texts(manager)[-1] == "00:01:00"
+        manager._graphs["g"] = ("G", False, flow)
+        manager._resume_countdowns()
+        await manager._show_idle_countdowns()
+        assert _texts(manager)[-1] == "00:01:00"  # a disabled sheet writes nothing
+        manager._resume_countdowns()  # another save while it is disabled
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns()
+        await manager._show_idle_countdowns()
+        assert _texts(manager)[-1] == "00:00:00"
+        assert not _published_to(manager, ABORTED_DP) and not manager._countdowns_disabled
+        # One that was idle has nothing to correct; a sheet deleted while disabled neither.
+        manager._countdowns["g"] = {"cd": CountdownState(prev_start=True)}
+        manager._graphs["g"] = ("G", False, flow)
+        manager._resume_countdowns()
+        assert not manager._countdowns_disabled
+        manager._countdowns_disabled["gone"] = {"cd"}
+        manager._resume_countdowns()
+        assert not manager._countdowns_disabled and not manager._countdowns_to_show_idle
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_tick_writes_the_node_state_only_when_it_changed(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60, extra_nodes=[node("cf", "change_filter")], extra_edges=[_edge("start", "cf", "value", "in")])
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert manager._hysteresis["g"]
+        writes = manager._db.execute_and_commit.await_count
+        for _ in range(3):
+            await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:57"
+        assert manager._db.execute_and_commit.await_count == writes
+        await manager._execute_graph("g", "G", flow, _event("stop", True))
+        assert manager._db.execute_and_commit.await_count > writes
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_an_input_set_by_hand_counts_without_a_connection(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60).model_dump()
+        flow["edges"] = [edge for edge in flow["edges"] if edge["targetHandle"] != "start"]
+        flow = FlowData.model_validate(flow)
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, {}, debug_overrides={"cd": {"start": True}})
+        assert manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_stale_level_does_not_drop_the_answer_of_a_ping(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write.trigger = AND(host reachable, countdown running), overtaken while the ping was on its way."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("ping", "host_check", {"host": "192.0.2.1"}),
+                node("both", "and"),
+                node("w_t", "datapoint_write", {"datapoint_id": str(target)}),
+            ],
+            extra_edges=[
+                _edge("other", "ping", "value", "trigger"),
+                _edge("ping", "both", "reachable", "in1"),
+                _edge("cd", "both", "running", "in2"),
+                _edge("both", "w_t", "out", "trigger"),
+                _edge("secs", "w_t", "value", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._countdown_views = lambda *_args: {"cd": {"remaining_s": 30, "total_s": 60, "running": True}}  # type: ignore[method-assign]
+
+        async def ping(*_args: object) -> tuple[bool, float]:
+            manager._note_countdown_writes("g", "cd", 10**6, {"running": None})
+            return True, 1.0
+
+        monkeypatch.setattr("obs.logic.manager._ping_host", ping)
+        await manager._execute_graph("g", "G", flow, _event("other", 1))
+        assert _published_to(manager, target)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_an_overtaken_own_run_does_not_replace_what_a_newer_one_reported() -> None:
+    manager = _manager()
+    manager._note_countdown_writes("g", "cd", 2, {"running": False}, own_run=True)
+    manager._note_countdown_writes("g", "cd", 1, {"running": True}, own_run=True)
+    assert manager._countdown_reported[("g", "cd")][1]["running"] is False
+
+
+def test_unchanged_inputs_leave_the_task_alone_at_a_fraction_of_a_second(clock: _Clock) -> None:
+    manager = _manager()
+    flow = _flow()
+    manager._graphs["g"] = ("G", True, flow)
+    manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 30.123)}
+    manager._ensure_countdown_task = MagicMock()  # type: ignore[method-assign]
+    _run_inputs(manager, flow, 1, {"_start": False, "_stop": False})
+    manager._ensure_countdown_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("step", "retargeted", "left"),
+    [
+        (0.2, False, 40),  # slewed, not set
+        (30, False, 10),
+        (-30, False, 60),  # at most the whole duration
+        (30, True, 50),  # an input changed the target since: not from the saved instant any more
+    ],
+)
+def test_a_countdown_restored_before_the_clock_was_set_is_corrected(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, step: float, retargeted: bool, left: float
+) -> None:
+    async def exercise() -> None:
+        offset = 0.0
+        monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+        manager = _manager()
+        _restored(manager, {}, engine.to_persisted(CountdownState(total_s=60, target=clock.now + 40)))
+        manager._adopt_persisted_countdowns()
+        manager._resume_countdowns()
+        await _settle(manager)
+        state = manager._countdowns["g"]["cd"]
+        if retargeted:
+            state.target = clock.now + 50
+        offset = step
+        await _tick(manager, clock, 0)
+        assert engine.remaining(state, clock.now) == left
+        offset += 500  # only once: from here on it runs on its own
+        await _tick(manager, clock, 0)
+        if step != 0.2:
+            assert engine.remaining(state, clock.now) == left
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_running_countdown_is_saved_again_after_the_wall_clock_was_set(clock: _Clock, monkeypatch: pytest.MonkeyPatch, stopped: bool) -> None:
+    async def exercise() -> None:
+        offset = 0.0
+        monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        target = clock.now + 60
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        offset = 5000.0
+        if stopped:
+            await manager.stop()
+        else:
+            await _tick(manager, clock, 1)
+        saved = json.loads(manager._db.execute_and_commit.await_args.args[1][0])["state"]
+        assert saved["cd"]["cd_target"] == target + 5000
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("handle", ["start", "stop"])
+def test_a_save_further_up_behind_a_memory_leaves_the_input_level_alone(clock: _Clock, handle: str) -> None:
+    def through_memory(value: str) -> FlowData:
+        data = base.model_dump()
+        data["nodes"] += [node("mem", "memory"), node(value, "const_value", {"value": "true", "data_type": "bool"})]
+        data["edges"] = [edge for edge in data["edges"] if edge["targetHandle"] != handle]
+        data["edges"] += [_edge(value, "mem", "value", "in"), _edge("mem", "cd", "out", handle)]
+        return FlowData.model_validate(data)
+
+    base = _flow(seconds=60)
+    manager = _manager()
+    state = CountdownState(prev_start=True, prev_stop=True)
+    manager._countdowns["g"] = {"cd": state}
+    for flow in (through_memory("one"), through_memory("other")):
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns()
+    assert state.prev_start and state.prev_stop
+    unwired = base.model_copy(update={"edges": [edge for edge in base.edges if edge.targetHandle != handle]})
+    manager._graphs["g"] = ("G", True, unwired)
+    manager._resume_countdowns()
+    assert getattr(state, f"prev_{handle}") is False
