@@ -109,6 +109,50 @@ from before the pulse.
 - **Delete:** Deleting the sheet or the Pulse block ends the pulse too; a data point it wrote keeps
   its last value.
 
+## Countdown {#logic-block-countdown}
+
+Counts a remaining time down and outputs it as numbers and as ready-made text — e.g. for "irrigation
+runs for another 20 minutes" or the time left on the sauna. A rising edge or a repeated true telegram
+at the **Start** input takes over **Hours**, **Minutes** and **Seconds** and starts the countdown;
+time inputs that are not connected count as 0. If a connected time input delivers no value, e.g.
+because its object has none yet, the start is ignored.
+
+::: tip Own logic sheet
+Each output evaluates the whole logic sheet, but writes, sends or starts only what depends on the
+countdown. With statistics blocks, better put the countdown on a sheet of its own, so they do not
+count unchanged values again at every output.
+:::
+
+- **Outputs:** **Hours**, **Minutes** and **Seconds** split the remaining time, **Text** shows it
+  formatted, and **Remaining (s)** and **Progress (%)** suit bars and comparisons.
+  **Running** is also true during a pause.
+- **End and stop:** At 0, **Finished** fires once. **Stop** before the end fires **Aborted** instead.
+  If start and stop arrive in the same run, stop wins. A start with a duration of 0 fires
+  **Finished** at once. Both outputs are pulses: a connected **Write Object** writes only when they
+  fire.
+- **Pause:** While the input is true the remaining time stands still; afterwards it continues without
+  loss.
+- **On start while running:** **Restart** starts over with the full time, **Ignore** ignores the
+  start, **Add time** adds the new time to the remaining time, **Restart if longer** starts over only
+  if the new time is longer than the remaining time.
+- **Output interval (s):** seconds between outputs, at least 0.5. The sheet runs
+  only when the shown remaining time changes.
+- **Text format:** `hh:mm:ss`, `mm:ss` or automatic (hours only when needed).
+- **Idle text:** Without a running countdown, **Text** shows the value of the **Idle text**
+  input, otherwise the configured idle text.
+- **After server restart:** **Resume** continues with the correct remaining time; if the
+  countdown has ended meanwhile, **Finished** fires once afterwards. **Cancel** discards it. With
+  **Keep state across restarts** off its state is not saved. In both cases the block outputs its idle
+  state once after the restart. If the whole host restarts, its clock determines the remaining time.
+  If the clock is wrong, the remaining time is corrected once it is set; where that is ambiguous, the
+  countdown ends too early rather than too late.
+- **Disabling or deleting** the sheet discards the countdown without firing **Aborted**. When the
+  sheet is enabled again, the block outputs its idle state once; a start that is still true does not
+  start it. If the start comes from a block that has a value only once an event arrives (e.g. **Python
+  Script**), the first event that makes it true counts as a start.
+- **Saving** a logic sheet triggers neither start nor stop, even if the input is true afterwards, for
+  example because the block is new or connected differently. Only the next event counts.
+
 ## Operating Hours {#logic-block-operating-hours}
 
 Counts operating hours while the **Active** input is true. The **Reset** input resets the counter

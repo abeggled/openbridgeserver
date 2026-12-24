@@ -3152,7 +3152,7 @@ async def test_reinitialize_graph_preserves_write_filter_state():
     # 42 was already written before the save
     mgr._node_state["g1"] = {"w1": {"last_write_val": 42}}
 
-    async def _reload():
+    async def _reload(**_kwargs):
         mgr._graphs["g1"] = entry
 
     mgr.reload = AsyncMock(side_effect=_reload)
@@ -3230,7 +3230,7 @@ async def test_reinitialize_graph_drops_state_of_retargeted_nodes():
     mgr = _make_manager({"g1": ("G", True, _rw_flow(dst_a))}, values={src_id: 42})
     mgr._node_state["g1"] = {"w1": {"last_write_val": 42}}
 
-    async def _reload():
+    async def _reload(**_kwargs):
         mgr._graphs["g1"] = ("G", True, _rw_flow(dst_b))
 
     mgr.reload = AsyncMock(side_effect=_reload)

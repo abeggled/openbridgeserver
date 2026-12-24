@@ -120,6 +120,29 @@ describe('GenericNode — handles', () => {
     expect(sources.map(h => h.attributes('data-id'))).toEqual(['out', 'rising', 'falling'])
   })
 
+  it('renders the localized countdown card with the ports of the backend definition', async () => {
+    const w = await mountGN('countdown')
+    await flushPromises()
+    expect(w.find('.gn-title').text()).toBe('Countdown')
+    const ids = type => w.findAll(`.handle[data-type="${type}"]`).map(h => h.attributes('data-id'))
+    expect(ids('target')).toEqual(['start', 'hours', 'minutes', 'seconds', 'stop', 'pause', 'default_text'])
+    expect(ids('source')).toEqual(['hours', 'minutes', 'seconds', 'text', 'remaining_s', 'percent', 'running', 'finished', 'aborted'])
+    for (const label of ['Ruhetext', 'Restzeit (s)', 'Fortschritt (%)', 'Abgelaufen', 'Abgebrochen']) {
+      expect(w.text()).toContain(label)
+    }
+    expect(w.text()).not.toContain('logic.')
+  })
+
+  it.each([
+    [{}, 'Neu starten'],
+    [{ restart_policy: 'extend' }, 'Zeit addieren'],
+    [{ restart_policy: 'future_policy' }, 'future_policy'],
+  ])('shows the restart policy of a countdown with %j', async (data, text) => {
+    const w = await mountGN('countdown', data)
+    await flushPromises()
+    expect(w.find('.gn-summary').text()).toBe(text)
+  })
+
   it('prefixes the edge_detect trigger ports so they differ from the settings', async () => {
     const w = await mountGN('edge_detect')
     await flushPromises()
