@@ -17,10 +17,12 @@ import pytest
 
 from obs.logic.cron_dialect import croniter_expression
 from obs.logic.cron_migration import (
+    REJECTED_KEY,
     CronMigration,
     FlowCronChange,
     LegacyCronError,
     UnmigratableCronError,
+    is_rejected,
     legacy_schedule,
     log_changes,
     migrate_expression,
@@ -114,6 +116,35 @@ def test_expressions_that_stay(expression, problem):
     assert problem in migration.problem
 
 
+@pytest.mark.parametrize(
+    ("expression", "rejected"),
+    [
+        ("0 7 12 * * mon", True),  # croniter 6.2: "mon" in the second field; the dialect: Mondays 12:07:00
+        ("0 0 0-5 * *", False),  # rejected by both
+        ("61 * * * *", False),
+        ("0 7 * * *", False),
+    ],
+)
+def test_an_expression_only_the_dialect_reads_stays_off(expression, rejected):
+    migration = migrate_expression(expression)
+    assert migration.migrated is None and migration.rejected is rejected
+    assert ("stays off until it is corrected" in (migration.problem or "")) is rejected
+
+
+@pytest.mark.parametrize(
+    ("data", "rejected"),
+    [
+        ({"cron": "0 7 12 * * mon", REJECTED_KEY: "0 7 12 * * mon"}, True),
+        ({"cron": "0 7 12 * * 1", REJECTED_KEY: "0 7 12 * * mon"}, False),  # corrected
+        ({"cron": "0 7 12 * * mon"}, False),  # written in the dialect, never rejected
+        ({REJECTED_KEY: None}, False),
+        (None, False),
+    ],
+)
+def test_is_rejected(data, rejected):
+    assert is_rejected(data) is rejected
+
+
 def test_legacy_errors_are_distinct():
     with pytest.raises(LegacyCronError):
         legacy_schedule("61 * * * *")
@@ -127,6 +158,7 @@ def _flow():
             {"id": "keep", "type": "timer_cron", "data": {"cron": "0 7 * * *"}},
             {"id": "move", "type": "timer_cron", "data": {"cron": "59/15 * * * *"}},
             {"id": "last", "type": "timer_cron", "data": {"cron": "0 0 L * *"}},
+            {"id": "off", "type": "timer_cron", "data": {"cron": "0 7 12 * * mon"}},
             {"id": "default", "type": "timer_cron", "data": {}},
             {"id": "nodata", "type": "timer_cron"},
             {"id": "other", "type": "const", "data": {"cron": "59/15 * * * *"}},
@@ -139,11 +171,12 @@ def _flow():
 def test_migrate_flow_rewrites_in_place_and_reports():
     flow = _flow()
     changes = migrate_flow(flow)
-    assert [change.node_id for change in changes] == ["move", "last"]
+    assert [change.node_id for change in changes] == ["move", "last", "off"]
     assert flow["nodes"][1]["data"]["cron"] == "*/15 * * * *"
-    assert flow["nodes"][2]["data"]["cron"] == "0 0 L * *"
-    assert flow["nodes"][0]["data"]["cron"] == "0 7 * * *"
-    assert flow["nodes"][5]["data"]["cron"] == "59/15 * * * *"
+    assert flow["nodes"][2]["data"] == {"cron": "0 0 L * *"}  # never fires either way: no mark
+    assert flow["nodes"][3]["data"] == {"cron": "0 7 12 * * mon", REJECTED_KEY: "0 7 12 * * mon"}
+    assert flow["nodes"][0]["data"] == {"cron": "0 7 * * *"}
+    assert flow["nodes"][6]["data"]["cron"] == "59/15 * * * *"
 
 
 @pytest.mark.parametrize("flow", [{}, {"nodes": "x"}])
@@ -156,8 +189,9 @@ def test_migrate_flow_model():
     raw["nodes"] = [{**node, "position": {"x": 0, "y": 0}, "data": node.get("data", {})} for node in raw["nodes"] if isinstance(node, dict)]
     flow = FlowData.model_validate(raw)
     changes = migrate_flow_model(flow)
-    assert [change.node_id for change in changes] == ["move", "last"]
+    assert [change.node_id for change in changes] == ["move", "last", "off"]
     assert flow.nodes[1].data["cron"] == "*/15 * * * *"
+    assert flow.nodes[3].data[REJECTED_KEY] == "0 7 12 * * mon"
 
 
 def test_log_changes(caplog):

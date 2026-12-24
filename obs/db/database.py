@@ -1517,7 +1517,8 @@ async def _migration_v58_cron_dialect(conn: aiosqlite.Connection) -> None:
     itself. Each expression whose croniter 6.2 schedule the dialect reads
     differently gets a text with that same schedule, in enabled and disabled
     logic sheets alike. An expression the dialect cannot express stays and is
-    logged.
+    logged. One croniter 6.2 rejected stays as well, and stays off until it is
+    corrected (``cron_rejected``).
     """
     from obs.logic.cron_migration import log_changes, migrate_flow
 
@@ -1535,7 +1536,7 @@ async def _migration_v58_cron_dialect(conn: aiosqlite.Connection) -> None:
             continue
         changes = migrate_flow(flow)
         log_changes(f"{row['id'][:8]} ({row['name']})", changes)
-        if any(change.migration.migrated is not None for change in changes):
+        if any(change.migration.migrated is not None or change.migration.rejected for change in changes):
             await conn.execute("UPDATE logic_graphs SET flow_data=? WHERE id=?", (json.dumps(flow), row["id"]))
 
 

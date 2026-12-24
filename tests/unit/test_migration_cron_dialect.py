@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from obs.db.database import MIGRATIONS, Database, _migration_v58_cron_dialect
+from obs.logic.manager import LogicManager
 
 NOW = "2026-11-15T00:00:00+00:00"
 
@@ -50,6 +53,7 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         await _insert(db, "year-graph", json.dumps(_flow("0 12 31-0 * * 0 *", "0 12 0 * * 0 *")))
         await _insert(db, "broken-graph", "{not json")
         await _insert(db, "list-graph", "[]")
+        await _insert(db, "rejected-graph", json.dumps(_flow("0 7 12 * * mon")))
 
         with caplog.at_level(logging.INFO, logger="obs.logic.cron_migration"):
             await _migration_v58_cron_dialect(db.conn)
@@ -69,6 +73,8 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         flow, _ = await _flow_of(db, "year-graph")
         # Day 0 is day 1 only with six fields: with a year field it is out of range.
         assert [node["data"]["cron"] for node in flow["nodes"]] == ["0 12 31 * *", "0 12 0 * * 0 *"]
+        flow, _ = await _flow_of(db, "rejected-graph")
+        assert flow["nodes"][0]["data"] == {"cron": "0 7 12 * * mon", "cron_rejected": "0 7 12 * * mon"}
         row = await db.fetchone("SELECT flow_data FROM logic_graphs WHERE id='broken-graph'")
         assert row["flow_data"] == "{not json"
 
@@ -76,6 +82,7 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         assert any("on-graph (Blatt on-graph)" in message and "'59/15 * * * *' -> '*/15 * * * *'" in message for message in messages)
         assert any("l-graph" in message and "left unchanged" in message for message in messages)
         assert any("digit-graph" in message and "croniter 6.2 rejected it" in message for message in messages)
+        assert any("rejected-graph" in message and "stays off until it is corrected" in message for message in messages)
     finally:
         await db.disconnect()
 
@@ -88,4 +95,35 @@ async def test_v58_skips_a_schema_without_logic_sheets():
         await db.conn.execute("DROP TABLE logic_graphs")
         await _migration_v58_cron_dialect(db.conn)
     finally:
+        await db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_an_upgrade_does_not_schedule_a_trigger_croniter_rejected(tmp_path):
+    """Review of #1599: croniter 6.2 rejected it ("mon" as the second), the dialect reads it."""
+    db = Database(str(tmp_path / "previous-release.db"))
+    manager = LogicManager(db, AsyncMock(), MagicMock())
+    await db.connect()
+    try:
+        for graph_id, expression in (("legacy", "0 7 12 * * mon"), ("control", "0 7 * * mon")):
+            await _insert(db, graph_id, json.dumps(_flow(expression)))
+        await db.execute_and_commit("DELETE FROM schema_version WHERE version > 57")
+        await db.disconnect()
+        await db.connect()  # runs v58 on the sheets of the previous release
+
+        await manager._load_graphs()
+        manager._start_cron_tasks()
+        assert set(manager._cron_tasks) == {("control", "n0")}
+
+        # The original text stays for editing; any correction schedules the block.
+        _name, _enabled, flow = manager._graphs["legacy"]
+        assert flow.nodes[0].data == {"cron": "0 7 12 * * mon", "cron_rejected": "0 7 12 * * mon"}
+        flow.nodes[0].data["cron"] = "0 7 12 * * 1"
+        manager._start_cron_tasks()
+        assert set(manager._cron_tasks) == {("control", "n0"), ("legacy", "n0")}
+    finally:
+        tasks = list(manager._cron_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await db.disconnect()

@@ -47,7 +47,10 @@ February) is not scheduled; the log names the sheet, the block and the expressio
 **After the update to 2026.12.0** OBS rewrites every stored expression once so that it fires at
 exactly the times it did up to 2026.11.0 — in disabled logic sheets too, and when an older export
 is imported. The log lists every rewritten expression. An expression with `L`, `W` or `#` stays as
-it is and is reported; it is no longer scheduled until it is replaced.
+it is and is reported; it is no longer scheduled until it is replaced. An expression the earlier
+version rejected stays as well, even when it is valid in the OBS cron dialect: the Trigger never
+fired and stays off until the expression is changed. The block then shows a note instead of the
+next runs.
 
 In debug mode you need not wait for the next scheduled time: the **Debug values** tab of a Trigger
 block offers a **Fire now** button. It runs the logic sheet once as if the schedule had just fired —

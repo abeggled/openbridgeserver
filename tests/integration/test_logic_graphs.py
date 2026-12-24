@@ -979,6 +979,14 @@ async def test_import_graph_migrates_cron_of_version_1(client, auth_headers, ver
     assert resp.json()["flow_data"]["nodes"][0]["data"]["cron"] == stored
 
 
+@pytest.mark.parametrize(("version", "rejected"), [(1, True), (2, False)])
+async def test_import_graph_keeps_a_trigger_croniter_rejected_off(client, auth_headers, version, rejected):
+    resp = await client.post("/api/v1/logic/graphs/import", json=_cron_import_body(version, "0 7 12 * * mon"), headers=auth_headers)
+    assert resp.status_code == 201, resp.text
+    data = resp.json()["flow_data"]["nodes"][0]["data"]
+    assert data["cron"] == "0 7 12 * * mon" and ("cron_rejected" in data) is rejected
+
+
 async def test_validate_cron_route(client, auth_headers):
     resp = await client.post("/api/v1/logic/cron/validate", json={"expression": "0 7 * * *"}, headers=auth_headers)
     assert resp.status_code == 200

@@ -316,6 +316,12 @@ def test_trigger_with_an_expression_outside_the_cron_dialect_is_flagged():
     assert "'0 0 L * *'" in warnings[0]["message"]
 
 
+def test_trigger_croniter_rejected_is_flagged_until_it_is_corrected():
+    rejected = {"cron": "0 7 12 * * mon", "cron_rejected": "0 7 12 * * mon"}
+    assert _codes(_flow("timer_cron", rejected)) == ["cron_expression_rejected"]
+    assert _codes(_flow("timer_cron", {**rejected, "cron": "0 7 12 * * 1"})) == []  # the key itself is known
+
+
 def test_trigger_with_a_dialect_expression_or_none_is_not_flagged():
     assert _codes(_flow("timer_cron", {"cron": "30 0 7 * * 1-5"})) == []
     assert _codes(_flow("timer_cron", {})) == []

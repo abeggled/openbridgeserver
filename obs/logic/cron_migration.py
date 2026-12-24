@@ -21,6 +21,11 @@ expression meant:
 
 ``L``, ``W``, ``#``, croniter's ``H``/``R`` hashing and a restricted year have no
 counterpart in the dialect: such an expression stays as it is and is reported.
+
+An expression croniter 6.2 rejected never fired. If the dialect reads it, it
+stays as it is, but stays off as well: :data:`REJECTED_KEY` keeps the rejected
+text beside it, and the block is not scheduled while its expression is that
+text (:func:`is_rejected`). Any other expression, i.e. a correction, schedules it.
 The croniter 6.2 behaviour is pinned by ``tests/unit/logic/test_cron_migration.py``
 against fire times recorded with croniter 6.2.4.
 """
@@ -53,6 +58,15 @@ _ALIASES = {
 _MONTHS = {name: index for index, name in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), start=1)}
 _WEEKDAYS = {name: index for index, name in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))}
 _RANGE_RE = re.compile(r"^([^-]+)-([^-/]+)(/(\d+))?$")
+
+
+# Beside ``cron`` in a Trigger block: the text croniter 6.2 rejected.
+REJECTED_KEY = "cron_rejected"
+
+
+def is_rejected(data: Any) -> bool:
+    """Whether a Trigger block still holds the expression croniter 6.2 rejected."""
+    return isinstance(data, dict) and data.get(REJECTED_KEY) is not None and data.get("cron") == data[REJECTED_KEY]
 
 
 class LegacyCronError(ValueError):
@@ -204,6 +218,7 @@ class CronMigration:
     expression: Any
     migrated: str | None  # the new text, or None if the text stays
     problem: str | None = None  # why the text stays although it may not work as before
+    rejected: bool = False  # croniter 6.2 rejected it, the dialect reads it: it stays off
 
 
 def migrate_expression(expression: Any) -> CronMigration:
@@ -213,8 +228,13 @@ def migrate_expression(expression: Any) -> CronMigration:
     except UnmigratableCronError as exc:
         return CronMigration(expression, None, str(exc))
     except ValueError as exc:  # LegacyCronError, or int() on a digit like "²"
-        # It never fired; the dialect decides about it from now on.
-        return CronMigration(expression, None, f"croniter 6.2 rejected it ({exc})")
+        # It never fired, and it does not start to fire unasked under the
+        # dialect's reading of it; an expression the dialect rejects too stays off anyway.
+        try:
+            parse(expression)
+        except CronSyntaxError:
+            return CronMigration(expression, None, f"croniter 6.2 rejected it ({exc})")
+        return CronMigration(expression, None, f"croniter 6.2 rejected it ({exc}); it stays off until it is corrected", rejected=True)
     try:
         if parse(expression) == legacy:
             return CronMigration(expression, None)
@@ -235,6 +255,8 @@ def _migrate_node(node_id: Any, node_type: Any, data: Any) -> FlowCronChange | N
     migration = migrate_expression(data["cron"])
     if migration.migrated is not None:
         data["cron"] = migration.migrated
+    if migration.rejected:
+        data[REJECTED_KEY] = migration.expression
     if migration.migrated is None and migration.problem is None:
         return None
     return FlowCronChange(str(node_id), migration)

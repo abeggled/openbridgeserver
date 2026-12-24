@@ -44,6 +44,7 @@ from obs.core.url_values import encode_url_value
 from obs.logic import hems_surplus
 from obs.logic.cron_dialect import croniter_expression as cron_croniter_expression
 from obs.logic.cron_dialect import schedule_problem as cron_schedule_problem
+from obs.logic.cron_migration import is_rejected as cron_is_rejected
 from obs.logic.executor import (
     GraphExecutor,
     NotWholeFloat,
@@ -2960,7 +2961,10 @@ class LogicManager:
                     if key in self._cron_tasks and not self._cron_tasks[key].done():
                         continue  # already running
                     cron_expr = node.data.get("cron", "0 7 * * *")
-                    problem = cron_schedule_problem(cron_expr, datetime.now(self._cron_timezone()))
+                    if cron_is_rejected(node.data):
+                        problem = "croniter 6.2 rejected it; it stays off until it is corrected"
+                    else:
+                        problem = cron_schedule_problem(cron_expr, datetime.now(self._cron_timezone()))
                     if problem is not None:
                         # Reported once per (re)load instead of a traceback every
                         # minute from _cron_loop; fixing the block reschedules it.

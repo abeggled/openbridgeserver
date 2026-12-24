@@ -59,3 +59,24 @@ async def test_import_stores_the_expression_in_the_dialect(monkeypatch, version,
     assert result.logic_graphs_created == 1
     [insert] = [params for query, params in db.committed if "INSERT INTO logic_graphs" in query]
     assert json.loads(insert[4])["nodes"][0]["data"]["cron"] == stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "rejected"), [("5", True), ("6", False)])
+async def test_import_keeps_a_trigger_croniter_rejected_off(monkeypatch, version, rejected):
+    monkeypatch.setattr(config_api, "get_registry", lambda: _RegistryStub())
+    db = _DbStub(fetchone_result=None)
+    with (
+        patch("obs.adapters.registry.stop_all", new_callable=AsyncMock),
+        patch("obs.adapters.registry.start_all", new_callable=AsyncMock),
+        patch("obs.core.event_bus.get_event_bus", return_value=MagicMock()),
+        patch("obs.adapters.registry.get_all_instances", return_value={}),
+        patch("obs.logic.manager.get_logic_manager") as mock_lm,
+    ):
+        mock_lm.return_value.reload = AsyncMock()
+        body = _make_config_export(obs_version=version, logic_graphs=[_graph("0 7 12 * * mon")])
+        await config_api.import_config(body=body, _user="u", db=db)
+
+    [insert] = [params for query, params in db.committed if "INSERT INTO logic_graphs" in query]
+    data = json.loads(insert[4])["nodes"][0]["data"]
+    assert ("cron_rejected" in data) is rejected and data["cron"] == "0 7 12 * * mon"

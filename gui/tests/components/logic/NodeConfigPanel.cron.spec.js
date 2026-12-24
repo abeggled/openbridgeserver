@@ -22,7 +22,7 @@ afterEach(() => { vi.doUnmock('@/api/client') })
 // A Trigger block whose data has no cron setting at all.
 const NO_CRON = Symbol('no cron')
 
-async function mountCron(cronExpr = '0 7 * * *') {
+async function mountCron(cronExpr = '0 7 * * *', extraData = {}) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const { useAuthStore } = await import('@/stores/auth')
@@ -30,7 +30,7 @@ async function mountCron(cronExpr = '0 7 * * *') {
   const mod = await import('@/components/logic/NodeConfigPanel.vue')
   return mount(mod.default, {
     props: {
-      node: { id: 'c1', type: 'timer_cron', data: cronExpr === NO_CRON ? {} : { cron: cronExpr } },
+      node: { id: 'c1', type: 'timer_cron', data: cronExpr === NO_CRON ? { ...extraData } : { cron: cronExpr, ...extraData } },
       nodeTypes: [{ type: 'timer_cron', label: 'Timer/Cron', description: 'Zeitgesteuert' }],
       nodeOutputs: {},
     },
@@ -398,6 +398,48 @@ describe('NodeConfigPanel timer_cron — live check', () => {
     })
     await vi.advanceTimersByTimeAsync(300)
     expect(validateCron).not.toHaveBeenCalled()
+    w.unmount()
+  })
+})
+
+// ─── expression croniter 6.2 rejected (#1567 review) ──────────────────────────
+
+describe('NodeConfigPanel timer_cron — expression rejected before the cron dialect', () => {
+  const REJECTED = '0 7 12 * * mon'
+  const RUNS = { valid: true, error: null, next_runs: ['2026-12-28T12:07:00+01:00'] }
+
+  function exprInput(w) {
+    return w.findAll('input').find(i => i.classes().includes('font-mono') && !i.classes().includes('text-center'))
+  }
+
+  it('says that the Trigger stays off instead of listing runs', async () => {
+    validateCron.mockResolvedValue({ data: RUNS })
+    const w = await mountCron(REJECTED, { cron_rejected: REJECTED })
+    await flushPromises()
+    expect(w.find('[data-testid="cron-rejected"]').text()).toContain('bleibt aus, bis du den Ausdruck änderst')
+    expect(w.find('[data-testid="cron-next-runs"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('schedules a corrected expression again', async () => {
+    vi.useFakeTimers()
+    validateCron.mockResolvedValue({ data: RUNS })
+    const w = await mountCron(REJECTED, { cron_rejected: REJECTED })
+    await flushPromises()
+    await exprInput(w).setValue('0 7 12 * * 1')
+    await exprInput(w).trigger('change')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(w.find('[data-testid="cron-rejected"]').exists()).toBe(false)
+    expect(w.find('[data-testid="cron-next-runs"]').exists()).toBe(true)
+    w.unmount()
+    vi.useRealTimers()
+  })
+
+  it('is no hint for an expression that was never rejected', async () => {
+    const w = await mountCron(REJECTED)
+    await flushPromises()
+    expect(w.find('[data-testid="cron-rejected"]').exists()).toBe(false)
     w.unmount()
   })
 })

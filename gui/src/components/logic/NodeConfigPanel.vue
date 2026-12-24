@@ -273,7 +273,10 @@
             — <a href="https://crontab.guru" target="_blank" rel="noopener"
                class="text-amber-400 hover:underline">crontab.guru ↗</a>
           </p>
-          <p v-if="cronCheck && !cronCheck.valid" class="text-xs text-red-500 mt-1" data-testid="cron-error">
+          <p v-if="cronRejected" class="text-xs text-amber-500 mt-1" data-testid="cron-rejected">
+            {{ $t('logic.nodeConfig.cron.rejected') }}
+          </p>
+          <p v-else-if="cronCheck && !cronCheck.valid" class="text-xs text-red-500 mt-1" data-testid="cron-error">
             {{ cronErrorText }}
           </p>
           <div v-else-if="cronCheck && cronCheck.valid" class="text-xs text-slate-500 mt-1" data-testid="cron-next-runs">
@@ -1855,6 +1858,10 @@ function scheduleCronCheck() {
 }
 
 // Rendered only for an invalid answer, which always carries an error.
+// croniter 6.2 rejected this text before the cron dialect (#1567): the block is not
+// scheduled while its expression is still that text (obs/logic/cron_migration.py).
+const cronRejected = computed(() => localData.value.cron_rejected != null && localData.value.cron === localData.value.cron_rejected)
+
 const cronErrorText = computed(() => {
   const error = cronCheck.value.error
   const key = `logic.nodeConfig.cron.errors.${error.code}`

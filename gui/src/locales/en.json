@@ -2453,6 +2453,7 @@
         "legendWrap": "across the field boundary (22–2 h)",
         "secondsHint": "Leave Sec empty = second 0. With a second the expression has six fields, the second first.",
         "nextRuns": "Next runs (system time zone):",
+        "rejected": "The earlier version rejected this expression; the Trigger never fired. It stays off until you change the expression.",
         "fieldNames": {
           "second": "Second",
           "minute": "Minute",

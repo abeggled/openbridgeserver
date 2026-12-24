@@ -718,7 +718,7 @@ async def validate_graph(
     warning code: `graph_cycle`, `graph_cycle_blocked`, `unknown_node_type`,
     `config_schema_type_mismatch`, `config_schema_enum_invalid`, `config_schema_malformed_json`,
     `config_schema_missing_required_field`, `unknown_config_field`, `ignored_config_field`,
-    `missing_node_type`, `cron_expression_invalid`.
+    `missing_node_type`, `cron_expression_invalid`, `cron_expression_rejected`.
     - **Graph-cycle topology**: a cycle not broken by a `memory`, `timer_delay` or `timer_pulse`
       node (see `GET /node-types` on closing a feedback loop). Codes: `graph_cycle`,
       `graph_cycle_blocked`.
@@ -742,6 +742,8 @@ async def validate_graph(
       `temp_summer` without `temp_winter`).
     - **Cron expressions**: a **Trigger** (`timer_cron`) whose `cron` text is outside the OBS
       cron dialect (see `POST /cron/validate`) is never scheduled — code `cron_expression_invalid`.
+      One croniter 6.2 rejected before the dialect stays off until its expression is changed —
+      code `cron_expression_rejected`.
     - **Import placeholders**: a `missing_node` stands in for a node type this server does not
       know (e.g. from an import) and does nothing at run time — code `missing_node_type`, the
       message names the original type from `data.original_type` (or, for older placeholders,

@@ -50,7 +50,10 @@ Februar), wird nicht eingeplant; das Log nennt Logikblatt, Block und Ausdruck.
 **Nach dem Update auf 2026.12.0** schreibt OBS jeden gespeicherten Ausdruck einmalig so um, dass er
 genau zu den Zeiten auslöst wie bis 2026.11.0 — auch in deaktivierten Logikblättern und beim Import
 älterer Exporte. Das Log listet jeden umgeschriebenen Ausdruck. Einen Ausdruck mit `L`, `W` oder `#`
-lässt OBS stehen und meldet ihn; er wird nicht mehr eingeplant, bis er ersetzt ist.
+lässt OBS stehen und meldet ihn; er wird nicht mehr eingeplant, bis er ersetzt ist. Ein Ausdruck,
+den die frühere Version abgelehnt hat, bleibt ebenfalls stehen, auch wenn er im OBS-Cron-Dialekt
+gültig ist: Der Trigger hat nie ausgelöst und bleibt aus, bis man den Ausdruck ändert. Der Block
+zeigt dann einen Hinweis statt der nächsten Ausführungen.
 
 Im Debug-Modus muss man nicht auf den nächsten Zeitpunkt warten: Der Reiter **Debug-Werte** eines
 Trigger-Blocks bietet die Schaltfläche **Jetzt auslösen**. Sie führt das Logikblatt einmal so aus,

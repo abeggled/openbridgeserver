@@ -2453,6 +2453,7 @@
         "legendWrap": "über die Feldgrenze (22–2 Uhr)",
         "secondsHint": "Sek leer lassen = Sekunde 0. Mit Sekunde hat der Ausdruck sechs Felder, die Sekunde zuerst.",
         "nextRuns": "Nächste Ausführungen (Systemzeitzone):",
+        "rejected": "Diesen Ausdruck hat die frühere Version abgelehnt; der Trigger hat nie ausgelöst. Er bleibt aus, bis du den Ausdruck änderst.",
         "fieldNames": {
           "second": "Sekunde",
           "minute": "Minute",
