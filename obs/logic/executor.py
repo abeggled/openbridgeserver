@@ -105,6 +105,10 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
 # still the object's state. Any other source, e.g. a Trigger, supplies a
 # resting value between its pulses that says nothing about an alarm (#1588).
 _ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
+# Outputs that are true only in the run of their event: a Trigger's pulse, an
+# edge, a ``changed`` output. On an ``alarm`` input each of their true values is
+# a new alarm, and their resting false between two events is no all-clear.
+_ALARM_PULSE_OUTPUTS = frozenset({("timer_cron", "trigger"), ("timer_delay", "trigger"), ("edge_detect", "rising"), ("edge_detect", "falling")})
 
 
 class NotWholeFloat(float):
@@ -418,6 +422,27 @@ class GraphExecutor:
         return outputs is None or all(
             outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
         )
+
+    def _alarm_input_is_pulse(self, node_id: str) -> bool:
+        """Whether an alarm_ack's ``alarm`` input is fed by an impulse (#1588).
+
+        It is when an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
+        output lies upstream of it.
+        """
+        node_types = {node.id: node.type for node in self.flow.nodes}
+        incoming: dict[str, list[Any]] = {}
+        for edge in self.flow.edges:
+            incoming.setdefault(edge.target, []).append(edge)
+        pending = [edge for edge in incoming.get(node_id, []) if (edge.targetHandle or "in") == "alarm"]
+        seen: set[str] = set()
+        while pending:
+            edge = pending.pop()
+            if edge.sourceHandle == "changed" or (node_types.get(edge.source), edge.sourceHandle) in _ALARM_PULSE_OUTPUTS:
+                return True
+            if edge.source not in seen:
+                seen.add(edge.source)
+                pending.extend(incoming.get(edge.source, []))
+        return False
 
     def execute(
         self,
@@ -3048,6 +3073,7 @@ class GraphExecutor:
                     tick=bool(inputs.get("_tick")),
                     arrived=arrived,
                     level_alarm=self._alarm_input_is_level(node.id, self._run_outputs),
+                    pulse_alarm=self._alarm_input_is_pulse(node.id),
                 )
 
             case "consumption_counter":

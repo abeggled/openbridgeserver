@@ -5078,6 +5078,13 @@ class LogicManager:
         for _e in flow.edges:
             _effective_edge_by_target[(_e.target, _e.targetHandle or "in")] = _e
         _effective_edges = list(_effective_edge_by_target.values())
+        # The run of a block's own clock (writes_from, alarm_ack) acts only on
+        # that block's branch: the other branches send no request, packet or
+        # message, start no value sequence or timer and write nothing, and keep
+        # their trigger levels for the next run.
+        outside_scope = (
+            frozenset() if writes_from is None else frozenset(n.id for n in flow.nodes) - _downstream_closure({writes_from}, _effective_edges)
+        )
         _change_filter_ids = {n.id for n in flow.nodes if n.type == "change_filter"}
         _rollback_source_ids = unseeded_read_ids | (random_value_ids if needs_random_value_snapshot else set())
         _potential_no_result_mapping_ids = {
@@ -6521,7 +6528,18 @@ class LogicManager:
 
         executed_host_check_nodes: set[str] = set()
 
+        def _settle_outside_scope(node: Any) -> bool:
+            # An action of another branch does not run in this run: its output
+            # is final as it stands, so nothing waits on it (see outside_scope).
+            if node.id not in outside_scope:
+                return False
+            _add_resolved_outputs({node.id})
+            _freshness_settled_async_ids.add(node.id)
+            return True
+
         async def _run_host_check_node(node: Any, target_set: set[str], log_suffix: str = "") -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             hyst_hc = hyst.setdefault(node.id, {})
             is_triggered = GraphExecutor._to_bool(out.get("_trigger"))
@@ -6784,6 +6802,8 @@ class LogicManager:
                 pending_host_check_replay.update(newly_triggered_hc)
 
         async def _run_wake_on_lan_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             hyst_wol = hyst.setdefault(node.id, {})
             is_triggered = GraphExecutor._to_bool(out.get("_trigger"))
@@ -7046,6 +7066,8 @@ class LogicManager:
         import json as _json
 
         async def _run_api_client_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
@@ -7935,6 +7957,8 @@ class LogicManager:
         replayed_message_archive_nodes: set[str] = set()
 
         async def _run_message_archive_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
@@ -8114,6 +8138,8 @@ class LogicManager:
             return fresh_message or fresh_trigger
 
         async def _run_notify_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
@@ -8668,13 +8694,6 @@ class LogicManager:
             if (write_id, "trigger") not in wired_inputs:
                 return _follows_stale_pulse(write_id)
             return _trigger_follows_stale_pulse(write_id)
-
-        # The run of a block's own clock (writes_from, alarm_ack) acts only on
-        # that block's branch: the other branches start no value sequence, no
-        # timer and write nothing, and keep their trigger levels for the next run.
-        outside_scope = (
-            frozenset() if writes_from is None else frozenset(n.id for n in flow.nodes) - _downstream_closure({writes_from}, _effective_edges)
-        )
 
         # ── Start/cancel value sequences ──────────────────────────────────
         wired_inputs: set[tuple[str, str]] = {(e.target, e.targetHandle or "in") for e in flow.edges}

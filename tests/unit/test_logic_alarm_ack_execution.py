@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from obs.adapters.message.providers.base import MessageSendResult
@@ -372,11 +373,11 @@ async def test_a_change_filters_no_pulse_placeholder_does_not_end_the_alarm():
     )
     sheet = Sheet({}, flow)
     await sheet.run({"ra": {"value": 1, "changed": True}})
-    assert sheet.state["active"] is True and sheet.state["alarm_level"] is True
+    assert sheet.state["active"] is True and sheet.state["unacked"] is True
 
     await sheet.run({"rb": {"value": 9, "changed": True}})
 
-    assert sheet.state["active"] is True and sheet.state["alarm_level"] is True
+    assert sheet.state["active"] is True and sheet.state["unacked"] is True
 
 
 # ── Review of #1591 ──────────────────────────────────────────────────────────
@@ -887,3 +888,151 @@ async def test_an_alarm_already_present_at_start_waits_for_the_next_telegram():
     assert sheet.sent == []  # documented: a stored value alone starts no alarm
     await sheet.event(ALARM_DP, True)
     assert sheet.sent == ["Leckage Keller"]
+
+
+# ── Review round 7 of #1591 ────────────────────────────────────────────────
+
+
+_ACTIONS = {
+    "api_client": ({"url": "https://receiver.example.org/events", "method": "POST"}, "trigger"),
+    "wake_on_lan": ({"mac_address": "02:00:00:00:00:01"}, "trigger"),
+    "host_check": ({"host": "192.0.2.1"}, "trigger"),
+    "message_archive": ({"archive_id": "log", "message": "Fremd"}, "trigger"),
+    "notify_message": ({"adapter_instance_id": "message-2", "message": "Fremd"}, "trigger"),
+}
+
+
+def _record_actions(monkeypatch) -> list[str]:
+    """Replace every network action of a Logic sheet by a record of its type."""
+    done: list[str] = []
+
+    async def post(*_args, **_kwargs):
+        done.append("api_client")
+        return httpx.Response(200, json={}), None
+
+    async def resolve(_build, url):
+        return [url], {}, {}
+
+    async def ping(*_args):
+        done.append("host_check")
+        return True, 1.0
+
+    async def record(*_args, **_kwargs):
+        done.append("message_archive")
+
+    monkeypatch.setattr("obs.logic.manager._send_api_client_request", post)
+    monkeypatch.setattr("obs.logic.manager._resolve_api_client_targets_in_worker", resolve)
+    monkeypatch.setattr("obs.logic.manager._send_wol_packet", lambda *_args: done.append("wake_on_lan"))
+    monkeypatch.setattr("obs.logic.manager._ping_host", ping)
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: SimpleNamespace(record=record))
+    return done
+
+
+def _flow_with_other_action(kind: str, *, own: bool = False, **alarm_data) -> FlowData:
+    data, handle = _ACTIONS[kind]
+    wire = edge("aa", "x", "notify", handle) if own else edge("on", "x", "value", handle)
+    return _flow([node("on", "const_value", {"value": "true", "data_type": "boolean"}), node("x", kind, data)], [wire], **alarm_data)
+
+
+async def _repeat(sheet: Sheet) -> None:
+    sheet.backdate(6)
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await _loop(sheet.manager, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", sorted(_ACTIONS))
+async def test_a_repetition_starts_no_action_in_another_branch(monkeypatch, kind):
+    done = _record_actions(monkeypatch)
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow_with_other_action(kind))
+    await sheet.event(ALARM_DP, True)
+    before = list(done)
+    await _repeat(sheet)
+    assert sheet.sent[-2:] == ["Leckage Keller", "Leckage Keller"]  # the repetition itself went out
+    assert done == before
+
+
+@pytest.mark.asyncio
+async def test_a_repetition_still_calls_the_api_client_behind_report(monkeypatch):
+    done = _record_actions(monkeypatch)
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _flow_with_other_action("api_client", own=True))
+    await sheet.event(ALARM_DP, True)
+    await _repeat(sheet)
+    assert done == ["api_client", "api_client"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["api_client", "wake_on_lan", "host_check"])
+async def test_the_restart_comparison_starts_no_action_in_another_branch(monkeypatch, kind):
+    done = _record_actions(monkeypatch)
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow_with_other_action(kind))
+    await before.event(ALARM_DP, True)
+    assert kind in done  # an event run does start the other branch
+    after = _restarted(before, {ALARM_DP: True, ACK_DP: False})
+    done.clear()
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await _loop(after.manager, 1)
+    assert after.state["active"] is True and after.sent == []
+    assert done == []
+
+
+def _cron_flow(**alarm_data) -> FlowData:
+    flow = _flow([node("cron", "timer_cron", {"cron": "0 12 * * *"})], [edge("cron", "aa", "trigger", "alarm")], **alarm_data)
+    flow.edges.pop(0)  # the alarm comes from the Trigger only
+    return flow
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear_mode", ["auto", "latching"])
+async def test_the_next_trigger_pulse_after_an_acknowledgement_reports_again(clear_mode):
+    sheet = Sheet({ACK_DP: False}, _cron_flow(clear_mode=clear_mode, end_message="Ende"))
+    await sheet.event(ACK_DP, False)
+    await sheet.run({"cron": {"trigger": True}})
+    acknowledged = await sheet.event(ACK_DP, True)
+    # A pulse holds no level: the acknowledgement ends the episode in both modes.
+    assert acknowledged["aa"]["active"] is False and sheet.sent == ["Leckage Keller", "Ende"]
+    await sheet.event(ACK_DP, False)
+    again = await sheet.run({"cron": {"trigger": True}})
+    assert sheet.sent == ["Leckage Keller", "Ende", "Leckage Keller"]
+    assert again["aa"]["unacked"] is True and again["aa"]["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pulse_while_the_alarm_is_open_starts_no_new_episode():
+    sheet = Sheet({ACK_DP: False}, _cron_flow(clear_mode="auto"))
+    await sheet.run({"cron": {"trigger": True}})
+    await sheet.run({"cron": {"trigger": True}})
+    assert sheet.sent == ["Leckage Keller"] and sheet.state["count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("nodes", "edges", "pulse"),
+    [
+        # A Trigger behind another block.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("and", "and", {})],
+            [edge("ra", "and", "value", "in1"), edge("cron", "and", "trigger", "in2"), edge("and", "aa", "out", "alarm")],
+            True,
+        ),
+        ([node("ed", "edge_detect", {})], [edge("ed", "aa", "rising", "alarm")], True),
+        ([node("ra", "datapoint_read", {"datapoint_id": ALARM_DP})], [edge("ra", "aa", "changed", "alarm")], True),
+        # A level that the port type calls a trigger, e.g. "Tagsüber", is none.
+        ([node("sun", "astro_sun", {})], [edge("sun", "aa", "is_day", "alarm")], False),
+        # A Read Object reached twice: no pulse, and the loop ends.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("and", "and", {})],
+            [edge("ra", "and", "value", "in1"), edge("ra", "and", "value", "in2"), edge("and", "aa", "out", "alarm")],
+            False,
+        ),
+        # Only the alarm input counts.
+        ([node("cron", "timer_cron", {})], [edge("cron", "aa", "trigger", "ack")], False),
+    ],
+)
+def test_the_alarm_input_is_a_pulse_behind_an_event_output(nodes, edges, pulse):
+    assert GraphExecutor(_level_flow(nodes, edges), {})._alarm_input_is_pulse("aa") is pulse

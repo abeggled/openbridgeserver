@@ -293,3 +293,34 @@ def test_max_repeats(value, expected):
 @pytest.mark.parametrize("value", [None, 5, "not a time"])
 def test_next_due_without_a_valid_plan(value):
     assert alarm_ack.next_due({"next_due": value}) is None
+
+
+# ── An impulse at the alarm input (review round 7 of #1591) ──────────────────
+
+
+def _pulse(block: Block, **inputs) -> dict:
+    return alarm_ack.evaluate(block.config, inputs, block.state, block.now, tick=False, arrived=set(inputs), pulse_alarm=True)
+
+
+def test_each_pulse_after_an_acknowledgement_starts_a_new_alarm():
+    block = Block(clear_mode="auto")
+    assert fired(_pulse(block, alarm=None, ack=False)) is None  # nothing arrived yet: no level either
+    assert block.state["alarm_level"] is None
+    assert fired(_pulse(block, alarm=True)) == "Alarm"
+    assert _pulse(block, ack=True)["active"] is False  # acknowledged, and a pulse holds no level
+    _pulse(block, ack=False)
+    assert fired(_pulse(block, alarm=True)) == "Alarm"
+    assert block.state["alarm_level"] is False
+
+
+def test_the_resting_false_of_a_pulse_ends_no_alarm():
+    block = Block(clear_mode="auto", end_message="Ende")
+    _pulse(block, alarm=True, ack=False)
+    out = _pulse(block, alarm=False)
+    assert out["active"] is True and fired(out) is None
+
+
+def test_a_level_left_from_before_counts_as_no_pulse():
+    block = Block()
+    block.state.update(alarm_level=True, ack_level=False)  # stored while the input was a level
+    assert fired(_pulse(block, alarm=True)) == "Alarm"

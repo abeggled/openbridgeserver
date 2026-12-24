@@ -59,7 +59,7 @@ Den Ausgang **Melden** auf den Trigger und **Text** auf den Nachricht-Eingang ei
 
 | Eingang | Bedeutung |
 |---|---|
-| **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. |
+| **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. Ein Impuls, z. B. von einem **Trigger**, einer **Flankenerkennung** oder dem Ausgang **Geändert**, meldet nach einer Quittierung jedes Mal einen neuen Alarm; ein solcher Alarm endet nur mit der Quittierung. |
 | **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. Hatte das Objekt bisher keinen Wert, gilt sein erster Wert nur als Ausgangswert und quittiert nicht. Ein Impuls, z. B. von einem **Trigger**, quittiert jedes Mal. |
 | **Nachricht** | Ersetzt den eingestellten Meldungstext, solange er einen Wert hat. |
 | **Intervall (min)** | Ersetzt das eingestellte Wiederholintervall, solange er eine Zahl grösser 0 hat. |
@@ -103,7 +103,8 @@ Entwarnung, ebenso wenig der des Ausgangs **Geändert** von **Objekt lesen** zwi
 Telegrammen. Eine Wiederholung, die gerade versendet wird, geht auch beim Speichern des
 Logikblatts noch hinaus. Bei einer Wiederholung und beim Abgleich nach dem Start wirken nur die
 Bausteine, die vom Baustein aus erreicht werden: Die übrigen Zweige des Logikblatts schreiben
-dabei nichts und starten keine Wertesequenz und keinen Verzögerungs- oder Impuls-Timer.
+dabei nichts, senden keine Anfrage, kein Wake-on-LAN, keinen Host-Check und keine Meldung und
+starten keine Wertesequenz und keinen Verzögerungs- oder Impuls-Timer.
 
 Steht der Alarm beim Speichern des Logikblatts oder beim Start schon an, meldet der Baustein
 ihn erst beim nächsten Telegramm des Objekts. Ein gespeicherter Wert allein löst keine
