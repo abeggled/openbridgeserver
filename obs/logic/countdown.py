@@ -329,19 +329,17 @@ def clamp_target(state: CountdownState, now: float) -> None:
         state.target = now + state.total_s
 
 
-def next_wake(state: CountdownState, now: float, interval: float) -> float | None:
-    """The next tick of a running countdown; None while paused or idle.
+def next_tick(target: float, now: float, interval: float) -> float:
+    """The next tick of a countdown that ends at *target*.
 
     Ticks fall on whole intervals before the target, so each shows a round
     remaining time and the last one is the end itself.
     """
-    if state.target is None:
-        return None
-    left = state.target - now
+    left = target - now
     if left <= 0:
         return now
     steps = math.ceil(left / interval) - 1
-    return state.target - steps * interval
+    return target - steps * interval
 
 
 def view(state: CountdownState | None, now: float) -> dict[str, Any]:

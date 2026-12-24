@@ -533,6 +533,11 @@ class GraphExecutor:
                     # feeding it, and its output never depends on them within
                     # the run (a timer's level is read by the manager afterwards).
                     unresolved = []
+                if node.type == "countdown":
+                    # Its outputs follow the manager's state, not its inputs: a
+                    # failed duration must not swallow the end of a countdown. An
+                    # absent idle text means the configured one.
+                    unresolved = []
                 absorbed = False
                 if unresolved and node.type == "gate" and all(item[0] == "in" for item in unresolved):
                     enable = self._to_bool(inputs.get("enable"))

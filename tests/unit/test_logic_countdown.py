@@ -294,18 +294,13 @@ def test_clamp_target_limits_a_clock_set_back() -> None:
     assert state.target == 560.0
 
 
-def test_next_wake_falls_on_whole_intervals_before_the_target() -> None:
-    state = CountdownState()
-    assert engine.next_wake(state, 0.0, 1.0) is None
-    engine.start(state, 10, "restart", 0.0)
-    assert engine.next_wake(state, 0.0, 1.0) == 1.0
-    assert engine.next_wake(state, 0.2, 1.0) == 1.0
-    assert engine.next_wake(state, 1.0, 1.0) == 2.0
-    assert engine.next_wake(state, 9.5, 1.0) == 10.0
-    assert engine.next_wake(state, 0.0, 3.0) == 1.0  # 9 s left: 9, 6, 3, end
-    assert engine.next_wake(state, 11.0, 1.0) == 11.0  # overdue: at once
-    engine.set_pause(state, True, 2.0)
-    assert engine.next_wake(state, 2.0, 1.0) is None
+def test_ticks_fall_on_whole_intervals_before_the_target() -> None:
+    assert engine.next_tick(10.0, 0.0, 1.0) == 1.0
+    assert engine.next_tick(10.0, 0.2, 1.0) == 1.0
+    assert engine.next_tick(10.0, 1.0, 1.0) == 2.0
+    assert engine.next_tick(10.0, 9.5, 1.0) == 10.0
+    assert engine.next_tick(10.0, 0.0, 3.0) == 1.0  # 9 s left: 9, 6, 3, end
+    assert engine.next_tick(10.0, 11.0, 1.0) == 11.0  # overdue: at once
 
 
 @pytest.mark.parametrize(
@@ -3390,14 +3385,18 @@ def test_a_sheet_enabled_again_shows_its_dropped_countdown_idle(clock: _Clock) -
         await manager._show_idle_countdowns()
         assert _texts(manager)[-1] == "00:00:00"
         assert not _published_to(manager, ABORTED_DP) and not manager._countdowns_disabled
-        # One that was idle has nothing to correct; a sheet deleted while disabled neither.
-        manager._countdowns["g"] = {"cd": CountdownState(prev_start=True)}
-        manager._graphs["g"] = ("G", False, flow)
-        manager._resume_countdowns()
-        assert not manager._countdowns_disabled
-        manager._countdowns_disabled["gone"] = {"cd"}
-        manager._resume_countdowns()
-        assert not manager._countdowns_disabled and not manager._countdowns_to_show_idle
+        # Disabled before a restart: whether it ran then is unknown.
+        restarted = _manager()
+        for enabled in (False, True):
+            restarted._graphs["g"] = ("G", enabled, flow)
+            restarted._resume_countdowns()
+            await restarted._show_idle_countdowns()
+            assert _texts(restarted) == (["00:00:00"] if enabled else [])
+        # A sheet deleted while disabled, or without the block since, has nothing to show.
+        restarted._countdowns_disabled = {"gone", "g"}
+        restarted._graphs["g"] = ("G", True, FlowData.model_validate({"nodes": [], "edges": []}))
+        restarted._resume_countdowns()
+        assert not restarted._countdowns_disabled and not restarted._countdowns_to_show_idle
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
@@ -3570,3 +3569,128 @@ def test_a_save_further_up_behind_a_memory_leaves_the_input_level_alone(clock: _
     manager._graphs["g"] = ("G", True, unwired)
     manager._resume_countdowns()
     assert getattr(state, f"prev_{handle}") is False
+
+
+@pytest.mark.parametrize("behind", [600, 90 * 86400])
+def test_a_clock_far_behind_at_boot_does_not_end_a_restored_countdown(clock: _Clock, monkeypatch: pytest.MonkeyPatch, behind: float) -> None:
+    async def exercise() -> None:
+        offset = -float(behind)
+        monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+        manager = _manager()
+        _restored(manager, {}, engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 1800)))
+        manager._adopt_persisted_countdowns()
+        manager._resume_countdowns()
+        await _settle(manager)
+        state = manager._countdowns["g"]["cd"]
+        assert engine.remaining(state, clock.now) == min(3600, 1800 + behind)
+        offset = 0.0  # NTP
+        await _tick(manager, clock, 60)
+        assert engine.remaining(state, clock.now) == 1740
+        assert _texts(manager)[-1] == "00:29:00"  # at once
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_long_interval_does_not_delay_the_look_at_the_wall_clock(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def exercise() -> None:
+        monkeypatch.setattr("obs.logic.manager._COUNTDOWN_CLOCK_CHECK_S", 0.01)
+        offset = -300.0
+        monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+        manager = _manager()
+        _restored(manager, {"output_interval_s": 600}, engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 1000)))
+        manager._adopt_persisted_countdowns()
+        manager._resume_countdowns()
+        await _settle(manager)
+        manager._timer_dirty.add("g")
+        await manager._persist_node_state("g")
+        offset = 0.0
+        await asyncio.sleep(0.1)  # nothing wakes it
+        assert engine.remaining(manager._countdowns["g"]["cd"], clock.now) == 1000
+        saved = json.loads(manager._db.execute_and_commit.await_args.args[1][0])["state"]
+        assert saved["cd"]["cd_target"] == clock.now + 1000
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_slow_run_does_not_bring_ticks_between_the_intervals(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        manager._graphs["g"] = ("G", True, _flow({"output_interval_s": 60}))
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=600, target=clock.now + 600)}
+        manager._countdown_pending[("g", "cd")] = 0
+        calls = _with_blocked_runs(manager, [])
+        manager._ensure_countdown_task("g", "cd")
+        await _settle(manager)
+        clock.now += 2
+        calls[0][2].set()
+        await _settle(manager)
+        assert len(calls) == 1
+        await _tick(manager, clock, 58)
+        assert len(calls) == 2
+        # A tick that came due during a slow run follows it at once.
+        await _tick(manager, clock, 70)
+        assert len(calls) == 2
+        calls[1][2].set()
+        await _settle(manager)
+        assert len(calls) == 3
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("handle", ["hours", "default_text"])
+def test_a_failed_input_does_not_swallow_the_end_before_a_change_filter(clock: _Clock, handle: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        filtered = uuid.uuid4()
+        flow = _flow(
+            extra_nodes=[
+                node("bad", "python_script", {"script": "raise ValueError('x')"}),
+                node("cf", "change_filter"),
+                node("w_cf", "datapoint_write", {"datapoint_id": str(filtered)}),
+            ],
+            extra_edges=[_edge("bad", "cd", "result", handle), _edge("cd", "cf", "text", "in"), _edge("cf", "w_cf", "out", "value")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 1)}
+        manager._ensure_countdown_task("g", "cd")
+        clock.now += 1
+        async with asyncio.timeout(5):  # a script runs in a worker thread
+            while manager._countdowns or manager._countdown_runs:
+                await asyncio.sleep(0.01)
+        assert len(_published_to(manager, FINISHED_DP)) == 1
+        assert _published_to(manager, filtered)[-1][0] == "00:00:00"
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_enabling_a_sheet_updates_the_write_filters_with_the_idle_state(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        running = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[node("w_run", "datapoint_write", {"datapoint_id": str(running), "only_on_change": True})],
+            extra_edges=[_edge("cd", "w_run", "running", "value")],
+        )
+
+        async def save(enabled: bool) -> None:
+            row = {"id": "g", "name": "G", "enabled": enabled, "flow_data": flow.model_dump_json(), "node_state": "{}"}
+            manager._db.fetchall.return_value = [row]
+            await manager.reinitialize_graph("g")
+
+        await save(True)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        await save(False)
+        await save(True)
+        assert [value for value, _depth in _published_to(manager, running)][-2:] == [True, False]
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert _published_to(manager, running)[-1][0] is True
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
