@@ -306,6 +306,11 @@ class History:
         self._settle(self._base, self._sent)
         return bool(self._entries)
 
+    @property
+    def unread(self) -> set[str]:
+        """The inputs whose level was unread before the first of the runs."""
+        return self._base.unread
+
     def forget_rest(self) -> None:
         self._base.rest.clear()
 

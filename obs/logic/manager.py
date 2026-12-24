@@ -2119,6 +2119,7 @@ class LogicManager:
         # The tag of the last run before a countdown was dropped (its block removed, disabled, reset):
         # what that and older runs show of it is outdated.
         self._countdown_cutoffs: dict[tuple[str, str], int] = {}
+        self._countdowns_since = 0  # the same for all of them: the last run before start()
         # Countdowns whose pulse waits for an older run to read its inputs.
         self._countdowns_held: set[tuple[str, str]] = set()
         # Per sheet the blocks still to show idle -> are their start and stop levels to be read?
@@ -2140,7 +2141,9 @@ class LogicManager:
         self._hems_stopping = False
         self._timers_stopping = False
         await self._load_app_config()
-        # Started again after a database restore, the countdowns are those of the backup.
+        # Started again after a database restore, the countdowns are those of the backup;
+        # a run from before (stop() does not wait for all of them) must not touch these.
+        self._countdowns_since = next(self._hems_run_ids)
         for graph_id in list(self._countdowns_adopted):
             self._forget_countdowns(graph_id)
         kept, self._hysteresis = self._hysteresis, {}
@@ -3231,7 +3234,7 @@ class LogicManager:
             return
         current = self._current_timer_node(graph_id, node)
         key = (graph_id, node.id)
-        if current is None or run <= self._countdown_cutoffs.get(key, 0):  # gone, or dropped since the run began
+        if current is None or run <= self._countdown_cutoff(key):  # gone, or dropped since the run began
             return
         nodes = self._countdowns.setdefault(graph_id, {})
         state = nodes.get(node.id) or countdown_engine.CountdownState()
@@ -3299,9 +3302,13 @@ class LogicManager:
             # ends or has to start again.
             self._ensure_countdown_task(graph_id, node.id)
 
+    def _countdown_cutoff(self, key: tuple[str, str]) -> int:
+        """The tag up to which runs have nothing to say about this countdown any more."""
+        return max(self._countdowns_since, self._countdown_cutoffs.get(key, 0))
+
     def _countdown_stale_handles(self, graph_id: str, node_id: str, order: tuple[int, int], output: dict[str, Any]) -> set[str]:
         """The levels in *output* of the run *order* that are outdated by now: a newer run has written them differently."""
-        if order[1] <= self._countdown_cutoffs.get((graph_id, node_id), 0):
+        if order[1] <= self._countdown_cutoff((graph_id, node_id)):
             return set(_COUNTDOWN_LEVEL_HANDLES)
         newest, levels = self._countdown_written.get((graph_id, node_id), ((0, 0), {}))
         return {handle for handle, value in levels.items() if output.get(handle) != value} if newest > order else set()
@@ -3315,7 +3322,7 @@ class LogicManager:
         that brought a new idle text reported that (*sent_text*).
         """
         key, run = (graph_id, node_id), order[1]
-        if "__error__" in output or run <= self._countdown_cutoffs.get(key, 0):
+        if "__error__" in output or run <= self._countdown_cutoff(key):
             return
         levels = {handle: output.get(handle) for handle in _COUNTDOWN_LEVEL_HANDLES}
         if own_run or sent_text:
@@ -3339,7 +3346,7 @@ class LogicManager:
 
     def _countdown_awaits_inputs(self, graph_id: str, node_id: str, until: int) -> bool:
         """Is a run up to *until* still to bring this countdown an input?"""
-        since = self._countdown_cutoffs.get((graph_id, node_id), 0)
+        since = self._countdown_cutoff((graph_id, node_id))
         return any(since < run <= until and waiting.may_feed(node_id) for run, waiting in self._countdown_open_runs.get(graph_id, {}).items())
 
     def _countdown_input_wired(self, graph_id: str, node_id: str, handle: str) -> bool:
@@ -3496,8 +3503,10 @@ class LogicManager:
         return state is not None and state.active
 
     def _unread_countdown_inputs(self, graph_id: str, node_id: str) -> set[str]:
+        """The start / stop input still unread, now or before the runs that overtook an older one."""
         state = self._countdowns.get(graph_id, {}).get(node_id)
-        return state.unread if state is not None else set()
+        history = self._countdown_histories.get((graph_id, node_id))
+        return (state.unread if state is not None else set()) | (history.unread if history is not None else set())
 
     def _read_idle_countdown_levels(self, graph_id: str, node_id: str, output: dict[str, Any], unknown: set[str]) -> None:
         """Take the start and stop level of a block without saved state from the initialization pass.
@@ -3733,6 +3742,7 @@ class LogicManager:
             elif abs(offset - origin.offset) > _COUNTDOWN_CLOCK_STEP_S and (corrected := origin.corrected(offset)) is not None:
                 del self._countdown_restored[key]
                 state.target = corrected
+                self._countdown_histories.pop(key, None)  # a replay would bring the old target back
                 self._countdown_pending.setdefault(key, 0)
                 return True
         return state.target is not None and abs(offset - self._countdown_saved_offsets.get(key[0], offset)) > _COUNTDOWN_CLOCK_STEP_S
@@ -3802,6 +3812,8 @@ class LogicManager:
         name, enabled, flow = entry
         if not enabled or not any(node.id == node_id and node.type == "countdown" for node in flow.nodes):
             return False
+        if self._countdowns.get(graph_id, {}).get(node_id) is not state:
+            return True  # dropped meanwhile, its pulses with it
         # At the front again if the run did not act, with the depth it was given here.
         sent = [(state.pulses.pop(0)[0], depth)] if state.pulses and with_pulse else []
         pulse = sent[0][0] if sent else None
