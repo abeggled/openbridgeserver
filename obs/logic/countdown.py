@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from copy import deepcopy
-from dataclasses import dataclass, field, fields
+from dataclasses import astuple, dataclass, field, fields, replace
 from typing import Any
 
 RESTART_POLICIES = ("restart", "ignore", "extend", "restart_if_longer")
@@ -58,6 +58,9 @@ class CountdownState:
     # The level an input fed by pulses rests at while none of them fires, by
     # input; unknown after a save or a restart, which may have changed it.
     rest: dict[str, bool] = field(default_factory=dict)
+    # The inputs ("start", "stop") whose level nobody has read yet, taken as high:
+    # one that stayed high is no new edge, but an event that reaches it is one.
+    unread: set[str] = field(default_factory=set)
 
     @property
     def active(self) -> bool:
@@ -200,6 +203,8 @@ class Inputs:
     # an event reached it together with a pulse. None: only a pulse, or none feeds it.
     start_rest: str | None = None
     stop_rest: str | None = None
+    # The inputs an event reached, also through other blocks.
+    reached: frozenset[str] = frozenset()
     # None: a connected duration input delivered nothing, so there is no telling
     # how long to count and a start is ignored.
     duration: int | None = 0
@@ -245,12 +250,15 @@ def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | No
         set_pause(state, inputs.pause, at)
     stop_level, stop_rose = _level(state, "stop", inputs.stop, inputs.stop_rest)
     start_level, start_rose = _level(state, "start", inputs.start, inputs.start_rest)
-    stopped = bool(stop_level) and (inputs.stop_event or stop_rose or not state.prev_stop)
-    started = bool(start_level) and (inputs.start_event or start_rose or not state.prev_start)
+    first_read = state.unread & inputs.reached
+    stopped = bool(stop_level) and (inputs.stop_event or stop_rose or not state.prev_stop or "stop" in first_read)
+    started = bool(start_level) and (inputs.start_event or start_rose or not state.prev_start or "start" in first_read)
     if stop_level is not None:
         state.prev_stop = stop_level
+        state.unread.discard("stop")
     if start_level is not None:
         state.prev_start = start_level
+        state.unread.discard("start")
     if stopped:
         stop(state, inputs.depth)
     elif started and inputs.duration is not None:
@@ -422,6 +430,7 @@ def to_persisted(state: CountdownState, wall_offset: float = 0.0) -> dict[str, A
         "cd_prev_start": state.prev_start,
         "cd_prev_stop": state.prev_stop,
         "cd_paused": state.paused,
+        "cd_unread": sorted(state.unread),
         # Pulses still owed when the server stopped before the run that sends them.
         "cd_pulses": [pulse for pulse, _depth in state.pulses],
     }
@@ -444,7 +453,7 @@ def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> Countdown
     except (TypeError, ValueError, OverflowError):
         total = 0
     target = _finite_or_none(saved.get("cd_target"))
-    owed = saved.get("cd_pulses")
+    owed, unread = saved.get("cd_pulses"), saved.get("cd_unread")
     state = CountdownState(
         total_s=max(0, min(total, MAX_DURATION_S)),
         target=None if target is None else target - wall_offset,
@@ -453,6 +462,7 @@ def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> Countdown
         prev_stop=saved.get("cd_prev_stop") is True,
         paused=saved.get("cd_paused") is True,
         pulses=[(pulse, 0) for pulse in owed if pulse in ("finished", "aborted")][:MAX_PENDING_PULSES] if isinstance(owed, list) else [],
+        unread={handle for handle in ("start", "stop") if handle in unread} if isinstance(unread, list) else set(),
     )
     if state.paused_left is not None:
         state.paused_left = min(max(0.0, state.paused_left), float(state.total_s))
@@ -472,37 +482,63 @@ class SavedTarget:
 
     target: float
     saved_at: float
-    # What the clock was behind saved_at when the target was restored (negative: ahead).
+    # What the clock was behind saved_at when the target was restored (negative: later).
     behind: float
+    # What the wall clock was ahead of the monotonic one then.
+    offset: float
 
-    def after_step(self, step: float) -> float | None:
-        """The target when the clock was set by *step* since; None while it does not count."""
-        return self.target if step >= self.behind else None
+    @classmethod
+    def from_persisted(cls, raw: Any) -> SavedTarget | None:
+        values = [_finite_or_none(value) for value in raw] if isinstance(raw, list) else []
+        return cls(*values) if len(values) == 4 and None not in values else None  # type: ignore[arg-type]
 
-    def to_persisted(self) -> dict[str, float]:
-        """For the node state, in addition to the target the countdown was given instead, if any."""
-        if self.behind <= 0:
-            return {"cd_target": round(self.target, 1), "cd_saved_at": round(self.saved_at, 1)}
-        return {"cd_first_target": round(self.target, 1), "cd_first_saved_at": round(self.saved_at, 1), "cd_first_behind": round(self.behind, 1)}
+    def corrected(self, wall_offset: float) -> float | None:
+        """The target (monotonic) by a clock that was set since; None while it does not count."""
+        return self.target - wall_offset if wall_offset - self.offset >= self.behind else None
 
 
-def restore_target(state: CountdownState, saved: dict[str, Any], now: float, wall_offset: float) -> SavedTarget | None:
-    """Give a state from :func:`from_persisted` its target: at most the time that was left at the save."""
+def target_to_persisted(
+    state: CountdownState, saved_at: float, wall_offset: float, boot_id: str | None, origin: SavedTarget | None
+) -> dict[str, Any]:
+    """What restore_target() needs besides :func:`to_persisted`; *saved_at* on the monotonic clock."""
+    if state.target is None:
+        return {}
+    return {
+        "cd_saved_at": round(saved_at + wall_offset, 1),
+        "cd_boot_id": boot_id,
+        "cd_boot_target": state.target,
+        "cd_origin": None if origin is None else list(astuple(origin)),
+    }
+
+
+def restore_target(state: CountdownState, saved: dict[str, Any], now: float, wall_offset: float, boot_id: str | None = None) -> SavedTarget | None:
+    """Give a state from :func:`from_persisted` its target, and return what may still correct it.
+
+    Since a save in the same boot of the host (*boot_id*) the monotonic clock
+    just ran on. After another boot only the wall clock tells; as it may be
+    wrong, the countdown gets at most the time that was left at the save.
+    """
     if state.target is None:
         return None
+    first = SavedTarget.from_persisted(saved.get("cd_origin"))
+    boot_target = _finite_or_none(saved.get("cd_boot_target"))
+    if boot_id is not None and saved.get("cd_boot_id") == boot_id and boot_target is not None:
+        state.target = boot_target
+        clamp_target(state, now)
+        return first
     wall = now + wall_offset
     target, saved_at = state.target + wall_offset, _finite_or_none(saved.get("cd_saved_at"))
     if saved_at is None:
         saved_at = wall
-    origin = SavedTarget(target, saved_at, saved_at - wall)
-    first, first_at, behind = (_finite_or_none(saved.get(f"cd_first_{key}")) for key in ("target", "saved_at", "behind"))
-    if first is not None and first_at is not None and behind is not None:
+    left = target - saved_at
+    origin = SavedTarget(target, saved_at, saved_at - wall, wall_offset)
+    if first is not None and first.behind > 0:
         # Restored before by a clock earlier than the save. Far behind it was one
         # not set yet; a little, the one it was saved by may have been fast.
-        origin = SavedTarget(first, first_at, behind)
-        if behind > _UNSET_CLOCK_S and wall >= first_at:
-            target, saved_at = first, first_at
-            origin = SavedTarget(first, first_at, first_at - wall)
-    state.target = now + target - max(wall, saved_at)
+        origin = replace(first, offset=wall_offset)
+        if first.behind > _UNSET_CLOCK_S and wall >= first.saved_at:
+            target = first.target
+            origin = replace(origin, behind=first.saved_at - wall)
+    state.target = now + min(target - wall, left)
     clamp_target(state, now)
     return origin

@@ -434,6 +434,7 @@ def test_a_step_of_the_wall_clock_leaves_a_running_countdown_alone(monkeypatch: 
     # A restart 40 s later: the monotonic clock begins anew, the wall clock tells the rest.
     wall, mono = wall + 40, 7.0
     restarted = _manager()
+    restarted._boot_id = "another"
     _restored(restarted, {}, saved)
     restarted._adopt_persisted_countdowns()
     assert engine.remaining(restarted._countdowns["g"]["cd"], _countdown_now()) == 560
@@ -972,7 +973,7 @@ def test_restart_with_cancel_keeps_the_input_levels(clock: _Clock) -> None:
     _restored(manager, {"on_server_restart": "cancel"}, engine.to_persisted(CountdownState(total_s=60, target=clock.now + 5, prev_start=True)))
     manager._adopt_persisted_countdowns()
     assert manager._countdowns["g"]["cd"] == CountdownState(prev_start=True)
-    assert manager._countdowns_to_show_idle == {"g": {"cd": None}}
+    assert manager._countdowns_to_show_idle == {"g": {"cd": False}}
     assert not manager._countdown_pending
 
 
@@ -1582,7 +1583,7 @@ def test_a_level_the_restart_pass_cannot_evaluate_counts_as_high(clock: _Clock) 
         extra_edges=[_edge("mem", "cd", "out", "stop")],
     )
     manager = _idle_after_restart(flow, {"start": False})
-    assert manager._countdowns["g"]["cd"] == CountdownState(prev_stop=True)
+    assert manager._countdowns["g"]["cd"] == CountdownState(prev_stop=True, unread={"stop"})
 
 
 def test_a_countdown_started_before_the_idle_pass_is_not_shown_idle(clock: _Clock) -> None:
@@ -1613,7 +1614,7 @@ def test_a_countdown_started_during_the_idle_writes_stops_them(clock: _Clock) ->
 
 def test_reading_the_levels_of_a_block_without_state_does_nothing() -> None:
     manager = _manager()
-    manager._read_idle_countdown_levels("g", "cd", {"_start": True}, set(), (True, True))
+    manager._read_idle_countdown_levels("g", "cd", {"_start": True}, set())
     assert manager._countdowns == {}
 
 
@@ -3737,13 +3738,14 @@ def test_a_second_restart_before_the_clock_is_set_keeps_the_saved_target(clock: 
     state = manager._countdowns["g"]["cd"]
     assert engine.remaining(state, clock.now) == 1800
     second = _manager()
+    second._boot_id = "another"
     _restored(second, {}, manager._countdown_states_to_persist("g", None)["cd"])
     offset = 0.0  # set while the server was down
     second._adopt_persisted_countdowns()
     assert engine.remaining(second._countdowns["g"]["cd"], clock.now) == 1800
     state.target = clock.now + 100  # an input changed it: from now on its own target counts
     row = manager._countdown_states_to_persist("g", None)["cd"]
-    assert row["cd_target"] == state.target + offset and not any(key.startswith("cd_first") for key in row)
+    assert row["cd_target"] == state.target + offset and row["cd_origin"] is None
 
 
 def test_importing_a_sheet_shows_its_running_countdown_idle(clock: _Clock) -> None:
@@ -3988,11 +3990,11 @@ HOUR, DAY = 3600.0, 86400.0
         ((0, 0, 0), (100, 100), (2900, 2800)),
         ((0, -90 * DAY, 0), (1200, 100), (3000, 1700)),  # not set yet at the first restart
         ((0, -90 * DAY, -90 * DAY), (1200, 100), (3000, 2900)),  # nor at the second
-        ((0, HOUR / 2, 0), (100, 100), (1100, 2800)),  # ahead at the first restart
+        ((0, HOUR / 2, 0), (100, 100), (1100, 1100)),  # ahead at the first restart: never more than at the last save
         ((DAY, 0, 0), (100, 100), (3000, 2900)),  # saved by a clock that was fast: only the time since the restart counts
         ((2100, 0, 0), (100, 2500), (3000, 500)),
         ((2100, 0, 0), (100, 3900), (3000, 0)),  # ended meanwhile
-        ((0, 0, -DAY), (100, 100), (2900, 3000)),  # not set yet only at the second: as at the save, until it is set
+        ((0, 0, -DAY), (100, 100), (2900, 2900)),  # not set yet only at the second
     ],
 )
 def test_a_countdown_restored_by_a_clock_that_was_wrong(
@@ -4001,13 +4003,13 @@ def test_a_countdown_restored_by_a_clock_that_was_wrong(
     now, true_offset = 1000.0, 5e8
     offset = true_offset + clock_errors[0]
     state = CountdownState(total_s=3600, target=now + 3000)
-    row = engine.to_persisted(state, offset) | {"cd_saved_at": now + offset}
-    for error, downtime, expected in zip(clock_errors[1:], downtimes, left, strict=True):
+    row = engine.to_persisted(state, offset) | engine.target_to_persisted(state, now, offset, "boot 0", None)
+    for boot, (error, downtime, expected) in enumerate(zip(clock_errors[1:], downtimes, left, strict=True), 1):
         now, offset = now + downtime, true_offset + error
         state = engine.from_persisted(row, offset)
-        origin = engine.restore_target(state, row, now, offset)
+        origin = engine.restore_target(state, row, now, offset, f"boot {boot}")
         assert max(0, round(state.target - now)) == expected
-        row = engine.to_persisted(state, offset) | {"cd_saved_at": now + offset} | origin.to_persisted()
+        row = engine.to_persisted(state, offset) | engine.target_to_persisted(state, now, offset, f"boot {boot}", origin)
 
 
 @pytest.mark.parametrize(
@@ -4024,16 +4026,68 @@ def test_only_a_clock_later_than_the_save_corrects_a_restored_target(saved_ahead
     now, offset = 1000.0, 5e8 + clock_error
     row = engine.to_persisted(CountdownState(total_s=3600, target=3000.0), 5e8 + saved_ahead) | {"cd_saved_at": 5e8 + saved_ahead}
     origin = engine.restore_target(engine.from_persisted(row, offset), row, now, offset)
-    corrected = origin.after_step(step)
-    assert (None if corrected is None else round(corrected - (now + offset + step))) == left
+    corrected = origin.corrected(offset + step)
+    assert (None if corrected is None else round(corrected - now)) == left
 
 
 def test_a_paused_countdown_or_one_without_the_time_of_its_save_is_restored() -> None:
     paused = CountdownState(total_s=60, paused_left=30.0)
     assert engine.restore_target(paused, {}, 0.0, 0.0) is None and paused.paused_left == 30.0
     state = CountdownState(total_s=60, target=1000.0)
-    assert engine.restore_target(state, {"cd_saved_at": "?"}, 0.0, 0.0) == engine.SavedTarget(1000.0, 0.0, 0.0)
+    assert engine.restore_target(state, {"cd_saved_at": "?"}, 0.0, 0.0) == engine.SavedTarget(1000.0, 0.0, 0.0, 0.0)
     assert state.target == 60.0  # at most the whole duration
+
+
+@pytest.mark.parametrize("raw", [None, [1.0, 2.0, 3.0], [1.0, 2.0, 3.0, "?"], {"target": 1.0}])
+def test_an_unusable_saved_target_is_ignored(raw: object) -> None:
+    assert engine.SavedTarget.from_persisted(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("boot", "step", "left"),
+    [("same", 0, 2900), ("same", 90 * DAY, 2900), ("same", -HOUR, 2900), ("another", 0, 2900), ("another", 1000, 1900), (None, 1000, 1900)],
+)
+def test_only_a_reboot_leaves_the_target_to_the_wall_clock(boot: str | None, step: float, left: float) -> None:
+    """OBS restarts 100 s after the save; the clock is set during or after that."""
+    state = CountdownState(total_s=3600, target=4000.0)
+    row = engine.to_persisted(state, 0.0) | engine.target_to_persisted(state, 1000.0, 0.0, "same", None)
+    state = engine.from_persisted(row, step)
+    origin = engine.restore_target(state, row, 1100.0, step, boot)
+    assert state.target - 1100.0 == left
+    assert (origin is None) is (boot == "same")  # nothing to correct later either
+
+
+def test_a_target_the_clock_may_still_correct_outlives_a_restart_in_the_same_boot(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host boots with its clock 90 days behind, OBS restarts, and NTP sets the clock meanwhile."""
+    offset = -90 * DAY
+    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+    before = CountdownState(total_s=3600, target=clock.now + 1800)
+    first = _manager()
+    _restored(first, {}, engine.to_persisted(before) | engine.target_to_persisted(before, clock.now - 600, 0.0, "earlier", None))
+    first._adopt_persisted_countdowns()
+    assert engine.remaining(first._countdowns["g"]["cd"], clock.now) == 2400
+    second = _manager()
+    _restored(second, {}, json.loads(json.dumps(first._countdown_states_to_persist("g", None)["cd"])))
+    offset, clock.now = 0.0, clock.now + 10
+    second._adopt_persisted_countdowns()
+    state = second._countdowns["g"]["cd"]
+    assert engine.remaining(state, clock.now) == 2390
+    second._countdown_saved_offsets["g"] = offset  # another countdown of the sheet has already saved it
+    assert second._follow_wall_clock_step(("g", "cd"), state, clock.now)  # to be saved again
+    assert engine.remaining(state, clock.now) == 1790
+
+
+def test_the_boot_of_the_host_may_be_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from obs.logic import manager as module
+
+    monkeypatch.setattr(module.Path, "read_text", lambda _self: "an-id\n")
+    assert module._host_boot_id() == "an-id"
+
+    def missing(_self: object) -> str:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(module.Path, "read_text", missing)
+    assert module._host_boot_id() is None
 
 
 def test_a_save_without_a_change_keeps_the_time_of_the_last_one(clock: _Clock) -> None:
@@ -4215,29 +4269,99 @@ def test_a_start_that_stayed_true_does_not_start_a_block_that_is_back(clock: _Cl
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("last", [False, True])
-def test_a_start_level_the_idle_pass_cannot_read_stays_as_seen_last(clock: _Clock, last: bool) -> None:
+@pytest.mark.parametrize("through", ["enabled", "restart"])
+@pytest.mark.parametrize("source", ["motion", "other"])
+def test_a_start_level_nobody_has_read_yet_rises_with_an_event_that_reaches_it(clock: _Clock, through: str, source: str) -> None:
     """Start is fed by a script, which the initialization pass does not run."""
 
     async def exercise() -> None:
         manager = _manager()
         flow = _flow(
-            seconds=60, extra_nodes=[node("py", "python_script", {"script": "result = True"})], extra_edges=[_edge("py", "cd", "result", "start")]
+            {"persist_state": through == "enabled"},
+            seconds=60,
+            extra_nodes=[
+                node("motion", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("py", "python_script", {"script": "result = True"}),
+            ],
+            extra_edges=[_edge("motion", "py", "value", "in1"), _edge("py", "cd", "result", "start")],
         )
-        manager._graphs["g"] = ("G", True, flow)
-        manager._countdowns["g"] = {"cd": CountdownState(prev_start=last)}
-        for enabled in (False, True):
-            manager._graphs["g"] = ("G", enabled, flow)
-            manager._resume_countdowns()
-        assert manager._countdowns["g"]["cd"].prev_start  # until the pass
+        if through == "enabled":
+            for enabled in (False, True):
+                manager._graphs["g"] = ("G", enabled, flow)
+                manager._resume_countdowns()
+        else:
+            manager._graphs["g"] = ("G", True, flow)
+            manager._adopt_persisted_countdowns(restart=True)
         await manager._show_idle_countdowns()
-        assert ("g" in manager._countdowns) is last
-        # Disabled again before the pass came: what was seen last still counts.
-        manager._show_countdown_idle("g", "cd", (last, False))
-        manager._dismiss_countdowns({("g", "cd")})
-        assert manager._countdowns_unshown == {("g", "cd"): (last, False)}
+        state = manager._countdowns["g"]["cd"]
+        assert state == CountdownState(prev_start=True, unread={"start"})
+        assert engine.from_persisted(engine.to_persisted(state)) == state
+        await manager._execute_graph("g", "G", flow, _event(source, True))
+        assert manager._countdown_active("g", "cd") is (source == "motion")
+        if source == "other":  # read now: it was high all along
+            assert not state.unread
+            await manager._execute_graph("g", "G", flow, _event("motion", True))
+            assert not manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
 
     asyncio.run(exercise())
+
+
+def test_a_sheet_disabled_before_its_idle_pass_waits_for_the_next_one() -> None:
+    manager = _manager()
+    manager._show_countdown_idle("g", "cd")
+    manager._dismiss_countdowns({("g", "cd")})
+    assert manager._countdowns_unshown == {("g", "cd")} and manager._countdowns_to_show_idle == {"g": {}}
+
+
+def test_an_end_does_not_wait_for_a_run_from_before_the_countdown_was_dropped(clock: _Clock) -> None:
+    manager = _manager()
+    flow = _flow()
+    _open_runs(manager, flow, 1)
+    assert manager._countdown_awaits_inputs("g", "cd", 1)
+    manager._dismiss_countdowns({("g", "cd")})
+    assert not manager._countdown_awaits_inputs("g", "cd", 1)
+
+
+@pytest.mark.parametrize(("value", "goes_on"), [(False, True), (True, False), (None, True)])
+def test_a_pause_connected_to_another_source_is_read_again(clock: _Clock, value: object, goes_on: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns()
+        manager._countdowns["g"] = {"cd": CountdownState(total_s=60, paused_left=60.0, paused=True)}
+        other = uuid.uuid4()
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=value, quality="good", ts=None) if dp == other else None
+        nodes = [*flow.model_dump()["nodes"], node("other", "datapoint_read", {"datapoint_id": str(other)})]
+        edges = [edge for edge in flow.model_dump()["edges"] if edge["targetHandle"] != "pause"] + [_edge("other", "cd", "value", "pause")]
+        manager._graphs["g"] = ("G", True, FlowData.model_validate({"nodes": nodes, "edges": edges}))
+        manager._resume_countdowns()
+        state = manager._countdowns["g"]["cd"]
+        assert state.paused is not goes_on
+        assert (state.target == clock.now + 60) is goes_on
+        assert (("g", "cd") in manager._countdown_tasks) is True
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("change", ["rewired", "other_setting", "unloaded"])
+@pytest.mark.parametrize("handle", ["start", "pause"])
+def test_a_run_from_before_a_save_brings_no_level_of_a_source_the_input_lost(clock: _Clock, change: str, handle: str) -> None:
+    manager = _manager()
+    flow = _flow(seconds=60, extra_nodes=[node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})])
+    manager._ensure_countdown_task = MagicMock()  # type: ignore[method-assign]
+    _open_runs(manager, flow, 1)
+    saved = flow.model_copy(deep=True)
+    if change == "rewired":
+        next(edge for edge in saved.edges if edge.targetHandle == handle).source = "other"
+    if change != "unloaded":
+        manager._graphs["g"] = ("G", True, saved)
+    _run_inputs(manager, flow, 1, {f"_{handle}": True, "_seconds": 60})
+    state = manager._countdowns.get("g", {}).get("cd", CountdownState())
+    assert (state.active if handle == "start" else state.paused) is (change != "rewired")
 
 
 def test_a_run_from_before_the_countdown_was_dropped_does_not_start_it(clock: _Clock) -> None:
@@ -4286,7 +4410,7 @@ def test_the_idle_pass_waits_for_a_sheet_a_save_has_just_unloaded(clock: _Clock)
     async def exercise() -> None:
         manager = _manager()
         flow = _flow(seconds=60)
-        manager._show_countdown_idle("g", "cd", (False, False))
+        manager._show_countdown_idle("g", "cd")
         await manager._show_idle_countdowns()
         assert _texts(manager) == [] and manager._countdowns_to_show_idle
         manager._graphs["g"] = ("G", True, flow)
