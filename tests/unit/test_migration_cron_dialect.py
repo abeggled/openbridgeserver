@@ -47,6 +47,7 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         await _insert(db, "same-graph", json.dumps(_flow("0 7 * * *")))
         await _insert(db, "l-graph", json.dumps(_flow("0 0 L * *")))
         await _insert(db, "digit-graph", json.dumps(_flow("0 7 * * \u00b2")), enabled=0)
+        await _insert(db, "year-graph", json.dumps(_flow("0 12 31-0 * * 0 *", "0 12 0 * * 0 *")))
         await _insert(db, "broken-graph", "{not json")
         await _insert(db, "list-graph", "[]")
 
@@ -65,6 +66,9 @@ async def test_v58_rewrites_enabled_and_disabled_sheets(caplog):
         assert flow["nodes"][0]["data"]["cron"] == "0 0 L * *"
         flow, _ = await _flow_of(db, "digit-graph")
         assert flow["nodes"][0]["data"]["cron"] == "0 7 * * \u00b2"  # left as it is, no crash
+        flow, _ = await _flow_of(db, "year-graph")
+        # Day 0 is day 1 only with six fields: with a year field it is out of range.
+        assert [node["data"]["cron"] for node in flow["nodes"]] == ["0 12 31 * *", "0 12 0 * * 0 *"]
         row = await db.fetchone("SELECT flow_data FROM logic_graphs WHERE id='broken-graph'")
         assert row["flow_data"] == "{not json"
 

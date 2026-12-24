@@ -116,6 +116,9 @@ class TestParse:
             ("*/0 * * * *", "invalidStep", 1),
             ("*/x * * * *", "invalidStep", 1),
             ("*/ * * * *", "invalidStep", 1),
+            # past Python's 4300-digit limit for int()
+            pytest.param("9" * 4301 + " * * * *", "outOfRange", 1, id="overlong-value"),
+            pytest.param("*/" + "9" * 4301 + " * * * *", "invalidStep", 1, id="overlong-step"),
             ("0 0 * * 5,", "emptyItem", 5),
             (",5 * * * *", "emptyItem", 1),
         ],

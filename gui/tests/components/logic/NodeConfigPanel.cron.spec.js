@@ -19,6 +19,9 @@ beforeEach(() => {
 
 afterEach(() => { vi.doUnmock('@/api/client') })
 
+// A Trigger block whose data has no cron setting at all.
+const NO_CRON = Symbol('no cron')
+
 async function mountCron(cronExpr = '0 7 * * *') {
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -27,7 +30,7 @@ async function mountCron(cronExpr = '0 7 * * *') {
   const mod = await import('@/components/logic/NodeConfigPanel.vue')
   return mount(mod.default, {
     props: {
-      node: { id: 'c1', type: 'timer_cron', data: { cron: cronExpr } },
+      node: { id: 'c1', type: 'timer_cron', data: cronExpr === NO_CRON ? {} : { cron: cronExpr } },
       nodeTypes: [{ type: 'timer_cron', label: 'Timer/Cron', description: 'Zeitgesteuert' }],
       nodeOutputs: {},
     },
@@ -286,9 +289,50 @@ describe('NodeConfigPanel timer_cron — live check', () => {
     w.unmount()
   })
 
-  it('checks the default expression of a block without one', async () => {
-    const w = await mountChecked('', null)
+  it('checks the default expression of a block without the setting', async () => {
+    const w = await mountChecked(NO_CRON, null)
     expect(validateCron).toHaveBeenCalledWith('0 7 * * *')
+    w.unmount()
+  })
+
+  it('checks an empty expression as it is, like the scheduler does', async () => {
+    const w = await mountChecked('', null)
+    expect(validateCron).toHaveBeenCalledWith('')
+    w.unmount()
+  })
+
+  it('checks an expression the user emptied, not the default', async () => {
+    const w = await mountChecked('0 8 * * *', null)
+    const expr = w.findAll('input').find(i => i.classes().includes('font-mono') && !i.classes().includes('text-center'))
+    await expr.setValue('')
+    await expr.trigger('change')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(w.emitted('update').at(-1)[0].cron).toBe('')
+    expect(validateCron).toHaveBeenLastCalledWith('')
+    w.unmount()
+  })
+
+  it('drops the shown result as soon as the expression changes', async () => {
+    const w = await mountChecked('0 7 * * *', { valid: true, error: null, next_runs: ['2026-12-24T07:00:00+01:00'] })
+    expect(w.find('[data-testid="cron-next-runs"]').exists()).toBe(true)
+    const expr = w.findAll('input').find(i => i.classes().includes('font-mono') && !i.classes().includes('text-center'))
+    await expr.setValue('0 7 * *')
+    expect(w.find('[data-testid="cron-next-runs"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('ignores an answer that arrives during the delay before the next check', async () => {
+    vi.useFakeTimers()
+    let respond
+    validateCron.mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+    const w = await mountCron()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(validateCron).toHaveBeenCalledTimes(1)
+    const expr = w.findAll('input').find(i => i.classes().includes('font-mono') && !i.classes().includes('text-center'))
+    await expr.setValue('0 7 * *')
+    respond({ data: { valid: true, error: null, next_runs: ['2026-12-24T07:00:00+01:00'] } })
+    await flushPromises()
+    expect(w.find('[data-testid="cron-next-runs"]').exists()).toBe(false)
     w.unmount()
   })
 

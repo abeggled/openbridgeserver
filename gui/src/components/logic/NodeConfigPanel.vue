@@ -1843,8 +1843,14 @@ async function checkCron(expr) {
 
 function scheduleCronCheck() {
   clearTimeout(cronCheckTimer)
+  // Drop the result and any answer still on its way: both belong to the old text.
+  cronCheckSeq++
+  cronCheck.value = null
   if (!isCronNode.value) return
-  const expr = (localData.value.cron || '0 7 * * *').trim()
+  // Like the scheduler: the default only for a node without the setting, an
+  // emptied field is checked as it is.
+  const cron = localData.value.cron
+  const expr = cron === undefined ? '0 7 * * *' : String(cron).trim()
   cronCheckTimer = setTimeout(() => checkCron(expr), CRON_CHECK_DELAY_MS)
 }
 

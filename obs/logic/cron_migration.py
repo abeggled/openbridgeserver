@@ -12,7 +12,7 @@ expression meant:
   ``50-10/15`` is 50 and 06.
 - ``a-a`` and a step from the field maximum (``59/15``, ``sat/2``) cover the
   whole field with that step.
-- Weekday 7 is Sunday only in 5 fields; day 0 is day 1 only in 6 and 7 fields.
+- Weekday 7 is Sunday only in 5 fields; day 0 is day 1 only in 6 fields.
 - Every value of a range is checked once more as a single value: ``0-5`` as days
   is out of range in 5 fields, but days 1–5 in 6 fields.
 - Day and weekday combine with OR whenever both are restricted after expansion,
@@ -79,7 +79,7 @@ def _legacy_alias(number: int, field: int, count: int) -> int:
     """croniter 6.2's LOWMAP, with the field counts it applies to."""
     if field == _DOW_L and number == 7 and count == 5:
         return 0
-    if field == _DAY_L and number == 0 and count != 5:
+    if field == _DAY_L and number == 0 and count == 6:
         return 1
     return number
 

@@ -38,6 +38,14 @@ async def test_invalid_expression_names_code_field_and_token():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("prefix", "code"), [("", "outOfRange"), ("*/", "invalidStep")])
+async def test_an_overlong_number_is_a_syntax_error(prefix, code):
+    result = await _validate(prefix + "9" * 4301 + " * * * *")
+    assert result.valid is False
+    assert (result.error.code, result.error.field) == (code, "minute")
+
+
+@pytest.mark.asyncio
 async def test_invalid_expression_without_a_field():
     result = await _validate("* * * *")
     assert (result.error.code, result.error.field) == ("fieldCount", None)

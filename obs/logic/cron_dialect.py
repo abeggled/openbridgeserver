@@ -135,6 +135,14 @@ def format_schedule(schedule: CronSchedule) -> str:
     return " ".join(texts)
 
 
+def _whole_number(digits: str) -> int | None:
+    """``int()`` of ASCII digits; ``None`` past Python's digit limit for ``int()``."""
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
 def _number(token: str, field: int, expression: str) -> int:
     text = token.lower()
     if field == MONTH and text in _MONTH_NAMES:
@@ -143,10 +151,10 @@ def _number(token: str, field: int, expression: str) -> int:
         return _WEEKDAY_NAMES[text]
     if not (text.isascii() and text.isdigit()):
         raise CronSyntaxError("invalidValue", f"{expression!r}: {token!r} is no valid {FIELDS[field][0]}", field=field, token=token)
-    number = int(text)
     _name, low, high = FIELDS[field]
+    number = _whole_number(text)
     # Weekday 7 is Sunday, like 0.
-    if not low <= number <= (7 if field == WEEKDAY else high):
+    if number is None or not low <= number <= (7 if field == WEEKDAY else high):
         raise CronSyntaxError("outOfRange", f"{expression!r}: {FIELDS[field][0]} {token!r} is out of range {low}-{high}", field=field, token=token)
     return number
 
@@ -156,9 +164,9 @@ def _item_values(item: str, field: int, expression: str) -> set[int]:
     span, slash, step_text = item.partition("/")
     step = 1
     if slash:
-        if not (step_text.isascii() and step_text.isdigit()) or int(step_text) == 0:
+        step = _whole_number(step_text) if step_text.isascii() and step_text.isdigit() else None
+        if not step:
             raise CronSyntaxError("invalidStep", f"{expression!r}: step {step_text!r} must be a whole number of at least 1", field=field, token=item)
-        step = int(step_text)
     if span == "*":
         start, end = low, high
     elif "-" in span:
