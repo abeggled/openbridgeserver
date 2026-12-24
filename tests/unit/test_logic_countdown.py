@@ -6197,6 +6197,85 @@ def test_a_tick_takes_a_value_no_event_brings_to_the_sheet(clock: _Clock, monkey
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("before", [None, False])
+@pytest.mark.parametrize("since", ["run", "restart", "save"])
+def test_a_tick_leaves_the_first_value_of_an_object_to_its_event(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, since: str, before: bool | None
+) -> None:
+    gate = _Gate()
+    monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+
+    async def exercise() -> None:
+        manager = _manager()
+        source, target, text = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        values: dict[uuid.UUID, object] = {} if before is None else {source: before}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        first = FlowData.model_validate(
+            {
+                "nodes": [node("m", "datapoint_read", {"datapoint_id": str(source)}), node("ping", "host_check", {"host": "192.0.2.1"})],
+                "edges": [_edge("m", "ping", "value", "trigger")],
+            }
+        )
+        flow = _alarm_flow("compare", source, target, text)
+        # An edge detection takes a first value as where it begins, a change filter passes it on.
+        next(item for item in flow.nodes if item.id == "edge").type = "change_filter"
+        next(edge for edge in flow.edges if edge.source == "edge").sourceHandle = "changed"
+        manager._graphs = {"a": ("A", True, first), "g": ("G", True, flow)}
+        if since == "restart":  # no run of the sheet yet
+            manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 60, prev_start=True)}
+            manager._resume_countdowns()
+        else:
+            await send(manager, flow, "start", True)
+        await _settle(manager)
+        if since == "save":
+            start = next(item for item in flow.nodes if item.id == "start")
+            values[uuid.UUID(start.data["datapoint_id"])] = True
+            await manager.initialize_graph("g")
+        await _tick(manager, clock, 1)
+        manager._event_bus.publish.reset_mock()
+        values[source] = True
+        waiting = asyncio.create_task(send(manager, flow, "x", True))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        await _tick(manager, clock, 10)
+        assert _texts(manager)[-1] == "00:00:49" and not _published_to(manager, target)
+        gate.release.set()
+        await waiting
+        assert len(_published_to(manager, target)) == 1
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_the_wait_for_an_event_begins_anew_with_each_change(clock: _Clock) -> None:
+    manager = _manager()
+    manager._sheet_values["g"] = {"dp": (False, None)}
+    assert manager._value_known_to_sheet("g", "dp", True) is False
+    clock.now += 2
+    assert manager._value_known_to_sheet("g", "dp", False) is False  # back before anything came of it
+    clock.now += 60
+    assert manager._value_known_to_sheet("g", "dp", True) is False
+    clock.now += 5
+    assert manager._value_known_to_sheet("g", "dp", True) is True
+
+
+def test_a_reload_keeps_what_a_sheet_knows_and_adds_what_it_does_not(clock: _Clock) -> None:
+    manager = _manager()
+    source, text = uuid.uuid4(), uuid.uuid4()
+    manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=7, quality="good", ts=None)
+    flow = _alarm_flow("compare", source, uuid.uuid4(), text)
+    flow.nodes.append(type(flow.nodes[0]).model_validate(node("open", "datapoint_read", {})))
+    start = next(item.data["datapoint_id"] for item in flow.nodes if item.id == "start")
+    plain = FlowData.model_validate({"nodes": [node("x", "datapoint_read", {"datapoint_id": str(source)})], "edges": []})
+    manager._graphs = {"g": ("G", False, flow), "plain": ("P", False, plain)}
+    manager._sheet_values = {"g": {str(source): (None, None), "removed": (1, None)}, "plain": {str(source): (1, None)}}
+    manager._resume_countdowns()
+    assert manager._sheet_values.keys() == {"g"}
+    known = manager._sheet_values["g"]
+    assert known[str(source)] == (None, None) and known[start] == (7, None)
+    assert len(known) == 4
+
+
 def test_a_tick_leaves_the_closing_of_a_gate_to_the_run_of_its_event(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
     """A Gate that closes sends its default value once; a tick before the event reaches the sheet must not use that up."""
 

@@ -2160,7 +2160,7 @@ class LogicManager:
         self._runs_since = 0
         self._hysteresis_before: dict[str, dict[str, Any]] = {}  # the state in memory then
         # Per sheet with a countdown the value of each object its last run or
-        # event had, and since when the registry is ahead of that.
+        # event had (None: no value yet), and since when the registry is ahead of that.
         self._sheet_values: dict[str, dict[str, tuple[Any, float | None]]] = {}
         # Per sheet the events that have yet to reach it.
         self._countdown_events_coming: dict[str, list[_ComingEvent]] = {}
@@ -3712,6 +3712,15 @@ class LogicManager:
             self._countdown_values[graph_id] = {dp_id: self._registry_value(node) for dp_id, node in objects.items() if dp_id not in coming} | {
                 dp_id: known[dp_id] for dp_id in objects.keys() & known.keys() if dp_id in coming
             }
+        # What no run of the sheet has had yet it knows as it is now.
+        self._sheet_values = {
+            graph_id: {
+                dp_id: self._sheet_values.get(graph_id, {}).get(dp_id) or (self._registry_value(node), None)
+                for node in flow.nodes
+                if node.type == "datapoint_read" and (dp_id := node.data.get("datapoint_id"))
+            }
+            for graph_id, flow in self._countdown_flows.items()
+        }
         fresh: set[tuple[str, str]] = set()
         for graph_id, (_name, enabled, flow) in self._graphs.items():
             blocks = _countdown_keys(graph_id, flow)
@@ -4387,17 +4396,17 @@ class LogicManager:
         The registry has a new value before its event had its turn at the
         sheet. Such a run would take the change, and the run of the event would
         find none any more. No event comes for a value that was only stored.
+        None while the first value of all is on the way.
         """
         values = self._sheet_values.get(graph_id, {})
         known, ahead_since = values.get(dp_id, (current, None))
-        if known == current:
-            return current
-        now = _countdown_now()
-        if ahead_since is None:
-            ahead_since = now
-        if now - ahead_since < _EVENT_GRACE_S or any(event.dp_id == dp_id for event in self._countdown_events_coming.get(graph_id, ())):
-            values[dp_id] = (known, ahead_since)
-            return known
+        if known != current:
+            now = _countdown_now()
+            if ahead_since is None:
+                ahead_since = now
+            if now - ahead_since < _EVENT_GRACE_S or any(event.dp_id == dp_id for event in self._countdown_events_coming.get(graph_id, ())):
+                values[dp_id] = (known, ahead_since)
+                return known
         values[dp_id] = (current, None)
         return current
 
@@ -4888,9 +4897,13 @@ class LogicManager:
         # re-enters _on_value_event during the publish await. last_ts keeps
         # the value's own registry timestamp — saving is not a datapoint
         # event, so it must not start a fresh throttle window.
-        # A countdown's own runs then also go by the registry (_value_known_to_sheet).
-        if not idle_ids:
-            self._sheet_values.pop(graph_id, None)
+        # A countdown's own runs then also go by these values (_value_known_to_sheet).
+        if not idle_ids and graph_id in self._sheet_values:
+            self._sheet_values[graph_id] = {
+                node.data["datapoint_id"]: (seeds.get(node.id, {}).get("value"), None)
+                for node in flow.nodes
+                if node.type == "datapoint_read" and node.data.get("datapoint_id")
+            }
         for node_id, seed in seeds.items() if not idle_ids else ():
             ns = graph_state.setdefault(node_id, {})
             ns["last_value"] = seed["value"]
@@ -5915,9 +5928,9 @@ class LogicManager:
         aug_overrides.update(overrides)
         if not own_countdown_run and any(node.type == "countdown" for node in flow.nodes):
             self._sheet_values[graph_id] = {
-                node.data["datapoint_id"]: (aug_overrides[node.id].get("value"), None)
+                node.data["datapoint_id"]: (aug_overrides.get(node.id, {}).get("value"), None)
                 for node in flow.nodes
-                if node.type == "datapoint_read" and node.id in aug_overrides and node.data.get("datapoint_id")
+                if node.type == "datapoint_read" and node.data.get("datapoint_id")
             }
         # A node in `overrides` is the actual triggering event for this
         # execution and therefore genuinely delivers a value now, even if the
