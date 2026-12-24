@@ -456,6 +456,9 @@ def _edge_detect_sends_value(node: Any) -> bool:
     return str(d.get("on_rising", "value")) not in silent or str(d.get("on_falling", "value")) not in silent
 
 
+_NO_VALUE = object()
+
+
 def _input_source(flow: FlowData, node_id: str, handle: str) -> tuple[str, str | None] | None:
     """The output connected to an input; the last edge into it is the effective one."""
     edges = [edge for edge in flow.edges if edge.target == node_id and edge.targetHandle == handle]
@@ -2133,6 +2136,8 @@ class LogicManager:
         # touch a countdown any more.
         self._runs_since = 0
         self._hysteresis_before: dict[str, dict[str, Any]] = {}  # the state in memory then
+        # Per sheet with a countdown the objects with an event that has yet to reach it.
+        self._countdown_events_coming: dict[str, list[str]] = {}
         # Countdowns whose pulse waits for an older run to read its inputs.
         self._countdowns_held: set[tuple[str, str]] = set()
         # Per sheet the blocks still to show idle.
@@ -2811,7 +2816,10 @@ class LogicManager:
 
         *values*, by data point id, are those of an event the registry may not have stored yet.
         With *missing_is_low* a Read Object without a value counts as it does in
-        a run, as false in a gate, and an input that nothing arrives at has the level None.
+        a run, as false in a gate, and an input that nothing arrives at has the
+        level None. A countdown then has the levels it shows, and an object
+        whose event has yet to reach the sheet the value it had before: that
+        event is still to come.
 
         A side-effect-free pass like initialize_graph's. A trigger behind a Read
         Object without a value, a block excluded from initialization (actions,
@@ -2820,13 +2828,25 @@ class LogicManager:
         """
         seeds: dict[str, dict[str, Any]] = {}
         unknown: set[str] = set()
+        shown: dict[str, dict[str, Any]] = {}
+        if missing_is_low:
+            views = self._countdown_views(graph_id, flow, {})
+            shown = {node.id: countdown_engine.outputs(views.get(node.id), node.data, None) for node in flow.nodes if node.type == "countdown"}
+        coming = self._countdown_events_coming.get(graph_id, ()) if missing_is_low else ()
         for node in flow.nodes:
-            if node.type in _INIT_EXCLUDED_NODE_TYPES or node.type == "edge_detect":
+            if node.id not in shown and (node.type in _INIT_EXCLUDED_NODE_TYPES or node.type == "edge_detect"):
                 unknown.add(node.id)
             if node.type != "datapoint_read":
                 continue
             if values and node.data.get("datapoint_id") in values:
                 seeds[node.id] = {"value": values[node.data["datapoint_id"]], "changed": False}
+                continue
+            if node.data.get("datapoint_id") in coming:
+                filters = self._node_state.get(graph_id, {}).get(node.id, {})
+                if filters.get("last_value") is None:
+                    unknown.add(node.id)
+                else:
+                    seeds[node.id] = {"value": filters["last_value"], "changed": False}
                 continue
             value_state = None
             try:
@@ -2839,11 +2859,18 @@ class LogicManager:
                 unknown.add(node.id)
         effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
         unknown.update(edge.target for edge in effective if edge.sourceHandle == "changed" and edge.target not in node_ids)
-        unknown = _downstream_closure(unknown, effective)
+        # A pulse of a countdown is no level, and its idle text may come from an input.
+        no_level = {(node_id, name) for node_id in shown for name in (*_COUNTDOWN_PULSE_HANDLES, "text")}
+        unknown.update(edge.target for edge in effective if (edge.source, edge.sourceHandle) in no_level)
+        unknown = _downstream_closure(unknown - shown.keys(), [edge for edge in effective if edge.target not in shown])
         sources = {
             edge.target: (edge.source, edge.sourceHandle or "out")
             for edge in effective
-            if edge.target in node_ids and (edge.targetHandle or "in") == handle and edge.source not in unknown and edge.sourceHandle != "changed"
+            if edge.target in node_ids
+            and (edge.targetHandle or "in") == handle
+            and edge.source not in unknown
+            and edge.sourceHandle != "changed"
+            and (edge.source, edge.sourceHandle) not in no_level
         }
         if not sources:
             return {}
@@ -2860,7 +2887,7 @@ class LogicManager:
                 self._app_config,
                 retained_boundary_handles={node.id: {"out"} for node in flow.nodes if node.type in _INIT_EXCLUDED_NODE_TYPES},
                 datapoint_lookup=self._datapoint_value_lookup,
-            ).execute(seeds, commit_memory=False)
+            ).execute(seeds, commit_memory=False, known_outputs=shown)
         except Exception:
             logger.warning("Graph %s: could not evaluate timer triggers", graph_id[:8], exc_info=True)
             return {}
@@ -3580,12 +3607,14 @@ class LogicManager:
         like a run, so one from before, still on its way, does not undo it.
         """
         reads = {node.id for node in flow.nodes if node.type == "datapoint_read" and node.data.get("datapoint_id") == dp_id}
+        filters = self._node_state.get(graph_id, {})
+        same = all(filters.get(node_id, {}).get("last_value", _NO_VALUE) == value for node_id in reads)
         fed = _downstream_closure(reads, flow.edges)
         for node in flow.nodes:
             if node.type != "countdown" or node.id not in fed:
                 continue
             handles = {edge.targetHandle for edge in flow.edges if edge.target == node.id and edge.source in fed}
-            self._enter_countdown_levels(graph_id, flow, node.id, handles & {"start", "stop", "pause"}, {dp_id: value}, logic_depth + 1)
+            self._enter_countdown_levels(graph_id, flow, node.id, handles & {"start", "stop", "pause"}, {dp_id: value}, logic_depth + 1, keep=same)
 
     def _enter_countdown_levels(
         self,
@@ -3685,7 +3714,10 @@ class LogicManager:
         for handle in ("start", "stop"):
             source = _input_source(flow, node_id, handle)
             if source is not None and self._timer_trigger_signature(before, node_id, handle) != self._timer_trigger_signature(flow, node_id, handle):
-                self._enter_countdown_levels(graph_id, flow, node_id, {handle}, keep=source == _input_source(before, node_id, handle))
+                # Behind the same block as before one that was high may well still be.
+                state = self._countdowns.get(graph_id, {}).get(node_id)
+                keep = source == _input_source(before, node_id, handle) and state is not None and getattr(state, f"prev_{handle}")
+                self._enter_countdown_levels(graph_id, flow, node_id, {handle}, keep=keep)
 
     def _dismiss_countdowns(self, keys: Iterable[tuple[str, str]]) -> None:
         """These blocks are gone, disabled or reset: older runs show nothing of them any more."""
@@ -4285,6 +4317,25 @@ class LogicManager:
     async def _on_value_event(self, event: Any) -> None:
         if getattr(event, "suppress_action_triggers", False) is True:
             return
+        # The sheets take their turn one after another, and one may wait for an API call.
+        dp_id = str(event.datapoint_id)
+        coming = set() if getattr(event, "initialization", False) is True else set(self._countdown_flows)
+        for graph_id in coming:
+            self._countdown_events_coming.setdefault(graph_id, []).append(dp_id)
+
+        def arrived(graph_id: str) -> None:
+            if graph_id in coming:
+                coming.discard(graph_id)
+                self._countdown_events_coming[graph_id].remove(dp_id)
+
+        try:
+            await self._run_value_event(event, arrived)
+        finally:
+            for graph_id in list(coming):
+                arrived(graph_id)
+
+    async def _run_value_event(self, event: Any, arrived: Callable[[str], None]) -> None:
+        """Take *event* through the sheets; each has *arrived* when its turn comes."""
         dp_id = str(event.datapoint_id)
         now = datetime.now(UTC)
         logic_depth = int(getattr(event, "logic_depth", 0) or 0)
@@ -4300,6 +4351,7 @@ class LogicManager:
         for graph_id in list(self._graphs):
             if self._runs_since != runs_since:
                 return  # a sheet before this one waited while a restore replaced them all
+            arrived(graph_id)
             entry = self._graphs.get(graph_id)
             if entry is None:
                 continue

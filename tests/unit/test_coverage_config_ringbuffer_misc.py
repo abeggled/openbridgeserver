@@ -9,6 +9,7 @@ client required.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -1597,6 +1598,25 @@ async def test_import_db_failing_after_the_copy_keeps_the_logic_from_saving_over
         await config_api.import_db(file=fake_file, _admin="admin", db=_DbStub())
 
     logic_manager.restore_failed.assert_called_once_with(replaced=True)
+
+
+@pytest.mark.asyncio
+async def test_a_second_db_restore_waits_for_the_first():
+    """Failing meanwhile, it would release what the first one has stopped (#1165)."""
+    order: list[str] = []
+
+    async def restore(name: str) -> None:
+        turn = config_api._one_db_restore_at_a_time()
+        await anext(turn)
+        order.append(f"{name} begins")
+        await asyncio.sleep(0)
+        order.append(f"{name} ends")
+        await turn.aclose()
+
+    await asyncio.gather(restore("first"), restore("second"))
+    assert order == ["first begins", "first ends", "second begins", "second ends"]
+    turn = next(parameter for parameter in inspect.signature(config_api.import_db).parameters.values() if parameter.name == "_turn")
+    assert turn.default.dependency is config_api._one_db_restore_at_a_time
 
 
 # ===========================================================================

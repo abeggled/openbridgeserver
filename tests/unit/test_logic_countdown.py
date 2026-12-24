@@ -5035,22 +5035,135 @@ def test_a_start_that_is_true_when_it_is_saved_starts_nothing_later(clock: _Cloc
     asyncio.run(exercise())
 
 
-def test_a_level_a_save_cannot_tell_stays_as_it_was_behind_the_same_block(clock: _Clock) -> None:
+@pytest.mark.parametrize("high", [False, True])
+def test_a_script_edited_in_front_of_stop_aborts_nothing(clock: _Clock, high: bool) -> None:
+    """Its level cannot be told before a run; one that was high is taken as still high."""
+
     async def exercise() -> None:
         manager = _manager()
-        extra = [node("py", "python_script", {"script": "result = False"})]
+        extra = [node("py", "python_script", {"script": "result = 22 > 25"}), node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})]
         flow = _flow(seconds=60, extra_nodes=extra, extra_edges=[_edge("py", "cd", "result", "stop")])
-        flow.edges = [edge for edge in flow.edges if not (edge.targetHandle == "stop" and edge.source != "py")]
         manager._graphs["g"] = ("G", True, flow)
         manager._resume_countdowns()
-        state = CountdownState(total_s=60, target=clock.now + 60)
+        state = CountdownState(total_s=60, target=clock.now + 60, prev_stop=high)
         manager._countdowns["g"] = {"cd": state}
         flow = flow.model_copy(deep=True)
-        next(n for n in flow.nodes if n.id == "py").data["script"] = "result = 0"
+        next(n for n in flow.nodes if n.id == "py").data["script"] = "result = 22 > 20"
         manager._graphs["g"] = ("G", True, flow)
         manager._resume_countdowns(saved=True)
-        assert not state.prev_stop and not state.unread
+        assert state.prev_stop and state.unread == (set() if high else {"stop"})
+        await manager._execute_graph("g", "G", flow, _event("other", 1))
+        assert state.active and not state.unread
         await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_an_initialization_that_changes_nothing_keeps_a_start_that_was_read(clock: _Clock, same: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        x = uuid.uuid4()
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=21.0, quality="good", ts=None) if dp == x else None
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(x)}),
+                node("py", "python_script", {"script": "result = inputs['in1'] > 20"}),
+            ],
+            extra_edges=[_edge("x", "py", "value", "in1"), _edge("py", "cd", "result", "start")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._node_state["g"] = {"x": {"last_value": 21.0 if same else 10.0}}
+        manager._countdowns["g"] = {"cd": CountdownState(prev_start=True)}
+        await _initialized(manager, flow, "x", 21.0)
+        assert manager._countdowns["g"]["cd"].unread == (set() if same else {"start"})
+        await manager._execute_graph("g", "G", flow, _event("x", 21.1))
+        assert manager._countdown_active("g", "cd") is not same
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("handle", ["start", "stop"])
+def test_a_countdown_connected_to_a_running_one_waits_for_its_next_change(clock: _Clock, handle: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        before = _flow(seconds=60, extra_nodes=[node("second", "countdown")])
+        manager._graphs["g"] = ("G", True, before)
+        manager._resume_countdowns()
+        await manager._execute_graph("g", "G", before, _event("start", True))
+        await _settle(manager)
+        if handle == "stop":
+            manager._countdowns["g"]["second"] = CountdownState(total_s=600, target=clock.now + 600)
+        flow = _flow(seconds=60, extra_nodes=[node("second", "countdown")], extra_edges=[_edge("cd", "second", "running", handle)])
+        for old, new in zip(before.nodes, flow.nodes, strict=True):  # the same objects
+            new.data = old.data
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns(saved=True)
+        second = manager._countdowns["g"]["second"]
+        assert getattr(second, f"prev_{handle}") and not second.unread
+        clock.now += 1
+        await manager._execute_graph("g", "G", flow, {"cd": {"_countdown_tick": True}})
+        assert manager._countdown_active("g", "second") is (handle == "stop")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_pulse_or_the_text_of_a_countdown_is_no_level(clock: _Clock) -> None:
+    manager = _manager()
+    for handle in ("finished", "text"):
+        flow = _flow(extra_nodes=[node("second", "countdown")], extra_edges=[_edge("cd", "second", handle, "start")])
+        manager._graphs["g"] = ("G", True, flow)
+        assert manager._trigger_levels_now("g", flow, {"second"}, "start", missing_is_low=True) == {}
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_an_event_still_on_its_way_to_the_sheet_counts_after_a_level_was_taken(clock: _Clock, monkeypatch: pytest.MonkeyPatch, known: bool) -> None:
+    """The sheet before this one waits for a ping; meanwhile a save writes the other input of the AND again."""
+    gate = _Gate()
+    monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+
+    async def exercise() -> None:
+        manager = _manager()
+        motion, enable = uuid.uuid4(), uuid.uuid4()
+        values = {motion: True, enable: True}  # the registry has the new value of motion at once
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        first = FlowData.model_validate(
+            {
+                "nodes": [node("m", "datapoint_read", {"datapoint_id": str(motion)}), node("ping", "host_check", {"host": "192.0.2.1"})],
+                "edges": [_edge("m", "ping", "value", "trigger")],
+            }
+        )
+        flow = _and_start(motion, enable)
+        manager._graphs = {"a": ("A", True, first), "g": ("G", True, flow)}
+        manager._resume_countdowns()
+        if known:
+            manager._node_state["g"] = {"motion": {"last_value": False}}
+        event = DataValueEvent(datapoint_id=motion, value=True, quality="good", source_adapter="mqtt")
+        waiting = asyncio.create_task(manager._on_value_event(event))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        await _initialized(manager, flow, "enable", True)
+        gate.release.set()
+        await waiting
+        assert manager._countdown_active("g", "cd")
+        assert not any(manager._countdown_events_coming.values())
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_an_event_that_fails_on_the_way_is_no_longer_expected(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow()
+        manager._graphs["g"] = ("G", True, flow)
+        manager._resume_countdowns()
+        manager._run_value_event = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="boom"):
+            await manager._on_value_event(DataValueEvent(datapoint_id=uuid.uuid4(), value=1, quality="good", source_adapter="mqtt"))
+        assert manager._countdown_events_coming == {"g": []}
 
     asyncio.run(exercise())
 

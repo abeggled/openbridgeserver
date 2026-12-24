@@ -17,6 +17,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -687,12 +688,22 @@ async def export_db(
     )
 
 
+_db_restore_lock = asyncio.Lock()
+
+
+async def _one_db_restore_at_a_time() -> AsyncIterator[None]:
+    """A second upload waits: it must neither stop nor release what the first one has stopped."""
+    async with _db_restore_lock:
+        yield
+
+
 @router.post("/import/db", status_code=status.HTTP_200_OK)
 async def import_db(
     request: Request = None,  # type: ignore[assignment]
     file: UploadFile = File(...),
     _admin: str = Depends(get_admin_user),
     db: Database = Depends(lambda: get_db()),
+    _turn: None = Depends(_one_db_restore_at_a_time),
 ) -> dict:
     """SQLite-Datenbank aus hochgeladener Datei wiederherstellen.
 
