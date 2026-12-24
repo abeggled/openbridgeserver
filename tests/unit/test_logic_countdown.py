@@ -9,6 +9,7 @@ import random
 import uuid
 from collections.abc import Callable
 from copy import deepcopy
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2705,7 +2706,7 @@ def test_a_change_event_behind_an_outdated_level_is_kept(clock: _Clock, block: s
                 node("next", block, {"delay_s": 600}),
             ],
             extra_edges=[
-                _edge("num", "wait", "value", "value"),
+                _edge("cd", "wait", "remaining_s", "value"),
                 _edge("cd", "filter", "text", "in"),
                 _edge("filter", "event", "changed", "trigger"),
                 _edge("num", "event", "value", "value"),
@@ -5276,13 +5277,13 @@ def test_two_events_on_their_way_and_a_read_object_without_an_object(clock: _Clo
         async def wait(_event: object, arrived: Callable[[str], None]) -> None:
             await gate.wait()
             arrived("g")
-            assert manager._countdown_events_coming.get("g", []) in ([str(x)], [])
+            assert [event.dp_id for event in manager._countdown_events_coming.get("g", [])] in ([str(x)], [])
 
         manager._run_value_event = wait  # type: ignore[method-assign]
         events = [DataValueEvent(datapoint_id=x, value=value, quality="good", source_adapter="mqtt") for value in (1, 2)]
         tasks = [asyncio.create_task(manager._on_value_event(event)) for event in events]
         await asyncio.sleep(0)
-        assert manager._countdown_events_coming == {"g": [str(x)] * 2}
+        assert [event.dp_id for event in manager._countdown_events_coming["g"]] == [str(x)] * 2
         gate.set()
         await asyncio.gather(*tasks)
         assert not manager._countdown_events_coming and manager._countdown_values["g"][str(x)] == 2
@@ -5427,6 +5428,137 @@ def test_a_clock_step_is_followed_once_even_if_it_cannot_be_saved(clock: _Clock,
     offset = 100.0
     assert manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
     assert not manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
+
+
+@pytest.mark.parametrize("end", ["finished", "aborted"])
+def test_a_tick_writes_only_what_the_countdown_feeds(clock: _Clock, end: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        unrelated, joined = uuid.uuid4(), uuid.uuid4()
+        flow = _flow(
+            seconds=2,
+            extra_nodes=[
+                node("constant", "const_value", {"value": "1", "data_type": "number"}),
+                node("writer", "datapoint_write", {"datapoint_id": str(unrelated)}),
+                node("and", "and"),
+                node("w_joined", "datapoint_write", {"datapoint_id": str(joined)}),
+            ],
+            extra_edges=[
+                _edge("constant", "writer", "value", "value"),
+                _edge("constant", "and", "value", "in1"),
+                _edge("cd", "and", "running", "in2"),
+                _edge("and", "w_joined", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        assert len(_published_to(manager, unrelated)) == 1  # the event's own run writes the whole sheet
+        manager._event_bus.publish.reset_mock()
+        await _tick(manager, clock, 1)
+        assert _texts(manager) == ["00:00:01"]
+        assert [value for value, _depth in _published_to(manager, joined)] == [True]
+        assert _published_to(manager, unrelated) == []
+        if end == "finished":
+            await _tick(manager, clock, 1)
+            assert len(_published_to(manager, FINISHED_DP)) == 1 and not _published_to(manager, unrelated)
+        else:
+            await send(manager, flow, "stop", True)
+            await _settle(manager)
+            assert len(_published_to(manager, ABORTED_DP)) == 1 and len(_published_to(manager, unrelated)) == 1
+        assert _published_to(manager, joined)[-1][0] is False
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_a_tick_writes_what_a_hems_block_sends_in_it(clock: _Clock, monkeypatch: pytest.MonkeyPatch, sent: bool) -> None:
+    """Its output is news of its own, which no later run may repeat."""
+    execute = GraphExecutor.execute
+
+    def sending(self: GraphExecutor, *args: object, **kwargs: object) -> dict:
+        outputs = execute(self, *args, **kwargs)  # type: ignore[arg-type]
+        outputs["hems"] = {"level": 5, "_emitted": {"level"} if sent else set()}
+        outputs["w_hems"] = {"_write_value": 5}
+        return outputs
+
+    async def exercise() -> None:
+        manager = _manager()
+        hems = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[node("hems", "hems_surplus"), node("w_hems", "datapoint_write", {"datapoint_id": str(hems)})],
+            extra_edges=[_edge("hems", "w_hems", "level", "value")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        manager._event_bus.publish.reset_mock()
+        monkeypatch.setattr(GraphExecutor, "execute", sending)
+        await _tick(manager, clock, 1)
+        assert _texts(manager) == ["00:00:59"]
+        assert len(_published_to(manager, hems)) == (1 if sent else 0)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("telegram", [False, True])
+def test_an_event_keeps_its_place_before_an_initialization_of_the_same_object(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, telegram: bool, filtered: bool
+) -> None:
+    """The telegram of motion waits at another sheet while a save writes the opposite to motion.
+
+    An old "false" must not lower the start that the save raised; a "true" that
+    came before the save lowered it is a start. One that a read filter drops leaves nothing behind.
+    """
+    gate = _Gate()
+    monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+
+    async def exercise() -> None:
+        manager = _manager()
+        motion, enable = uuid.uuid4(), uuid.uuid4()
+        values: dict[uuid.UUID, object] = {motion: telegram, enable: True}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        first = FlowData.model_validate(
+            {
+                "nodes": [
+                    node("m", "datapoint_read", {"datapoint_id": str(motion)}),
+                    node("on", "const_value", {"value": "1", "data_type": "number"}),
+                    node("ping", "host_check", {"host": "192.0.2.1"}),
+                    node("or", "or"),
+                ],
+                "edges": [_edge("m", "or", "value", "in1"), _edge("on", "or", "value", "in2"), _edge("or", "ping", "out", "trigger")],
+            }
+        )
+        flow = _and_start(motion, enable)
+        if filtered:
+            next(n for n in flow.nodes if n.id == "motion").data.update({"throttle_value": 1, "throttle_unit": "h"})
+            manager._node_state["g"] = {"motion": {"last_ts": datetime.now(UTC)}}
+        manager._graphs = {"a": ("A", True, first), "g": ("G", True, flow)}
+        manager._resume_countdowns()
+        manager._countdown_values["g"][str(motion)] = not telegram
+        manager._countdowns["g"] = {"cd": CountdownState(prev_start=not telegram)}
+        event = DataValueEvent(datapoint_id=motion, value=telegram, quality="good", source_adapter="mqtt")
+        waiting = asyncio.create_task(manager._on_value_event(event))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        values[motion] = not telegram
+        await _initialized(manager, flow, "enable", True)  # of another object: the event keeps no place for that
+        assert not manager._countdown_open_runs.get("g")
+        for _ in range(2):
+            await _initialized(manager, flow, "motion", not telegram)
+        assert len(manager._countdown_open_runs["g"]) == 1
+        gate.release.set()
+        await waiting
+        assert not manager._countdown_open_runs and manager._countdown_values["g"][str(motion)] is not telegram
+        assert manager._countdown_active("g", "cd") is (telegram and not filtered)
+        await manager._execute_graph("g", "G", flow, _event("enable", True))
+        assert manager._countdown_active("g", "cd") is (telegram and not filtered)
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
 
 
 def test_a_dropped_countdown_does_not_hand_its_pulse_to_the_next_one(clock: _Clock) -> None:

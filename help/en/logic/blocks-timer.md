@@ -118,9 +118,9 @@ time inputs that are not connected count as 0. If a connected time input deliver
 because its object has none yet, the start is ignored.
 
 ::: tip Own logic sheet
-Like schedules and the Surplus Control, each output runs the whole logic sheet. Put the block on a
-sheet of its own so other Write Objects are not written again at every output (or enable *Only on
-change* on them) and statistics blocks do not count unchanged values several times.
+Each output evaluates the whole logic sheet, but writes only objects that depend on the countdown.
+With statistics blocks, better put the countdown on a sheet of its own, so they do not count unchanged
+values again at every output.
 :::
 
 - **Outputs:** **Hours**, **Minutes** and **Seconds** split the remaining time, **Text** shows it

@@ -410,6 +410,17 @@ class _CountdownRun:
         )
 
 
+@dataclass(eq=False)
+class _ComingEvent:
+    """An event that has yet to have its turn at a sheet."""
+
+    dp_id: str
+    arrived: float
+    # Its place among the runs of the sheet, once an initialization pass has
+    # written the same object: before that, though the event has its turn later.
+    order: int | None = None
+
+
 # An event run wakes a hems_surplus node early only when this much earlier
 # than its loop would anyway.
 _HEMS_WAKE_SLACK_S = 0.5
@@ -2138,8 +2149,8 @@ class LogicManager:
         # touch a countdown any more.
         self._runs_since = 0
         self._hysteresis_before: dict[str, dict[str, Any]] = {}  # the state in memory then
-        # Per sheet the objects with an event that has yet to reach it.
-        self._countdown_events_coming: dict[str, list[str]] = {}
+        # Per sheet the events that have yet to reach it.
+        self._countdown_events_coming: dict[str, list[_ComingEvent]] = {}
         # Per sheet with a countdown what it knows its objects to be; the registry
         # is ahead of that while an event is still coming.
         self._countdown_values: dict[str, dict[str, Any]] = {}
@@ -2845,7 +2856,7 @@ class LogicManager:
         if missing_is_low:
             views = self._countdown_views(graph_id, flow, {})
             shown = {node.id: countdown_engine.outputs(views.get(node.id), node.data, None) for node in flow.nodes if node.type == "countdown"}
-        coming = self._countdown_events_coming.get(graph_id, ()) if missing_is_low else ()
+        coming = {event.dp_id for event in self._countdown_events_coming.get(graph_id, ())} if missing_is_low else set()
         for node in flow.nodes:
             if node.id not in shown and (node.type in _INIT_EXCLUDED_NODE_TYPES or node.type == "edge_detect"):
                 unknown.add(node.id)
@@ -3632,6 +3643,11 @@ class LogicManager:
         known = self._countdown_values.setdefault(graph_id, {})
         same = known.get(dp_id, _NO_VALUE) == value
         fed = _downstream_closure(reads, flow.edges)
+        if any(node.type == "countdown" and node.id in fed for node in flow.nodes):
+            for event in self._countdown_events_coming.get(graph_id, ()):
+                if event.dp_id == dp_id and event.order is None:
+                    event.order = next(self._hems_run_ids)
+                    self._countdown_open_runs.setdefault(graph_id, {})[event.order] = _CountdownRun(event.arrived, flow, frozenset(reads))
         for node in flow.nodes:
             if node.type != "countdown" or node.id not in fed:
                 continue
@@ -3678,7 +3694,7 @@ class LogicManager:
             graph_id: flow for graph_id, (_name, _enabled, flow) in self._graphs.items() if any(node.type == "countdown" for node in flow.nodes)
         }
         for graph_id, flow in self._countdown_flows.items():
-            known, coming = self._countdown_values.get(graph_id, {}), self._countdown_events_coming.get(graph_id, ())
+            known, coming = self._countdown_values.get(graph_id, {}), {event.dp_id for event in self._countdown_events_coming.get(graph_id, ())}
             objects = {node.data.get("datapoint_id"): node for node in flow.nodes if node.type == "datapoint_read"}
             self._countdown_values[graph_id] = {dp_id: self._registry_value(node) for dp_id, node in objects.items() if dp_id not in coming} | {
                 dp_id: known[dp_id] for dp_id in objects.keys() & known.keys() if dp_id in coming
@@ -4354,27 +4370,34 @@ class LogicManager:
             return
         # The sheets take their turn one after another, and one may wait for an API call.
         dp_id = str(event.datapoint_id)
-        coming = set() if getattr(event, "initialization", False) is True else set(self._graphs)
-        for graph_id in coming:
-            self._countdown_events_coming.setdefault(graph_id, []).append(dp_id)
+        is_init_event = getattr(event, "initialization", False) is True
+        coming = {} if is_init_event else {graph_id: _ComingEvent(dp_id, _countdown_now()) for graph_id in self._graphs}
+        for graph_id, entry in coming.items():
+            self._countdown_events_coming.setdefault(graph_id, []).append(entry)
+        placed: list[tuple[str, int]] = []  # the run it was given a place for, open until it is done or did not come about
 
-        def arrived(graph_id: str) -> None:
-            if graph_id in coming:
-                coming.discard(graph_id)
-                self._countdown_events_coming[graph_id].remove(dp_id)
-                if not self._countdown_events_coming[graph_id]:
-                    del self._countdown_events_coming[graph_id]
-                if graph_id in self._countdown_values and self._target_accepts(dp_id, event.value):
-                    self._countdown_values[graph_id][dp_id] = event.value
+        def arrived(graph_id: str) -> int | None:
+            while placed:
+                self._close_countdown_run(*placed.pop())
+            if (entry := coming.pop(graph_id, None)) is None:
+                return None
+            self._countdown_events_coming[graph_id].remove(entry)
+            if not self._countdown_events_coming[graph_id]:
+                del self._countdown_events_coming[graph_id]
+            if entry.order is not None:
+                placed.append((graph_id, entry.order))
+            elif graph_id in self._countdown_values and self._target_accepts(dp_id, event.value):
+                self._countdown_values[graph_id][dp_id] = event.value
+            return entry.order
 
         try:
             await self._run_value_event(event, arrived)
         finally:
-            for graph_id in list(coming):
+            for graph_id in [*coming, ""]:  # the last one closes what is still open
                 arrived(graph_id)
 
-    async def _run_value_event(self, event: Any, arrived: Callable[[str], None]) -> None:
-        """Take *event* through the sheets; each has *arrived* when its turn comes."""
+    async def _run_value_event(self, event: Any, arrived: Callable[[str], int | None]) -> None:
+        """Take *event* through the sheets; each has *arrived* when its turn comes, which tells the place of its run."""
         dp_id = str(event.datapoint_id)
         now = datetime.now(UTC)
         logic_depth = int(getattr(event, "logic_depth", 0) or 0)
@@ -4390,7 +4413,7 @@ class LogicManager:
         for graph_id in list(self._graphs):
             if self._runs_since != runs_since:
                 return  # a sheet before this one waited while a restore replaced them all
-            arrived(graph_id)
+            order = arrived(graph_id)
             entry = self._graphs.get(graph_id)
             if entry is None:
                 continue
@@ -4493,7 +4516,8 @@ class LogicManager:
                 # depth guard above still bounds chains between sheets.
                 await self.initialize_graph(graph_id, logic_depth=logic_depth, seed_overrides={dp_id: event.value})
                 continue
-            await self._execute_graph(graph_id, name, flow, overrides, logic_depth=logic_depth)
+            place = {} if order is None else {"countdown_order": order}
+            await self._execute_graph(graph_id, name, flow, overrides, logic_depth=logic_depth, **place)
 
     async def _on_datapoint_renamed(self, event: Any) -> None:
         """Update datapoint_name in all logic nodes that reference the renamed DataPoint."""
@@ -5334,6 +5358,7 @@ class LogicManager:
         debug_input_capture: dict[str, dict[str, dict[str, Any]]] | None = None,
         *,
         obsolete_report: dict[str, Any] | None = None,
+        countdown_order: int | None = None,
     ) -> dict[str, Any]:
         """Run a sheet; {} when a save made the run obsolete (or it failed).
 
@@ -5347,11 +5372,14 @@ class LogicManager:
         # must not keep what it decided in it (a fired trigger would be locked
         # out without its pulse ever reaching the actuator).
         run_tag = next(self._hems_run_ids)  # an int: survives the deep copies of replay passes
+        # An event overtaken by an initialization pass keeps its place before that (_ComingEvent).
+        countdown_run = run_tag if countdown_order is None else countdown_order
         if obsolete_report is not None:
             obsolete_report["run_tag"] = run_tag
         if any(node.type == "countdown" for node in flow.nodes):
-            waiting = _CountdownRun(_countdown_now(), flow, frozenset(overrides))
-            self._countdown_open_runs.setdefault(graph_id, {})[run_tag] = waiting
+            open_runs = self._countdown_open_runs.setdefault(graph_id, {})
+            placed = open_runs.get(countdown_run)
+            open_runs[countdown_run] = _CountdownRun(placed.arrived if placed is not None else _countdown_now(), flow, frozenset(overrides))
         try:
             result = await self._execute_graph_impl(
                 graph_id,
@@ -5362,6 +5390,7 @@ class LogicManager:
                 debug_overrides,
                 debug_input_capture,
                 run_tag=run_tag,
+                countdown_run=countdown_run,
             )
         except _ObsoleteGraphExecution:
             if obsolete_report is not None:
@@ -5375,7 +5404,7 @@ class LogicManager:
             self._undo_hems_run(graph_id, flow, run_tag)
             raise
         finally:
-            self._close_countdown_run(graph_id, run_tag)
+            self._close_countdown_run(graph_id, countdown_run)
             self._hems_acted_runs.discard(run_tag)
             hyst = self._hysteresis.get(graph_id, {})
             for node in flow.nodes:
@@ -5498,6 +5527,7 @@ class LogicManager:
         debug_input_capture: dict[str, dict[str, dict[str, Any]]] | None = None,
         *,
         run_tag: int,
+        countdown_run: int,
     ) -> dict[str, Any]:
         execute_now = datetime.now(UTC)
         execution_started = perf_counter()
@@ -10051,16 +10081,24 @@ class LogicManager:
                     rests = {handle: rest for handle, rest in rests.items() if handle not in held}
                     fed_output = output | dict.fromkeys((f"_{handle}" for handle in held), None)
                     self._apply_countdown_inputs(
-                        graph_id, node, fed_output, logic_depth, partial(_countdown_event, node.id), run_tag, rests, by_hand, decided
+                        graph_id, node, fed_output, logic_depth, partial(_countdown_event, node.id), countdown_run, rests, by_hand, decided
                     )
                     self._note_countdown_writes(
                         graph_id, node.id, countdown_orders[node.id], output, own_run=node.id in overrides, sent_text=node.id in sent_idle_texts
                     )
-        self._close_countdown_run(graph_id, run_tag)
+        self._close_countdown_run(graph_id, countdown_run)
 
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,
         # then publish DataValueEvent so registry, ring-buffer, MQTT and WS all get notified.
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
+        # A run a countdown started for itself is no event for the rest of the
+        # sheet: it writes only what the countdown feeds, and what follows a
+        # block that has news of its own in this run.
+        not_fed: set[str] = set()
+        if overrides and all(values.get("_countdown_tick") for values in overrides.values()):
+            sending = {node_id for node_id in _hems_node_ids if outputs.get(node_id, {}).get("_emitted")}
+            fed = _downstream_closure(overrides.keys() | refreshed_ical_nodes | sending, _effective_edges)
+            not_fed = {node.id for node in flow.nodes if node.type == "datapoint_write"} - fed
         try:
             written = await self._apply_datapoint_write_outputs(
                 graph_id,
@@ -10070,6 +10108,7 @@ class LogicManager:
                 wired_inputs,
                 execute_now,
                 logic_depth,
+                skip_node_ids=not_fed,
                 skip_if=_stale_pulse_write if pulse_ids or _countdown_ids else None,
             )
         except BaseException:
