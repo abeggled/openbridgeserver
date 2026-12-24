@@ -2113,9 +2113,12 @@ class LogicManager:
         # the newest of them reported of each level (with its tag), and how many in a row failed before they acted.
         self._countdown_runs: dict[tuple[str, str], set[asyncio.Task]] = {}  # type: ignore[type-arg]
         self._countdown_reported: dict[tuple[str, str], dict[str, tuple[int, Any]]] = {}
-        # Per sheet with a countdown the last answer of each API Client, with
-        # the settings it was asked with: shown in the runs it does not act in.
-        self._countdown_api_results: dict[str, dict[str, tuple[dict[str, Any], dict[str, Any]]]] = {}
+        # Per sheet with a countdown the answer to the newest request of each API
+        # Client, with the settings it was asked with: shown in the runs it does
+        # not act in. First the place of that request among all requests.
+        self._countdown_api_results: dict[str, dict[str, tuple[int, dict[str, Any], dict[str, Any]]]] = {}
+        # Per sheet the place of the newest ping whose result each Host Check keeps.
+        self._host_check_orders: dict[str, dict[str, int]] = {}
         # Per (graph id, node id): the newest run its task started for it, by tag, and the view that
         # run got. The runs of other events show the same (_countdown_views).
         self._countdown_own_views: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
@@ -3822,6 +3825,7 @@ class LogicManager:
         self._countdown_flows.pop(graph_id, None)
         self._countdown_values.pop(graph_id, None)
         self._countdown_api_results.pop(graph_id, None)
+        self._host_check_orders.pop(graph_id, None)
         self._countdown_saved_offsets.pop(graph_id, None)
         self._countdown_saved_at.pop(graph_id, None)
         self._persisted_state_hashes.pop(graph_id, None)
@@ -5757,7 +5761,7 @@ class LogicManager:
                 executor.on_hems_sent = _reached_by_hems
                 results = self._countdown_api_results.get(graph_id, {})
                 executor.api_results = {
-                    node.id: results[node.id][1] for node in flow.nodes if node.id in results and results[node.id][0] == node.data
+                    node.id: results[node.id][2] for node in flow.nodes if node.id in results and results[node.id][1] == node.data
                 }
             if not ical_nodes or execution_ical_prepared:
                 return executor
@@ -7732,12 +7736,16 @@ class LogicManager:
                 return True
             try:
                 _mark_side_effect()
+                ping_order = next(self._hems_run_ids)
                 reachable, latency_ms = await _ping_host(host, count, timeout_s)
-                hyst_hc["hc_prev_trigger"] = True
-                hyst_hc["hc_last_reachable"] = reachable
-                hyst_hc["hc_last_latency_ms"] = latency_ms
-                hyst_hc["hc_config_sig"] = config_sig
-                hyst_hc["hc_runtime_token"] = _HOST_CHECK_RUNTIME_TOKEN
+                ping_orders = self._host_check_orders.setdefault(graph_id, {})
+                if ping_orders.get(node.id, 0) < ping_order:  # a newer ping may have been answered first
+                    ping_orders[node.id] = ping_order
+                    hyst_hc["hc_prev_trigger"] = True
+                    hyst_hc["hc_last_reachable"] = reachable
+                    hyst_hc["hc_last_latency_ms"] = latency_ms
+                    hyst_hc["hc_config_sig"] = config_sig
+                    hyst_hc["hc_runtime_token"] = _HOST_CHECK_RUNTIME_TOKEN
                 outputs[node.id]["reachable"] = reachable
                 outputs[node.id]["latency_ms"] = latency_ms
                 target_set.add(node.id)
@@ -8222,10 +8230,15 @@ class LogicManager:
 
         import json as _json
 
+        # The place of this run's request of each API Client among all requests
+        # (when it was sent, or refused: other runs wait for theirs meanwhile).
+        api_request_orders: dict[str, int] = {}
+
         async def _run_api_client_node(node: Any, target_set: set[str]) -> bool:
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
+            api_request_orders[node.id] = next(self._hems_run_ids)
             variable_resolver = _make_api_client_variable_resolver(
                 self._registry,
                 node.data.get("variables"),
@@ -8355,6 +8368,7 @@ class LogicManager:
                     for request_url in request_urls:
                         try:
                             _mark_side_effect()
+                            api_request_orders[node.id] = next(self._hems_run_ids)
                             resp, resp_body = await _send_api_client_request(client, method, request_url, **req_kwargs)
                             break
                         except httpx.RequestError as req_exc:
@@ -8703,6 +8717,7 @@ class LogicManager:
                 out = outputs.get(node.id, {})
                 if not GraphExecutor._to_bool(out.get("_trigger")):
                     continue
+                api_request_orders[node.id] = next(self._hems_run_ids)
                 variable_resolver = _make_api_client_variable_resolver(
                     self._registry,
                     node.data.get("variables"),
@@ -8846,6 +8861,7 @@ class LogicManager:
                         for request_url in request_urls:
                             try:
                                 _mark_side_effect()
+                                api_request_orders[node.id] = next(self._hems_run_ids)
                                 resp, resp_body = await _send_api_client_request(client, method, request_url, **req_kwargs)
                                 break
                             except httpx.RequestError as req_exc:
@@ -9951,10 +9967,12 @@ class LogicManager:
             return _trigger_follows_stale_pulse(write_id)
 
         if _countdown_ids:
+            api_results = self._countdown_api_results.setdefault(graph_id, {})
             for node in flow.nodes:
-                if node.id in triggered_api_clients:
-                    shown_result = {port: value for port, value in outputs[node.id].items() if not port.startswith("_")}
-                    self._countdown_api_results.setdefault(graph_id, {})[node.id] = (node.data, shown_result)
+                order = api_request_orders.get(node.id, 0)
+                if order > (api_results[node.id][0] if node.id in api_results else 0):  # else a newer request was answered first
+                    answer = {port: value for port, value in outputs[node.id].items() if not port.startswith("_")}
+                    api_results[node.id] = (order, node.data, answer)
 
         # ── Start/cancel value sequences ──────────────────────────────────
         wired_inputs: set[tuple[str, str]] = {(e.target, e.targetHandle or "in") for e in flow.edges}

@@ -5732,6 +5732,121 @@ def test_a_tick_computes_with_the_last_answer_of_a_block_it_does_not_feed(
     asyncio.run(exercise())
 
 
+def test_a_tick_keeps_the_answer_of_a_request_behind_other_requests(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """API Client -> Host Check -> API Client: AND(answer of the last one, countdown running) stays true at a tick."""
+    sent = _count_actions(monkeypatch)
+
+    async def exercise() -> None:
+        manager = _manager()
+        target = uuid.uuid4()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("on", "const_value", {"value": "true", "data_type": "boolean"}),
+                node("first", "api_client", _ACTIONS["api_client"]),
+                node("ping", "host_check", _ACTIONS["host_check"]),
+                node("last", "api_client", _ACTIONS["api_client"]),
+                node("and", "and"),
+                node("w_and", "datapoint_write", {"datapoint_id": str(target)}),
+            ],
+            extra_edges=[
+                _edge("on", "first", "value", "trigger"),
+                _edge("first", "ping", "success", "trigger"),
+                _edge("ping", "last", "reachable", "trigger"),
+                _edge("last", "and", "success", "in1"),
+                _edge("cd", "and", "running", "in2"),
+                _edge("and", "w_and", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        assert len(sent) == 3 and _published_to(manager, target)[-1][0] is True
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:59"
+        assert len(sent) == 3 and _published_to(manager, target)[-1][0] is True
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("newest", [True, False])
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize(("kind", "handle"), [("api_client", "success"), ("host_check", "reachable")])
+def test_a_tick_computes_with_the_answer_to_the_newest_request(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, kind: str, handle: str, overlap: bool, newest: bool
+) -> None:
+    """Of two overlapping requests the older one is answered last; also a failure of the newer one counts."""
+
+    async def exercise() -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        calls: list[bool] = []
+        client = httpx.AsyncClient
+
+        async def answer() -> bool:
+            calls.append(newest if calls else not newest)
+            result = calls[-1]
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+            return result
+
+        async def receive(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200 if await answer() else 503, json={})
+
+        async def resolve_targets(_resolve: object, url: str) -> tuple:
+            return [url], {}, {}
+
+        async def ping(*_args: object) -> tuple[bool, float]:
+            return await answer(), 1.0
+
+        monkeypatch.setattr("obs.logic.manager.httpx.AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(receive), **kwargs))
+        monkeypatch.setattr("obs.logic.manager._resolve_api_client_targets_in_worker", resolve_targets)
+        monkeypatch.setattr("obs.logic.manager._ping_host", ping)
+        manager = _manager()
+        source, target = uuid.uuid4(), uuid.uuid4()
+        values = {source: True}
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("x", "datapoint_read", {"datapoint_id": str(source)}),
+                node("ask", kind, _ACTIONS[kind]),
+                node("and", "and"),
+                node("w_and", "datapoint_write", {"datapoint_id": str(target)}),
+            ],
+            extra_edges=[
+                _edge("x", "ask", "value", "trigger"),
+                _edge("ask", "and", handle, "in1"),
+                _edge("cd", "and", "running", "in2"),
+                _edge("and", "w_and", "out", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        older = asyncio.create_task(send(manager, flow, "x", True))
+        await asyncio.wait_for(started.wait(), 2)
+        if not overlap:
+            release.set()
+            await older
+            await send(manager, flow, "x", False)  # a Host Check asks again only at a new edge
+        await send(manager, flow, "x", True)
+        assert calls == [not newest, newest]
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        await _tick(manager, clock, 1)
+        assert _published_to(manager, target)[-1][0] is newest
+        release.set()
+        await older
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:58" and len(calls) == 2
+        assert _published_to(manager, target)[-1][0] is newest
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("other", ["ical", "ical_refreshed", "hems", "hems_sent", "running"])
 def test_a_tick_leaves_a_change_to_its_event_also_where_another_block_joins(clock: _Clock, monkeypatch: pytest.MonkeyPatch, other: str) -> None:
     """OR(object, calendar / Surplus Control / countdown) -> filter: only news from the second input lets a tick take the object's change."""
