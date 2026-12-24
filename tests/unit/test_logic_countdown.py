@@ -685,7 +685,7 @@ def test_pause_freezes_the_shown_time_and_resumes_it(clock: _Clock) -> None:
         clock.now += 10
         await manager._execute_graph("g", "G", flow, _event("pause", True))
         await _settle(manager)
-        assert _texts(manager)[-1] == "00:00:50"
+        assert _texts(manager)[-1] == "00:00:50"  # also between two ticks
         assert ("g", "cd") not in manager._countdown_tasks  # nothing ticks while paused
         clock.now += 1000
         await manager._execute_graph("g", "G", flow, _event("pause", False))
@@ -1106,9 +1106,9 @@ def test_drop_idle_countdown_keeps_a_replaced_state() -> None:
 def test_views_skip_sheets_and_blocks_without_state(clock: _Clock) -> None:
     manager = _manager()
     flow = _flow()
-    assert manager._countdown_views("g", flow, {}) == {}
+    assert manager._countdown_views("g", flow, {}, 1) == {}
     manager._countdowns["g"] = {"other": CountdownState(prev_start=True)}
-    assert manager._countdown_views("g", flow, {}) == {}
+    assert manager._countdown_views("g", flow, {}, 1) == {}
 
 
 # ── Review findings on #1596 ─────────────────────────────────────────────
@@ -2299,7 +2299,7 @@ def test_an_older_run_drops_only_levels_a_newer_one_replaced(
         manager._countdown_views = lambda *_args: {"cd": clock_view}  # type: ignore[method-assign]
         manager._hysteresis["g"] = {"mid": {"value": False}} if through in ("change_filter", "edge_detect") else {}
         newer = {handle: None for handle in ("running", "text")}
-        manager._note_countdown_writes("g", "cd", 10**6, newer)
+        manager._note_countdown_writes("g", "cd", (10**6, 10**6), newer)
         await manager._execute_graph("g", "G", flow, _event("pause", False))
         assert bool(_published_to(manager, target)) is written
         await _stop_tasks(manager)
@@ -2338,11 +2338,11 @@ def test_a_write_under_way_when_a_newer_run_wrote_is_repeated(clock: _Clock, rem
 
 def test_a_failed_run_replaces_no_level() -> None:
     manager = _manager()
-    manager._note_countdown_writes("g", "cd", 2, {"__error__": "boom"})
+    manager._note_countdown_writes("g", "cd", (2, 2), {"__error__": "boom"})
     assert manager._countdown_written == {}
-    manager._note_countdown_writes("g", "cd", 2, {"running": True})
-    manager._note_countdown_writes("g", "cd", 1, {"running": False})
-    assert manager._countdown_stale_handles("g", "cd", 1, {"running": False}) == {"running"}
+    manager._note_countdown_writes("g", "cd", (2, 2), {"running": True})
+    manager._note_countdown_writes("g", "cd", (1, 1), {"running": False})
+    assert manager._countdown_stale_handles("g", "cd", (1, 1), {"running": False}) == {"running"}
 
 
 @pytest.mark.parametrize(("block", "handle"), [("change_filter", "changed"), ("edge_detect", "rising")])
@@ -2715,8 +2715,10 @@ def test_a_change_event_behind_an_outdated_level_is_kept(clock: _Clock, block: s
         manager._event_bus.publish.side_effect = publish
         await send(manager, flow, "start", True)  # its own run then shows 00:01:00 and hangs in "wait"
         await asyncio.wait_for(entered.wait(), 2)
-        clock.now += 30
-        await send(manager, flow, "pause", False)  # shows 00:00:30 meanwhile
+        await send(manager, flow, "stop", True)  # shows 00:00:00 meanwhile, in the run with "aborted"
+        async with asyncio.timeout(2):
+            while _texts(manager)[-1:] != ["00:00:00"] or manager._countdown_pending:
+                await asyncio.sleep(0)
         before = len(_published_to(manager, event_dp))
         release.set()
         await _settle(manager)
@@ -3311,7 +3313,7 @@ def test_a_stale_level_does_not_drop_an_event_of_this_run(clock: _Clock, joined:
         manager._graphs["g"] = ("G", True, flow)
         manager._countdown_views = lambda *_args: {"cd": {"remaining_s": 30, "total_s": 60, "running": True}}  # type: ignore[method-assign]
         manager._hysteresis["g"] = {"cf": {"value": 0}}
-        manager._note_countdown_writes("g", "cd", 10**6, {"running": None})
+        manager._note_countdown_writes("g", "cd", (10**6, 10**6), {"running": None})
         await manager._execute_graph("g", "G", flow, _event("other", 1))
         assert bool(_published_to(manager, target)) is (joined == "changed")
         # Its stale level may have arrived last: shown once more.
@@ -3464,7 +3466,7 @@ def test_a_stale_level_does_not_drop_the_answer_of_a_ping(clock: _Clock, monkeyp
         manager._countdown_views = lambda *_args: {"cd": {"remaining_s": 30, "total_s": 60, "running": True}}  # type: ignore[method-assign]
 
         async def ping(*_args: object) -> tuple[bool, float]:
-            manager._note_countdown_writes("g", "cd", 10**6, {"running": None})
+            manager._note_countdown_writes("g", "cd", (10**6, 10**6), {"running": None})
             return True, 1.0
 
         monkeypatch.setattr("obs.logic.manager._ping_host", ping)
@@ -3477,8 +3479,8 @@ def test_a_stale_level_does_not_drop_the_answer_of_a_ping(clock: _Clock, monkeyp
 
 def test_an_overtaken_own_run_does_not_replace_what_a_newer_one_reported() -> None:
     manager = _manager()
-    manager._note_countdown_writes("g", "cd", 2, {"running": False}, own_run=True)
-    manager._note_countdown_writes("g", "cd", 1, {"running": True}, own_run=True)
+    manager._note_countdown_writes("g", "cd", (2, 2), {"running": False}, own_run=True)
+    manager._note_countdown_writes("g", "cd", (1, 1), {"running": True}, own_run=True)
     assert manager._countdown_reported[("g", "cd")][1]["running"] is False
 
 
@@ -3497,7 +3499,7 @@ def test_unchanged_inputs_leave_the_task_alone_at_a_fraction_of_a_second(clock: 
     [
         (0.2, False, 40),  # slewed, not set
         (30, False, 10),
-        (-30, False, 60),  # at most the whole duration
+        (-30, False, 40),  # more than the whole duration: saved with a wrong clock, tells nothing
         (30, True, 50),  # an input changed the target since: not from the saved instant any more
     ],
 )
@@ -3520,7 +3522,7 @@ def test_a_countdown_restored_before_the_clock_was_set_is_corrected(
         assert engine.remaining(state, clock.now) == left
         offset += 500  # only once: from here on it runs on its own
         await _tick(manager, clock, 0)
-        if step != 0.2:
+        if step == 30:
             assert engine.remaining(state, clock.now) == left
         await _stop_tasks(manager)
 
@@ -3729,9 +3731,14 @@ def test_a_second_restart_before_the_clock_is_set_keeps_the_saved_target(clock: 
     manager._adopt_persisted_countdowns()
     state = manager._countdowns["g"]["cd"]
     assert engine.remaining(state, clock.now) == 3600
-    assert manager._countdown_states_to_persist("g", None)["cd"]["cd_target"] == saved["cd_target"]
+    second = _manager()
+    _restored(second, {}, manager._countdown_states_to_persist("g", None)["cd"])
+    offset = 0.0  # set while the server was down
+    second._adopt_persisted_countdowns()
+    assert engine.remaining(second._countdowns["g"]["cd"], clock.now) == 1800
     state.target = clock.now + 100  # an input changed it: from now on its own target counts
-    assert manager._countdown_states_to_persist("g", None)["cd"]["cd_target"] == state.target + offset
+    row = manager._countdown_states_to_persist("g", None)["cd"]
+    assert row["cd_target"] == state.target + offset and "cd_saved_target" not in row
 
 
 def test_importing_a_sheet_shows_its_running_countdown_idle(clock: _Clock) -> None:
@@ -3778,7 +3785,8 @@ def test_only_an_event_at_the_idle_text_makes_the_text_news(
         )
         manager._graphs["g"] = ("G", True, flow)
         if active:
-            manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 30)}
+            state = manager._countdowns.setdefault("g", {})["cd"] = CountdownState(total_s=60, target=clock.now + 30)
+            manager._countdown_own_views[("g", "cd")] = (1, engine.view(state, clock.now))
         manager._ensure_countdown_task = MagicMock()  # type: ignore[method-assign]
         await manager._execute_graph("g", "G", flow, _event(source, "ready" if source == "label" else True))
         assert service.record.await_count == sent
@@ -3789,3 +3797,185 @@ def test_only_an_event_at_the_idle_text_makes_the_text_news(
 @pytest.mark.parametrize(("source", "feeds"), [("secs", False), ("start", True), ("stop", True), ("pause", True)])
 def test_only_a_run_with_a_start_stop_or_pause_is_waited_for(source: str, feeds: bool) -> None:
     assert _CountdownRun(0.0, _flow(), frozenset({source})).may_feed("cd") is feeds
+
+
+def test_a_target_saved_by_a_fast_clock_does_not_start_the_time_over_at_each_restart(clock: _Clock) -> None:
+    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 86400))
+    for left in (3600, 600):  # the clock was set while the server was down; then 50 minutes pass
+        manager = _manager()
+        _restored(manager, {}, saved)
+        manager._adopt_persisted_countdowns()
+        state = manager._countdowns["g"]["cd"]
+        assert engine.remaining(state, clock.now) == left
+        saved = manager._countdown_states_to_persist("g", None)["cd"]
+        clock.now += 3000
+
+
+def test_a_start_whose_run_a_save_overtakes_still_counts(clock: _Clock) -> None:
+    """Only Seconds is connected; the save has unloaded the sheet when the run applies its inputs."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        _open_runs(manager, flow, 1)
+        manager._graphs.pop("g")
+        _run_inputs(manager, flow, 1, {"_start": True, "_seconds": 60})
+        assert manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_another_event_between_two_ticks_takes_no_edge_from_the_countdown(clock: _Clock, monkeypatch: pytest.MonkeyPatch, foreign: bool) -> None:
+    service = SimpleNamespace(record=AsyncMock())
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            {"output_interval_s": 60},
+            seconds=600,
+            extra_nodes=[
+                node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("not_yet", "compare", {"operator": "<", "operand": "300"}),
+                node("edge", "edge_detect"),
+                node("ma", "message_archive", {"archive_id": "A", "message": "soon"}),
+            ],
+            extra_edges=[
+                _edge("cd", "not_yet", "remaining_s", "in1"),
+                _edge("not_yet", "edge", "out", "in"),
+                _edge("edge", "ma", "rising", "trigger"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        await _tick(manager, clock, 300)  # 300 s left
+        assert service.record.await_count == 0
+        clock.now += 20
+        if foreign:
+            await manager._execute_graph("g", "G", flow, _event("other", 1))
+            assert _texts(manager)[-1] == "00:05:00"  # as the last tick left it
+        await _tick(manager, clock, 40)
+        assert service.record.await_count == 1
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_another_event_at_a_tick_does_not_take_its_place(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = SimpleNamespace(record=AsyncMock())
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            {"output_interval_s": 10},
+            seconds=60,
+            extra_nodes=[node("ma", "message_archive", {"archive_id": "A"})],
+            extra_edges=[_edge("cd", "ma", "text", "message")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        clock.now += 10
+        await manager._execute_graph("g", "G", flow, _event("pause", False))
+        await _tick(manager, clock, 0)
+        assert [call.kwargs["message"] for call in service.record.await_args_list] == ["00:01:00", "00:00:50"]
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_an_event_right_after_the_start_still_shows_the_countdown_idle(clock: _Clock) -> None:
+    manager = _manager()
+    flow = _flow()
+    manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 60)}
+    assert manager._countdown_views("g", flow, _event("pause", False), 5) == {}
+    assert manager._countdown_orders("g", flow, 5) == {"cd": (0, 5)}
+    own = manager._countdown_views("g", flow, {"cd": {"_countdown_tick": True, "_finished": True}}, 6)
+    assert own == {"cd": {"remaining_s": 60, "total_s": 60, "running": True, "finished": True, "aborted": False}}
+    clock.now += 7
+    assert manager._countdown_views("g", flow, {}, 7) == {"cd": {"remaining_s": 60, "total_s": 60, "running": True}}  # no pulse either
+    assert manager._countdown_orders("g", flow, 7) == {"cd": (6, 7)}
+
+
+@pytest.mark.parametrize("through", ["disabled", "imported"])
+@pytest.mark.parametrize("writing", [False, True])
+def test_a_run_from_before_its_countdown_was_dropped_shows_nothing_of_it(clock: _Clock, through: str, writing: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        row = {"id": "g", "name": "G", "enabled": True, "flow_data": flow.model_dump_json(), "node_state": "{}"}
+        manager._db.fetchall.return_value = [row]
+        await manager.reload()
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        gate = _Gate()
+        apply_writes = manager._apply_datapoint_write_outputs
+        late = True
+
+        async def writes(*args: object, **kwargs: object) -> object:
+            nonlocal late
+            if late and not kwargs.get("initialization"):
+                late = False
+                if not writing:
+                    await gate()
+            return await apply_writes(*args, **kwargs)
+
+        async def publish(event: DataValueEvent) -> None:
+            if writing and event.datapoint_id == TEXT_DP and event.value == "00:00:59":
+                await gate()
+
+        manager._apply_datapoint_write_outputs = writes  # type: ignore[method-assign]
+        manager._event_bus.publish.side_effect = publish
+        await _tick(manager, clock, 1)
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        if through == "disabled":
+            row["enabled"] = False
+            await manager.reinitialize_graph("g")
+            row["enabled"] = True
+            await manager.reinitialize_graph("g")
+        else:
+            manager.invalidate_cache("g")
+            await manager.reset_node_state("g")
+            await manager.reload()
+        assert _texts(manager)[-1] == "00:00:00"
+        gate.release.set()
+        await _settle(manager)
+        assert _texts(manager)[-1] == "00:00:00"
+        assert _texts(manager)[2:] == (["00:00:59", "00:00:00", "00:00:00"] if writing else ["00:00:00"])
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("closed", ["retain", "default_value"])
+def test_a_closed_gate_before_the_idle_text_keeps_it_from_being_news(clock: _Clock, monkeypatch: pytest.MonkeyPatch, closed: str) -> None:
+    service = SimpleNamespace(record=AsyncMock())
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            extra_nodes=[
+                node("label", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("off", "const_value", {"value": "false", "data_type": "bool"}),
+                node("gate", "gate", {"closed_behavior": closed, "default_value": "idle"}),
+                node("ma", "message_archive", {"archive_id": "A"}),
+            ],
+            extra_edges=[
+                _edge("label", "gate", "value", "in"),
+                _edge("label", "cd", "value", "minutes"),
+                _edge("off", "gate", "value", "enable"),
+                _edge("gate", "cd", "out", "default_text"),
+                _edge("cd", "ma", "text", "message"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("label", 5))
+        assert service.record.await_count == 0
+
+    asyncio.run(exercise())

@@ -435,6 +435,12 @@ def _finite_or_none(raw: Any) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def saved_instant(saved: dict[str, Any], key: str, wall_offset: float) -> float | None:
+    """A wall-clock instant of the saved state on the clock the countdowns run on; None if unusable."""
+    value = _finite_or_none(saved.get(key))
+    return None if value is None else value - wall_offset
+
+
 def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> CountdownState:
     """Rebuild a state from :func:`to_persisted`; unusable fields count as idle."""
     try:
@@ -442,10 +448,9 @@ def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> Countdown
     except (TypeError, ValueError, OverflowError):
         total = 0
     owed = saved.get("cd_pulses")
-    target = _finite_or_none(saved.get("cd_target"))
     state = CountdownState(
         total_s=max(0, min(total, MAX_DURATION_S)),
-        target=None if target is None else target - wall_offset,
+        target=saved_instant(saved, "cd_target", wall_offset),
         paused_left=_finite_or_none(saved.get("cd_paused_left")),
         prev_start=saved.get("cd_prev_start") is True,
         prev_stop=saved.get("cd_prev_stop") is True,
