@@ -37,6 +37,9 @@ expressions [crontab.guru](https://crontab.guru) explains the same meaning.
 
 The schedule is evaluated in the configured application timezone (**Settings → General**), not
 UTC — a "Daily at 07:00" trigger fires at 7am local time and follows daylight-saving transitions.
+A slot in the hour skipped when clocks go forward fires once right after it. A slot in the hour
+that occurs twice when clocks go back fires in both passes; the preview of the next runs then adds
+the UTC offset, e.g. `02:30:00 (UTC+02:00)` and `02:30:00 (UTC+01:00)`.
 
 A Trigger whose expression is invalid or never matches again (e.g. `0 0 31 2 *`, the 31st of
 February) is not scheduled; the log names the sheet, the block and the expression.

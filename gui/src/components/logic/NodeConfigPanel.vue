@@ -279,7 +279,7 @@
           <div v-else-if="cronCheck && cronCheck.valid" class="text-xs text-slate-500 mt-1" data-testid="cron-next-runs">
             {{ $t('logic.nodeConfig.cron.nextRuns') }}
             <ul class="font-mono mt-0.5">
-              <li v-for="run in cronCheck.next_runs" :key="run">{{ cronRunText(run) }}</li>
+              <li v-for="run in cronCheck.next_runs" :key="run">{{ cronRunText(run, cronCheck.next_runs) }}</li>
             </ul>
           </div>
         </div>
@@ -1862,9 +1862,13 @@ const cronErrorText = computed(() => {
   return te(key) ? t(key, { field, token: error.token ?? '' }) : error.message
 })
 
-function cronRunText(run) {
+function cronRunText(run, runs) {
   // The backend sends the run in the system timezone: show its wall clock.
-  return run.slice(0, 19).replace('T', ' ')
+  const wallClock = run.slice(0, 19)
+  const text = wallClock.replace('T', ' ')
+  // When clocks go back, one wall clock time occurs twice: the UTC offset tells them apart.
+  const repeated = runs.some(other => other !== run && other.slice(0, 19) === wallClock)
+  return repeated ? `${text} (UTC${run.slice(19)})` : text
 }
 
 function onCronFieldChange() {

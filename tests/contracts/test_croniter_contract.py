@@ -22,6 +22,7 @@ from croniter import croniter as Croniter
 from obs.logic.cron_dialect import croniter_expression
 
 _ZURICH = ZoneInfo("Europe/Zurich")
+_CHATHAM = ZoneInfo("Pacific/Chatham")  # UTC+13:45 / +12:45: the repeated span starts at 02:45
 
 
 def _next(expr: str, start: datetime, count: int = 1) -> list[datetime]:
@@ -115,3 +116,37 @@ class TestCroniterDstEuropeZurich:
         # Compared as timestamps: PEP 495 never lets an ambiguous time equal one of another zone.
         assert first.timestamp() == datetime(2027, 10, 31, 1, 0, tzinfo=UTC).timestamp()  # 02:00 CET, second pass
         assert second.timestamp() == datetime(2027, 10, 31, 2, 0, tzinfo=UTC).timestamp()  # 03:00 CET
+
+
+class TestCroniterDstPacificChatham:
+    """A repeated span that starts within an hour: in Chatham 02:45-03:44 occurs twice (#1599).
+
+    Decision in #1599: OBS follows the rule above, a slot in the repeated span fires
+    in both offsets, also its first slot 02:45. croniter 6.2 and 7 skip the second
+    02:45 (but repeat 03:00-03:30), croniter 8 fires it. Strict on purpose: under
+    croniter 8 the test passes and so fails as XPASS until the upgrade (#1552)
+    removes the marker.
+    """
+
+    @pytest.mark.xfail(reason="croniter < 8 skips the second 02:45 in Chatham; remove with #1552", strict=True)
+    def test_first_slot_of_the_repeated_span_fires_in_both_offsets(self):
+        start = datetime(2026, 4, 5, 2, 20, tzinfo=_CHATHAM)
+        fires = [dt.isoformat() for dt in _next("*/15 2 * * *", start, 4)]
+        assert fires == [
+            "2026-04-05T02:30:00+13:45",
+            "2026-04-05T02:45:00+13:45",
+            "2026-04-05T02:45:00+12:45",
+            "2026-04-06T02:00:00+12:45",
+        ]
+
+    def test_later_slots_of_the_repeated_span_fire_in_both_offsets(self):
+        start = datetime(2026, 4, 5, 2, 50, tzinfo=_CHATHAM)
+        fires = [dt.isoformat() for dt in _next("*/15 3 * * *", start, 6)]
+        assert fires == [
+            "2026-04-05T03:00:00+13:45",
+            "2026-04-05T03:15:00+13:45",
+            "2026-04-05T03:30:00+13:45",
+            "2026-04-05T03:00:00+12:45",
+            "2026-04-05T03:15:00+12:45",
+            "2026-04-05T03:30:00+12:45",
+        ]

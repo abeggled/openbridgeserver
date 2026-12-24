@@ -38,7 +38,11 @@ Nicht unterstützt sind `L`, `W`, `#`, `?`, ein Jahresfeld und Kürzel wie `@dai
 
 Der Zeitplan wird in der eingestellten Anwendungs-Zeitzone ausgewertet (**Einstellungen →
 Allgemein**), nicht in UTC — ein Trigger „Täglich um 07:00" löst also um 07:00 Ortszeit aus und
-folgt automatisch der Zeitumstellung (Sommer-/Winterzeit).
+folgt automatisch der Zeitumstellung (Sommer-/Winterzeit). Ein Termin in der Stunde, die bei der
+Umstellung auf Sommerzeit ausfällt, löst einmal direkt danach aus. Ein Termin in der Stunde, die bei
+der Umstellung auf Winterzeit doppelt vorkommt, löst in beiden Durchgängen aus; die Vorschau der
+nächsten Ausführungen zeigt dann den UTC-Offset dazu, z. B. `02:30:00 (UTC+02:00)` und
+`02:30:00 (UTC+01:00)`.
 
 Ein Trigger, dessen Ausdruck ungültig ist oder nie mehr zutrifft (z. B. `0 0 31 2 *`, der 31.
 Februar), wird nicht eingeplant; das Log nennt Logikblatt, Block und Ausdruck.

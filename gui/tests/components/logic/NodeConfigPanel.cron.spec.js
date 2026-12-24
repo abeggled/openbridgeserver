@@ -264,6 +264,14 @@ describe('NodeConfigPanel timer_cron — live check', () => {
     w.unmount()
   })
 
+  it('tells both occurrences of a repeated wall clock time apart by their UTC offset', async () => {
+    const runs = ['2027-10-31T02:30:00+02:00', '2027-10-31T02:30:00+01:00', '2027-11-01T02:30:00+01:00']
+    const w = await mountChecked('30 2 * * *', { valid: true, error: null, next_runs: runs })
+    const rows = w.findAll('[data-testid="cron-next-runs"] li').map(li => li.text())
+    expect(rows).toEqual(['2027-10-31 02:30:00 (UTC+02:00)', '2027-10-31 02:30:00 (UTC+01:00)', '2027-11-01 02:30:00'])
+    w.unmount()
+  })
+
   it('names the field of an invalid expression', async () => {
     const w = await mountChecked('0 0 32 * *', { valid: false, error: { code: 'outOfRange', message: 'x', field: 'day', token: '32' }, next_runs: [] })
     expect(w.find('[data-testid="cron-error"]').text()).toBe('Tag: „32“ liegt außerhalb des erlaubten Bereichs.')
