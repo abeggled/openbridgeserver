@@ -17,7 +17,7 @@ from obs.core.event_bus import DataValueEvent
 from obs.logic import countdown as engine
 from obs.logic.countdown import CountdownState
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import LogicManager, _countdown_now, _CountdownRun, _event_decides_level
+from obs.logic.manager import _PERSIST_STATE_VERSION, _PERSIST_STATE_VERSION_KEY, LogicManager, _countdown_now, _CountdownRun, _event_decides_level
 from obs.logic.models import FlowData
 from obs.logic.validation import validate_timer_durations
 from tests.unit.conftest import node
@@ -3397,10 +3397,10 @@ def test_a_sheet_enabled_again_shows_its_dropped_countdown_idle(clock: _Clock) -
             await restarted._show_idle_countdowns()
             assert _texts(restarted) == (["00:00:00"] if enabled else [])
         # A sheet deleted while disabled, or without the block since, has nothing to show.
-        restarted._countdowns_unshown = {"gone", "g"}
+        restarted._dismiss_countdowns({("gone", "cd"), ("g", "cd")})
         restarted._graphs["g"] = ("G", True, FlowData.model_validate({"nodes": [], "edges": []}))
         restarted._resume_countdowns()
-        assert not restarted._countdowns_unshown and not restarted._countdowns_to_show_idle
+        assert not restarted._countdowns_to_show_idle
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
@@ -3977,5 +3977,204 @@ def test_a_closed_gate_before_the_idle_text_keeps_it_from_being_news(clock: _Clo
         manager._graphs["g"] = ("G", True, flow)
         await manager._execute_graph("g", "G", flow, _event("label", 5))
         assert service.record.await_count == 0
+
+    asyncio.run(exercise())
+
+
+def test_a_clock_saved_a_little_fast_never_lengthens_the_countdown(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Saved with 3000 s left by a clock 2100 s ahead, which was set while the server was down."""
+    offset = 0.0
+    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 5100))
+    for left in (3600, 1800):
+        manager = _manager()
+        _restored(manager, {}, saved)
+        manager._adopt_persisted_countdowns()
+        state = manager._countdowns["g"]["cd"]
+        assert engine.remaining(state, clock.now) == left
+        saved = manager._countdown_states_to_persist("g", None)["cd"]
+        clock.now += 1800
+    clock.now -= 1800
+    offset = 2.0  # an ordinary step of the clock
+    manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
+    assert engine.remaining(state, clock.now) == 1800
+
+
+def test_a_first_target_that_passed_ends_a_countdown_restored_twice(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    offset = -600.0  # ten minutes behind, set during the second downtime
+    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
+    first = _manager()
+    _restored(first, {}, engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 300)))
+    first._adopt_persisted_countdowns()
+    assert engine.remaining(first._countdowns["g"]["cd"], clock.now) == 900
+    second = _manager()
+    _restored(second, {}, first._countdown_states_to_persist("g", None)["cd"])
+    offset, clock.now = 0.0, clock.now + 200
+    second._adopt_persisted_countdowns()
+    assert engine.remaining(second._countdowns["g"]["cd"], clock.now) == 100
+
+
+def _rows(manager: LogicManager, *rows: dict) -> None:
+    manager._db.fetchall.side_effect = lambda sql, *_args: list(rows) if "logic_graphs" in sql else []
+
+
+def _row(flow: FlowData, *, enabled: bool = True, state: dict | None = None) -> dict:
+    node_state = json.dumps({_PERSIST_STATE_VERSION_KEY: _PERSIST_STATE_VERSION, "state": state}) if state else "{}"
+    return {"id": "g", "name": "G", "enabled": enabled, "flow_data": flow.model_dump_json(), "node_state": node_state}
+
+
+@pytest.mark.parametrize("between", ["removed", "removed_and_back"])
+def test_a_removed_block_is_shown_idle_when_it_is_back(clock: _Clock, monkeypatch: pytest.MonkeyPatch, between: str) -> None:
+    """A run still in flight at the removal neither writes its level nor counts as newer than what follows."""
+    gate = _Gate()
+
+    async def record(*_args: object, **_kwargs: object) -> None:
+        await gate()
+
+    service = SimpleNamespace(record=record)
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[node("label", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}), node("ma", "message_archive", {"archive_id": "A"})],
+            extra_edges=[_edge("label", "cd", "value", "default_text"), _edge("cd", "ma", "text", "message")],
+        )
+        without = FlowData(nodes=[n for n in flow.nodes if n.id != "cd"], edges=[e for e in flow.edges if "cd" not in (e.source, e.target)])
+        _rows(manager, _row(flow))
+        await manager.reload()
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        _rows(manager, _row(without))
+        await manager.reinitialize_graph("g")
+        if between == "removed":
+            gate.release.set()
+            await _settle(manager)
+        _rows(manager, _row(flow))
+        await manager.reinitialize_graph("g")
+        gate.release.set()
+        await _settle(manager)
+        assert "00:01:00" not in _texts(manager)
+        for text in ("A", "B"):
+            await manager._execute_graph("g", "G", flow, _event("label", text))
+            assert _texts(manager)[-1] == text
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_an_own_run_a_save_makes_obsolete_has_shown_nothing(clock: _Clock, worker: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        script = [node("py", "python_script", {"script": "result = 1"})] if worker else []
+        flow = _flow({"output_interval_s": 60}, seconds=600, extra_nodes=script)
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        async with asyncio.timeout(5):
+            while manager._countdown_runs or not manager._countdown_own_views:
+                await asyncio.sleep(0.01)
+        clock.now += 60
+        generations = manager._ical_cache_generations
+
+        class Saved(dict):
+            """A save lands between the start of the run and its first pass."""
+
+            def get(self, key: str, default: object = None) -> object:
+                return object()
+
+        manager._ical_cache_generations = Saved(generations)
+        report: dict = {}
+        tick = {"cd": {"_countdown_tick": True, "_finished": False, "_aborted": False}}
+        assert await manager._execute_graph("g", "G", flow, tick, obsolete_report=report) == {}
+        assert report["obsolete"]
+        manager._ical_cache_generations = generations
+        assert manager._countdown_views("g", flow, {}, 10**6)["cd"]["remaining_s"] == 600
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_an_idle_text_already_sent_is_not_sent_again_by_the_next_own_run(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    service = SimpleNamespace(record=AsyncMock())
+    monkeypatch.setattr("obs.message_archive.get_message_archive_service", lambda: service)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=0,
+            extra_nodes=[node("label", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}), node("ma", "message_archive", {"archive_id": "A"})],
+            extra_edges=[_edge("label", "cd", "value", "default_text"), _edge("cd", "ma", "text", "message")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("label", "B"))
+        label = next(n for n in flow.nodes if n.id == "label")
+        wanted = uuid.UUID(label.data["datapoint_id"])
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value="B", quality="good", ts=None) if dp == wanted else None
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert len(_published_to(manager, FINISHED_DP)) == 1
+        assert [call.kwargs["message"] for call in service.record.await_args_list] == ["B"]
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_restored_backup_resumes_its_countdown_on_the_same_manager(clock: _Clock, deleted: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60, extra_nodes=[node("hyst", "hysteresis")])
+        backup = _row(flow, state={"cd": engine.to_persisted(CountdownState(total_s=600, target=clock.now + 500)), "hyst": False})
+        _rows(manager, _row(flow))
+        await manager.start()
+        if deleted:
+            _rows(manager)
+            await manager.reload()
+            assert not manager._countdowns_adopted
+        else:
+            manager._hysteresis["g"] = {"hyst": True}
+        await manager.stop()
+        _rows(manager, backup)
+        await manager.start()
+        await _settle(manager)
+        assert engine.remaining(manager._countdowns["g"]["cd"], clock.now) == 500
+        assert _texts(manager)[-1] == "00:08:20"
+        assert manager._hysteresis["g"]["hyst"] is not deleted  # other blocks as before
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("through", ["disabled", "imported", "removed"])
+def test_a_start_that_stayed_true_does_not_start_a_block_that_is_back(clock: _Clock, through: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60, extra_nodes=[node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})])
+        start = uuid.UUID(next(n for n in flow.nodes if n.id == "start").data["datapoint_id"])
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=True, quality="good", ts=None) if dp == start else None
+        _rows(manager, _row(flow))
+        await manager.reload()
+        await manager._execute_graph("g", "G", flow, _event("start", True))
+        await _settle(manager)
+        assert manager._countdown_active("g", "cd")
+        if through == "imported":
+            manager.invalidate_cache("g")
+            await manager.reset_node_state("g")
+            await manager.reload()
+        else:
+            without = FlowData(nodes=[n for n in flow.nodes if n.id != "cd"], edges=[e for e in flow.edges if "cd" not in (e.source, e.target)])
+            _rows(manager, _row(flow, enabled=False) if through == "disabled" else _row(without))
+            await manager.reinitialize_graph("g")
+            _rows(manager, _row(flow))
+            await manager.reinitialize_graph("g")
+        assert _texts(manager)[-1] == "00:00:00"
+        await manager._execute_graph("g", "G", flow, _event("other", 21.5))
+        await _settle(manager)
+        assert not manager._countdown_active("g", "cd")
+        await manager._execute_graph("g", "G", flow, _event("start", True))  # pressed again
+        assert manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
 
     asyncio.run(exercise())

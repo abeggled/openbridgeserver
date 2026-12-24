@@ -138,7 +138,9 @@ because its object has none yet, the start is ignored.
   countdown has ended meanwhile, **Finished** fires once afterwards. **Cancel** discards it. With
   **Keep state across restarts** off its state is not saved. In both cases the block outputs its idle
   state once after the restart.
-- **Disabling or deleting** the sheet discards the countdown without firing **Aborted**.
+- **Disabling or deleting** the sheet discards the countdown without firing **Aborted**. When the
+  sheet is enabled again, the block outputs its idle state once; a start that is still true does not
+  start it.
 
 ## Operating Hours {#logic-block-operating-hours}
 

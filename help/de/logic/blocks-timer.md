@@ -152,7 +152,8 @@ Zeiteingang keinen Wert, z. B. weil sein Objekt noch keinen hat, wird der Start 
   verwirft ihn. Ist **Zustand über Neustart erhalten** aus, wird sein Zustand nicht gespeichert. In
   beiden Fällen gibt der Block nach dem Neustart einmal den Ruhezustand aus.
 - **Deaktivieren oder Löschen** des Logikblatts verwirft den Countdown, ohne **Abgebrochen**
-  auszulösen.
+  auszulösen. Nach dem erneuten Aktivieren gibt der Block einmal den Ruhezustand aus; ein Start, der
+  noch wahr ist, startet ihn nicht.
 
 ## Betriebsstunden {#logic-block-operating-hours}
 
