@@ -97,12 +97,13 @@ neu gemeldet. Eine Wiederholung, die während eines Neustarts fällig wurde, fol
 Nach dem Start gleicht der Baustein einen offenen Alarm einmal mit dem Eingang **Alarm** ab:
 Meldet das Objekt inzwischen falsch, endet ein Alarm mit *Alarm erlischt von selbst* oder ein
 bereits quittierter Alarm, statt wiederholt zu werden. Das gilt nur, wenn **Alarm** aus Objekten
-oder festen Werten stammt; der Ruhewert eines **Triggers** zwischen zwei Impulsen ist keine
+oder festen Werten stammt und jedes dieser Objekte schon einen Wert hat — ein Vergleich mit einem
+Sensor, der nach dem Neustart noch nichts gemeldet hat, ist keine Entwarnung; der Ruhewert eines **Triggers** zwischen zwei Impulsen ist keine
 Entwarnung, ebenso wenig der des Ausgangs **Geändert** von **Objekt lesen** zwischen zwei
 Telegrammen. Eine Wiederholung, die gerade versendet wird, geht auch beim Speichern des
-Logikblatts noch hinaus. Bei einer Wiederholung und beim Abgleich nach dem Start schreiben nur
-die **Objekt schreiben**-Bausteine, die vom Baustein aus erreicht werden; die übrigen Zweige des
-Logikblatts schreiben dabei nichts.
+Logikblatts noch hinaus. Bei einer Wiederholung und beim Abgleich nach dem Start wirken nur die
+Bausteine, die vom Baustein aus erreicht werden: Die übrigen Zweige des Logikblatts schreiben
+dabei nichts und starten keine Wertesequenz und keinen Verzögerungs- oder Impuls-Timer.
 
 Steht der Alarm beim Speichern des Logikblatts oder beim Start schon an, meldet der Baustein
 ihn erst beim nächsten Telegramm des Objekts. Ein gespeicherter Wert allein löst keine

@@ -754,6 +754,59 @@ async def test_a_repetition_writes_only_the_alarm_branch():
     assert _written(sheet, unrelated) == []
 
 
+def _compared_flow() -> FlowData:
+    """Alarm when the sensor (ALARM_DP) is above 10: the comparison yields false without a sensor value."""
+    flow = _flow(
+        [node("limit", "const_value", {"value": "10", "data_type": "number"}), node("cmp", "compare", {"operator": ">"})],
+        [edge("ra", "cmp", "value", "in1"), edge("limit", "cmp", "value", "in2"), edge("cmp", "aa", "out", "alarm")],
+        clear_mode="auto",
+        end_message="Ende",
+    )
+    flow.edges[:] = [e for e in flow.edges if not (e.source == "ra" and e.target == "aa")]
+    return flow
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sensor", "active", "sent"), [(None, True, []), (5, False, ["Ende"])], ids=["no-value-yet", "below-limit"])
+async def test_restart_clears_only_on_a_known_false_behind_a_comparison(sensor, active, sent):
+    before = Sheet({ALARM_DP: 0, ACK_DP: False}, _compared_flow())
+    await before.event(ALARM_DP, 20)
+    assert before.sent == ["Leckage Keller"]
+    after = _restarted(before, {ACK_DP: False} if sensor is None else {ALARM_DP: sensor, ACK_DP: False})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await _loop(after.manager, 1)
+    assert (after.state["active"], after.sent) == (active, sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["value_sequence", "timer_pulse", "timer_delay"])
+async def test_the_restart_comparison_starts_nothing_in_another_branch(kind):
+    target = str(uuid.uuid4())
+    const = node("const", "const_value", {"value": "true", "data_type": "boolean"})
+    if kind == "value_sequence":
+        nodes = [const, node("x", kind, {"steps": [{"datapoint_id": target, "value": 1}]})]
+        edges = [edge("const", "x", "value", "trigger")]
+    else:
+        nodes = [const, node("x", kind, {"duration_s": 0, "delay_s": 0}), node("w", "datapoint_write", {"datapoint_id": target})]
+        edges = [edge("const", "x", "value", "trigger"), edge("x", "w", "out" if kind == "timer_pulse" else "trigger", "value")]
+    before = Sheet({ALARM_DP: False, ACK_DP: False}, _flow(nodes, edges, clear_mode="auto"))
+    await before.event(ALARM_DP, True)
+    await before.event(ACK_DP, True)
+    after = _restarted(before, {ALARM_DP: False, ACK_DP: True})
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=after.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await _loop(after.manager, 1)
+        await asyncio.gather(*after.manager._sequence_tasks.values())
+        await asyncio.sleep(0.05)  # a delay or pulse of 0 s would have ended
+    assert after.state["active"] is False  # the comparison itself ran
+    assert _written(after, target) == []
+
+
 @pytest.mark.asyncio
 async def test_an_auto_alarm_from_a_trigger_keeps_repeating_between_its_pulses():
     flow = _flow(

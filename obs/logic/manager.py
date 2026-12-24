@@ -3240,7 +3240,7 @@ class LogicManager:
         is planned or not, so one that cleared by itself while the server was
         down ends (with its end message) instead of staying active. A
         repetition still to come is not brought forward by it. The loop's runs
-        write only the Write Objects downstream of the block.
+        act only downstream of the block (see ``writes_from``).
         """
         _IDLE_S = 30.0
         reconcile = True
@@ -4287,9 +4287,10 @@ class LogicManager:
     ) -> dict[str, Any]:
         """Run a sheet; {} when a save made the run obsolete (or it failed).
 
-        *writes_from* limits the run's Write Objects to those downstream of
-        that node: the run of a block's own clock (alarm_ack) must not repeat
-        the writes of the sheet's other branches.
+        *writes_from* limits the run's actions (Write Objects, value sequences,
+        delay and pulse timers) to those downstream of that node: the run of a
+        block's own clock (alarm_ack) must not repeat what the sheet's other
+        branches do.
 
         *obsolete_report* learns whether the run was obsolete ("obsolete") and
         whether it had acted outside the graph before that or before it was
@@ -8668,11 +8669,18 @@ class LogicManager:
                 return _follows_stale_pulse(write_id)
             return _trigger_follows_stale_pulse(write_id)
 
+        # The run of a block's own clock (writes_from, alarm_ack) acts only on
+        # that block's branch: the other branches start no value sequence, no
+        # timer and write nothing, and keep their trigger levels for the next run.
+        outside_scope = (
+            frozenset() if writes_from is None else frozenset(n.id for n in flow.nodes) - _downstream_closure({writes_from}, _effective_edges)
+        )
+
         # ── Start/cancel value sequences ──────────────────────────────────
         wired_inputs: set[tuple[str, str]] = {(e.target, e.targetHandle or "in") for e in flow.edges}
         pending_sequence_starts: list[tuple[Any, bool]] = []
         for node in flow.nodes:
-            if node.type != "value_sequence":
+            if node.type != "value_sequence" or node.id in outside_scope:
                 continue
             if _trigger_follows_stale_pulse(node.id):
                 continue  # its trigger follows a pulse level that changed meanwhile: the run that changed it acts
@@ -8728,7 +8736,7 @@ class LogicManager:
         for node in flow.nodes:
             # A timer behind a pulse whose level changed since this run began
             # saw the old level: the run that changed it records the new one.
-            if node.type not in TIMER_NODE_TYPES or not timers_live or _trigger_follows_stale_pulse(node.id):
+            if node.type not in TIMER_NODE_TYPES or node.id in outside_scope or not timers_live or _trigger_follows_stale_pulse(node.id):
                 continue
             if self._current_timer_node(graph_id, node) is None:
                 continue  # a save removed the block meanwhile: a level kept for it would greet its re-adding
@@ -8796,9 +8804,7 @@ class LogicManager:
                 wired_inputs,
                 execute_now,
                 logic_depth,
-                skip_node_ids=frozenset()
-                if writes_from is None
-                else {n.id for n in flow.nodes} - _downstream_closure({writes_from}, _effective_edges),
+                skip_node_ids=outside_scope,
                 skip_if=_stale_pulse_write if pulse_ids else None,
             )
         except BaseException:

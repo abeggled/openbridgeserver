@@ -93,11 +93,13 @@ restart and a new save of the logic sheet without being reported again. A repeti
 due during a restart follows once afterwards. After a start, the block compares an open alarm
 once with its **Alarm** input: if the object reports false by then, an alarm with *Alarm clears
 by itself* or one already acknowledged ends instead of being repeated. This applies only when
-**Alarm** comes from objects or fixed values; the resting value of a **Trigger** between two
+**Alarm** comes from objects or fixed values and each of these objects already has a value — a
+comparison with a sensor that has not reported anything since the restart is no all-clear; the resting value of a **Trigger** between two
 pulses is no all-clear, nor is that of the **Changed** output of **Read Object** between two
 telegrams. A repetition being sent when the logic sheet is saved still goes out. A repetition
-and the comparison after a start write only the **Write Object** blocks reached from the block;
-the other branches of the logic sheet write nothing then.
+and the comparison after a start act only on the blocks reached from the block: the other
+branches of the logic sheet write nothing then and start no value sequence and no delay or
+pulse timer.
 
 If the alarm is already present when the logic sheet is saved or at start, the block reports it
 only with the object's next telegram. A stored value alone does not trigger a first report.

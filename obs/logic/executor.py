@@ -344,6 +344,8 @@ class GraphExecutor:
         # with its cached value. None = unknown (a manual run, or a caller
         # outside the manager): every alarm_ack input then counts as arrived (#1588).
         self.event_input_handles: dict[str, set[str]] | None = None
+        # The outputs of the run in progress, for blocks that look upstream (alarm_ack).
+        self._run_outputs: dict[str, dict[str, Any]] = {}
         self.app_config = app_config or {}
         self.input_capture = input_capture
         # Parsed/filtered calendar results are runtime-only and intentionally
@@ -383,12 +385,15 @@ class GraphExecutor:
         issues.extend(resolved.errors)
         return resolved
 
-    def _alarm_input_is_level(self, node_id: str) -> bool:
-        """Whether an alarm_ack's ``alarm`` input carries a level, not an impulse (#1588).
+    def _alarm_input_is_level(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None) -> bool:
+        """Whether an alarm_ack's ``alarm`` input carries a known level, not an impulse (#1588).
 
         It does when every source block upstream is a level source and no edge on
         the way comes from a ``changed`` output: that one rests at ``false``
-        between telegrams, like a Trigger between its pulses.
+        between telegrams, like a Trigger between its pulses. With *outputs* (of
+        the run in progress), every Read Object upstream must also have a value:
+        a comparison of a sensor without a value yet yields a ``false`` that is
+        no all-clear.
         """
         node_types = {node.id: node.type for node in self.flow.nodes}
         incoming: dict[str, list[Any]] = {}
@@ -396,7 +401,7 @@ class GraphExecutor:
             incoming.setdefault(edge.target, []).append(edge)
         pending = [edge for edge in self.flow.edges if edge.target == node_id and (edge.targetHandle or "in") == "alarm"]
         seen: set[str] = set()
-        sources: set[str | None] = set()
+        sources: set[str] = set()
         while pending:
             edge = pending.pop()
             if edge.sourceHandle == "changed":
@@ -407,8 +412,12 @@ class GraphExecutor:
             if edge.source in incoming:
                 pending.extend(incoming[edge.source])
             else:
-                sources.add(node_types.get(edge.source))
-        return bool(sources) and sources <= _ALARM_LEVEL_SOURCE_TYPES
+                sources.add(edge.source)
+        if not sources or not {node_types.get(source) for source in sources} <= _ALARM_LEVEL_SOURCE_TYPES:
+            return False
+        return outputs is None or all(
+            outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
+        )
 
     def execute(
         self,
@@ -477,6 +486,7 @@ class GraphExecutor:
 
         # Evaluate
         outputs: dict[str, dict[str, Any]] = {}
+        self._run_outputs = outputs
 
         for node in topo.order:
             if node.id in known_outputs:
@@ -3037,7 +3047,7 @@ class GraphExecutor:
                     _datetime.now(_UTC),
                     tick=bool(inputs.get("_tick")),
                     arrived=arrived,
-                    level_alarm=self._alarm_input_is_level(node.id),
+                    level_alarm=self._alarm_input_is_level(node.id, self._run_outputs),
                 )
 
             case "consumption_counter":
