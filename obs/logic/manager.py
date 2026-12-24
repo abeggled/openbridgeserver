@@ -2119,6 +2119,8 @@ class LogicManager:
         # The tag of the last run before a countdown was dropped (its block removed, disabled, reset):
         # what that and older runs show of it is outdated.
         self._countdown_cutoffs: dict[tuple[str, str], int] = {}
+        self._countdowns_on_hold = False  # start(hold_countdowns=True) until release_countdowns()
+        self._stopped = False  # between stop() and start(), when a restore may replace the saved state
         self._countdowns_since = 0  # the same for all of them: the last run before start()
         # Countdowns whose pulse waits for an older run to read its inputs.
         self._countdowns_held: set[tuple[str, str]] = set()
@@ -2136,8 +2138,15 @@ class LogicManager:
             "currency": "auto",
         }
 
-    async def start(self) -> None:
-        """Subscribe to EventBus, load all graphs and start cron schedulers."""
+    async def start(self, *, hold_countdowns: bool = False) -> None:
+        """Subscribe to EventBus, load all graphs and start cron schedulers.
+
+        With *hold_countdowns* the countdowns show and end nothing before
+        release_countdowns(): the adapters that take it to the devices are not
+        connected yet.
+        """
+        self._stopped = False
+        self._countdowns_on_hold = hold_countdowns
         self._hems_stopping = False
         self._timers_stopping = False
         await self._load_app_config()
@@ -2165,6 +2174,12 @@ class LogicManager:
         await self._persist_dirty_timers()
         await self._show_idle_countdowns()
         logger.info("LogicManager started — %d graphs loaded", len(self._graphs))
+
+    async def release_countdowns(self) -> None:
+        """Let the countdowns go on that start() held."""
+        self._countdowns_on_hold = False
+        self._ensure_countdown_tasks()
+        await self._show_idle_countdowns()
 
     async def stop(self) -> None:
         from obs.core.event_bus import DataPointRenamedEvent, DataValueEvent
@@ -2207,6 +2222,7 @@ class LogicManager:
         self._timer_dirty.update(graph_id for graph_id, nodes in self._countdowns.items() if any(state.active for state in nodes.values()))
         # Pending timers resume after the restart only from what is saved.
         await self._persist_dirty_timers()
+        self._stopped = True
 
     async def reload(self, *, show_idle_countdowns: bool = True) -> None:
         """Reload graph cache from DB and restart cron schedulers."""
@@ -3370,7 +3386,7 @@ class LogicManager:
         if (wake := self._countdown_wakes.get(key)) is not None:
             wake.set()
         task = self._countdown_tasks.get(key)
-        if (task is None or task.done()) and not self._timers_stopping:
+        if (task is None or task.done()) and not self._timers_stopping and not self._countdowns_on_hold:
             self._countdown_tasks[key] = asyncio.create_task(self._run_countdown(graph_id, node_id), name=f"countdown-{graph_id[:8]}-{node_id[:8]}")
 
     def _countdown_states_to_persist(self, graph_id: str, node_ids: set[str] | None, *, changed: bool = True) -> dict[str, dict[str, Any]]:
@@ -3491,8 +3507,10 @@ class LogicManager:
 
         By the side-effect-free initialization pass, limited to what they feed:
         a restart is no event for the rest of the sheet. One a save has just
-        unloaded is shown by that save.
+        unloaded is shown by that save, and all of them wait for release_countdowns().
         """
+        if self._countdowns_on_hold:
+            return
         while (graph_id := next(iter(self._countdowns_to_show_idle.keys() & self._graphs.keys()), None)) is not None:
             await self.initialize_graph(graph_id, idle_countdowns=self._countdowns_to_show_idle.pop(graph_id))
             self._timer_dirty.add(graph_id)  # with the levels read, or a restart would take one that stayed high as a new edge
@@ -3511,10 +3529,11 @@ class LogicManager:
     def _read_idle_countdown_levels(self, graph_id: str, node_id: str, output: dict[str, Any], unknown: set[str]) -> None:
         """Take the start and stop level of a block without saved state from the initialization pass.
 
-        An input in *unknown* (its source is not evaluated there) stays unread.
+        An input in *unknown* (its source is not evaluated there) stays unread,
+        and both do while a run is on its way that may have raised them.
         """
         state = self._countdowns.get(graph_id, {}).get(node_id)
-        if state is None:
+        if state is None or self._countdown_awaits_inputs(graph_id, node_id, max(self._countdown_open_runs.get(graph_id, ()), default=0)):
             return
         if "start" not in unknown:
             state.prev_start = GraphExecutor._to_bool(output.get("_start"))
@@ -3573,6 +3592,9 @@ class LogicManager:
                 self._release_fallen_countdown_inputs(graph_id, entry[2], nodes, before)  # type: ignore[index]
         for key in [key for key in self._countdown_pending if key[1] not in self._countdowns.get(key[0], {})]:
             self._countdown_pending.pop(key, None)
+        self._ensure_countdown_tasks()
+
+    def _ensure_countdown_tasks(self) -> None:
         for graph_id, nodes in self._countdowns.items():
             for node_id, state in nodes.items():
                 if state.active or state.pulses or (graph_id, node_id) in self._countdown_pending:
@@ -3742,7 +3764,8 @@ class LogicManager:
             elif abs(offset - origin.offset) > _COUNTDOWN_CLOCK_STEP_S and (corrected := origin.corrected(offset)) is not None:
                 del self._countdown_restored[key]
                 state.target = corrected
-                self._countdown_histories.pop(key, None)  # a replay would bring the old target back
+                if (history := self._countdown_histories.get(key)) is not None:
+                    history.retarget(target, corrected)
                 self._countdown_pending.setdefault(key, 0)
                 return True
         return state.target is not None and abs(offset - self._countdown_saved_offsets.get(key[0], offset)) > _COUNTDOWN_CLOCK_STEP_S
@@ -3826,6 +3849,8 @@ class LogicManager:
             if not sent:
                 return
             owed = sent.pop()
+            if self._countdowns.get(graph_id, {}).get(node_id) is not state:
+                return  # dropped meanwhile; the block's new countdown does not owe it
             state.pulses.insert(0, owed)
             self._timer_dirty.add(graph_id)
             if (history := self._countdown_histories.get(key)) is not None:
@@ -9963,7 +9988,10 @@ class LogicManager:
         A sheet without hysteresis state is written only when its timer state
         changed, so an idle timer does not cost a database write on every run.
         With *skip_unchanged* a state equal to the last one written is not written again.
+        A run that outlasts stop() saves nothing: the row may be that of a restored backup by then.
         """
+        if self._stopped:
+            return
         hyst = self._hysteresis.get(graph_id) or {}
         timers_dirty = graph_id in self._timer_dirty
         if not hyst and not timers_dirty:

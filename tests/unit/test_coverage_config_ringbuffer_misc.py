@@ -1501,7 +1501,8 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
         raise RuntimeError(f"{what} restart failed")
 
     logic_manager.stop = AsyncMock(side_effect=RuntimeError("logic engine stop failed"))
-    logic_manager.start = AsyncMock(side_effect=lambda: _fail("logic engine"))
+    logic_manager.start = AsyncMock(side_effect=lambda **_kwargs: _fail("logic engine"))
+    logic_manager.release_countdowns = AsyncMock(side_effect=lambda: _fail("countdowns"))
 
     db = _DbStub()
 
@@ -1522,8 +1523,10 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
     assert result["ok"] is True
     assert result["adapters_restarted"] == 0
     logic_manager.stop.assert_awaited_once()
-    # What a resumed countdown writes at once has to reach the devices (#1165).
-    assert restarted == ["adapter", "logic engine"]
+    # The logic sees the first values of the adapters, and what a resumed countdown
+    # writes at once reaches the devices (#1165).
+    assert restarted == ["logic engine", "adapter", "countdowns"]
+    logic_manager.start.assert_awaited_once_with(hold_countdowns=True)
     suspend.assert_awaited_once()
     resume.assert_awaited_once()
 

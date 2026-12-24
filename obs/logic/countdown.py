@@ -311,6 +311,11 @@ class History:
         """The inputs whose level was unread before the first of the runs."""
         return self._base.unread
 
+    def retarget(self, old: float, new: float) -> None:
+        """The countdown was restored with a wrong target: replay it with the corrected one."""
+        if self._base.target == old:
+            self._base.target = new
+
     def forget_rest(self) -> None:
         self._base.rest.clear()
 
