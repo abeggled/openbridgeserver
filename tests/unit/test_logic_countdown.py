@@ -5585,11 +5585,13 @@ def test_a_tick_leaves_a_change_to_the_run_of_its_event(clock: _Clock, monkeypat
         values[source] = True
         await _tick(manager, clock, 1)
         assert _texts(manager)[-1] == "00:00:59" and acted() == before
-        if kind == "change_filter":  # what the countdown feeds computes with the value as it stands
-            assert _published_to(manager, combined)[-1][0] is True
+        if kind == "change_filter":  # what the countdown feeds computes with the value the sheet knows
+            assert _published_to(manager, combined)[-1][0] is False
         await send(manager, flow, "x", True)
         await _settle(manager)
         assert acted() == before + 1
+        if kind == "change_filter":
+            assert _published_to(manager, combined)[-1][0] is True
         await _stop_tasks(manager)
         await manager.stop()
 
@@ -5930,7 +5932,7 @@ def test_an_older_request_stays_the_older_one_however_long_it_takes(
 
 @pytest.mark.parametrize("other", ["ical", "ical_refreshed", "hems", "hems_sent", "running"])
 def test_a_tick_leaves_a_change_to_its_event_also_where_another_block_joins(clock: _Clock, monkeypatch: pytest.MonkeyPatch, other: str) -> None:
-    """OR(object, calendar / Surplus Control / countdown) -> filter: only news from the second input lets a tick take the object's change."""
+    """(object, calendar / Surplus Control / countdown) -> filter: a tick acts on news of the second input, never on the object's change."""
     calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OBS//Test//EN\r\nEND:VCALENDAR\r\n"
 
     async def exercise() -> None:
@@ -5949,12 +5951,12 @@ def test_a_tick_leaves_a_change_to_its_event_also_where_another_block_joins(cloc
             "ical": node("second", "ical", {"url": url, "filters": '[{"keyword":"Test"}]'}),
             "hems": node("second", "hems_surplus"),
         }.get(kind)
-        from_second = {"ical": ("second", "f0_today"), "hems": ("second", "level")}.get(kind, ("cd", kind))
+        from_second = {"ical": ("second", "raw"), "hems": ("second", "level")}.get(kind, ("cd", kind))
         sending: list[bool] = []
 
         def evaluate(_config: dict, _inputs: dict, state: dict, *_: object) -> dict:
-            state["last_out"] = {"level": 0}
-            return {"level": 0} if sending else {}
+            state["last_out"] = {"level": 7 if sending or state.get("last_out") == {"level": 7} else 0}
+            return {"level": 7} if sending else {}
 
         monkeypatch.setattr("obs.logic.executor.hems_surplus.evaluate", evaluate)
         flow = _flow(
@@ -6004,19 +6006,18 @@ def test_a_tick_leaves_a_change_to_its_event_also_where_another_block_joins(cloc
             client.stream = MagicMock(return_value=answer)
             client.aclose = AsyncMock()
             monkeypatch.setattr("obs.logic.manager._build_ical_fetch_targets", lambda url: ([url], {}, {}))
-            monkeypatch.setattr("obs.logic.manager._read_limited_response_body", AsyncMock(return_value=calendar.encode()))
+            monkeypatch.setattr("obs.logic.manager._read_limited_response_body", AsyncMock(return_value=calendar.replace("Test", "News").encode()))
         await _tick(manager, clock, 1)
         async with asyncio.timeout(10):  # the calendar is fetched in a thread
             while _texts(manager)[-1] != "00:00:59":
                 await asyncio.sleep(0.01)
         await _settle(manager)
-        news = other in ("ical_refreshed", "hems_sent")
-        once = (before[0] + 1, before[1] + 1)
-        assert acted() == (once if news else before)
+        news = 1 if other in ("ical_refreshed", "hems_sent") else 0
+        assert acted() == (before[0] + news, before[1] + news)
         sending.clear()
         await send(manager, flow, "x", 2)
         await _settle(manager)
-        assert acted() == once
+        assert acted() == (before[0] + news + 1, before[1] + news + 1)
         await _stop_tasks(manager)
         await manager.stop()
 
@@ -6060,6 +6061,138 @@ def test_a_tick_does_not_advance_a_memory_it_does_not_feed(clock: _Clock) -> Non
         assert manager._hysteresis["g"]["mem"] != before
         await _stop_tasks(manager)
         await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def _alarm_flow(via: str, source: uuid.UUID, target: uuid.UUID, text: uuid.UUID) -> FlowData:
+    """OR(object, 58 s left) -> rising edge -> write, the second input direct or through a pulse; and the object's value as text next to the time."""
+    return _flow(
+        seconds=60,
+        extra_nodes=[
+            node("x", "datapoint_read", {"datapoint_id": str(source)}),
+            node("limit", "const_value", {"value": "58", "data_type": "number"}),
+            node("compare", "compare", {"operator": "=="}),
+            node("pulse", "timer_pulse", {"duration_s": 600}),
+            node("or", "or"),
+            node("edge", "edge_detect"),
+            node("w", "datapoint_write", {"datapoint_id": str(target)}),
+            node("join", "string_concat", {"count": 2}),
+            node("w_join", "datapoint_write", {"datapoint_id": str(text)}),
+        ],
+        extra_edges=[
+            _edge("cd", "compare", "remaining_s", "in1"),
+            _edge("limit", "compare", "value", "in2"),
+            _edge("compare", "pulse", "out", "trigger"),
+            _edge("x", "or", "value", "in1"),
+            _edge(via, "or", "out", "in2"),
+            _edge("or", "edge", "out", "in"),
+            _edge("edge", "w", "rising", "trigger"),
+            _edge("secs", "w", "value", "value"),
+            _edge("x", "join", "value", "in_1"),
+            _edge("cd", "join", "seconds", "in_2"),
+            _edge("join", "w_join", "result", "value"),
+        ],
+    )
+
+
+@pytest.mark.parametrize("telegram", [False, True])
+@pytest.mark.parametrize("via", ["compare", "pulse"])
+def test_a_tick_takes_an_edge_of_the_countdown_but_not_of_an_object(clock: _Clock, via: str, telegram: bool) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        source, target, text = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        values = {source: False}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        flow = _alarm_flow(via, source, target, text)
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "x", False)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        values[source] = telegram
+        await _tick(manager, clock, 1)
+        assert _texts(manager)[-1] == "00:00:59" and not _published_to(manager, target)
+        await send(manager, flow, "x", telegram)
+        assert len(_published_to(manager, target)) == (1 if telegram else 0)
+        await _tick(manager, clock, 1)
+        await _settle(manager)
+        assert len(_published_to(manager, target)) == 1  # the countdown's own edge, unless the object holds the OR
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+def test_a_tick_waits_for_an_event_as_long_as_another_sheet_holds_it_up(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = _Gate()
+    monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+
+    async def exercise() -> None:
+        manager = _manager()
+        source, target, text = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        values = {source: False}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        first = FlowData.model_validate(
+            {
+                "nodes": [node("m", "datapoint_read", {"datapoint_id": str(source)}), node("ping", "host_check", {"host": "192.0.2.1"})],
+                "edges": [_edge("m", "ping", "value", "trigger")],
+            }
+        )
+        flow = _alarm_flow("compare", source, target, text)
+        manager._graphs = {"a": ("A", True, first), "g": ("G", True, flow)}
+        await send(manager, flow, "x", False)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        values[source] = True
+        waiting = asyncio.create_task(send(manager, flow, "x", True))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        for shown in ("False50", "False40"):
+            await _tick(manager, clock, 10)
+            assert _published_to(manager, text)[-1][0] == shown
+        assert not _published_to(manager, target)
+        gate.release.set()
+        await waiting
+        assert len(_published_to(manager, target)) == 1
+        await _tick(manager, clock, 1)
+        assert _published_to(manager, text)[-1][0] == "True39"
+        await _stop_tasks(manager)
+        await manager.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("how", ["stored", "suppressed", "initialization", "refused", "saved"])
+def test_a_tick_takes_a_value_no_event_brings_to_the_sheet(clock: _Clock, monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        source, target, text = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        values: dict[uuid.UUID, object] = {source: False}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values[dp], quality="good", ts=None) if dp in values else None
+        flow = _alarm_flow("compare", source, target, text)
+        manager._graphs["g"] = ("G", True, flow)
+        await send(manager, flow, "x", False)
+        await send(manager, flow, "start", True)
+        await _settle(manager)
+        values[source] = True
+        event = {"datapoint_id": source, "value": True, "quality": "good", "source_adapter": "test"}
+        if how == "suppressed":
+            await manager._on_value_event(DataValueEvent(**event, suppress_action_triggers=True))
+        elif how == "initialization":
+            manager._bulk_init_pending.add("g")  # the sheet does not run for it
+            await manager._on_value_event(DataValueEvent(**event, initialization=True))
+        elif how == "refused":
+            monkeypatch.setattr(manager, "_target_accepts", lambda *_: False)
+            await manager._on_value_event(DataValueEvent(**event, suppress_action_triggers=True))
+        elif how == "saved":
+            await manager.initialize_graph("g")
+        await _tick(manager, clock, 1)
+        assert _published_to(manager, text)[-1][0] == ("False59" if how in ("stored", "refused") else "True59")
+        await _tick(manager, clock, 10)
+        assert _published_to(manager, text)[-1][0] == "True49"
+        await _stop_tasks(manager)
+        await manager.stop()
+        manager._forget_countdowns("g")
+        assert not manager._sheet_values
 
     asyncio.run(exercise())
 

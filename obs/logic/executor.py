@@ -341,7 +341,6 @@ class GraphExecutor:
         # (api_results); a Change Filter or an Edge Detection reports nothing
         # and keeps what it remembers for the run of the event.
         self.resting: set[str] = set()
-        self.resting_filters: set[str] = set()
         self.api_results: dict[str, dict[str, Any]] = {}
         # Told what a hems_surplus block sends, before the blocks behind it are evaluated.
         self.on_hems_sent: Callable[[str, list[str]], None] | None = None
@@ -1974,7 +1973,7 @@ class GraphExecutor:
                     # like "first value received" and fire a spurious pulse.
                     return {"out": prev_value, "changed": False}
                 value = inputs["in"]
-                if node.id in self.resting_filters:
+                if node.id in self.resting:
                     return {"out": value, "changed": False}
                 has_prev = isinstance(state, dict) and "value" in state
                 # `value` is stored as an isolated deep copy — never the same
@@ -2095,7 +2094,7 @@ class GraphExecutor:
                     # Checked before "reset" because that input can be fed
                     # from the same unresolved source.
                     return idle
-                if node.id in self.resting_filters:
+                if node.id in self.resting:
                     return idle
                 if self._to_bool(inputs.get("reset")):
                     # Reset wins over a value arriving on the same tick (same

@@ -410,6 +410,10 @@ class _CountdownRun:
         )
 
 
+# How long a countdown's own run waits for the event of a value the registry already has.
+_EVENT_GRACE_S = 5.0
+
+
 @dataclass(eq=False)
 class _ComingEvent:
     """An event that has yet to have its turn at a sheet."""
@@ -2155,6 +2159,9 @@ class LogicManager:
         # touch a countdown any more.
         self._runs_since = 0
         self._hysteresis_before: dict[str, dict[str, Any]] = {}  # the state in memory then
+        # Per sheet with a countdown the value of each object its last run or
+        # event had, and since when the registry is ahead of that.
+        self._sheet_values: dict[str, dict[str, tuple[Any, float | None]]] = {}
         # Per sheet the events that have yet to reach it.
         self._countdown_events_coming: dict[str, list[_ComingEvent]] = {}
         # Per sheet with a countdown what it knows its objects to be; the registry
@@ -3825,6 +3832,7 @@ class LogicManager:
         self._countdown_flows.pop(graph_id, None)
         self._countdown_values.pop(graph_id, None)
         self._countdown_api_results.pop(graph_id, None)
+        self._sheet_values.pop(graph_id, None)
         self._host_check_orders.pop(graph_id, None)
         self._countdown_saved_offsets.pop(graph_id, None)
         self._countdown_saved_at.pop(graph_id, None)
@@ -4373,7 +4381,36 @@ class LogicManager:
 
     # ── Event Handler ─────────────────────────────────────────────────────
 
+    def _value_known_to_sheet(self, graph_id: str, dp_id: str, current: Any) -> Any:
+        """The value of an object for a run a countdown started for itself: *current*, or the one before while its event is on the way.
+
+        The registry has a new value before its event had its turn at the
+        sheet. Such a run would take the change, and the run of the event would
+        find none any more. No event comes for a value that was only stored.
+        """
+        values = self._sheet_values.get(graph_id, {})
+        known, ahead_since = values.get(dp_id, (current, None))
+        if known == current:
+            return current
+        now = _countdown_now()
+        if ahead_since is None:
+            ahead_since = now
+        if now - ahead_since < _EVENT_GRACE_S or any(event.dp_id == dp_id for event in self._countdown_events_coming.get(graph_id, ())):
+            values[dp_id] = (known, ahead_since)
+            return known
+        values[dp_id] = (current, None)
+        return current
+
+    def _note_value_at_sheet(self, graph_id: str, dp_id: str, value: Any) -> None:
+        """The event with *value* had its turn at the sheet, or has none to come."""
+        values = self._sheet_values.get(graph_id, {})
+        if dp_id in values and self._target_accepts(dp_id, value):
+            values[dp_id] = (value, None)
+
     async def _on_value_event(self, event: Any) -> None:
+        if getattr(event, "suppress_action_triggers", False) is True or getattr(event, "initialization", False) is True:
+            for graph_id in self._sheet_values:
+                self._note_value_at_sheet(graph_id, str(event.datapoint_id), event.value)
         if getattr(event, "suppress_action_triggers", False) is True:
             return
         # The sheets take their turn one after another, and one may wait for an API call.
@@ -4394,8 +4431,10 @@ class LogicManager:
                 del self._countdown_events_coming[graph_id]
             if entry.order is not None:
                 placed.append((graph_id, entry.order))
-            elif graph_id in self._countdown_values and self._target_accepts(dp_id, event.value):
-                self._countdown_values[graph_id][dp_id] = event.value
+            else:
+                self._note_value_at_sheet(graph_id, dp_id, event.value)
+                if graph_id in self._countdown_values and self._target_accepts(dp_id, event.value):
+                    self._countdown_values[graph_id][dp_id] = event.value
             return entry.order
 
         try:
@@ -4849,6 +4888,9 @@ class LogicManager:
         # re-enters _on_value_event during the publish await. last_ts keeps
         # the value's own registry timestamp — saving is not a datapoint
         # event, so it must not start a fresh throttle window.
+        # A countdown's own runs then also go by the registry (_value_known_to_sheet).
+        if not idle_ids:
+            self._sheet_values.pop(graph_id, None)
         for node_id, seed in seeds.items() if not idle_ids else ():
             ns = graph_state.setdefault(node_id, {})
             ns["last_value"] = seed["value"]
@@ -5563,43 +5605,20 @@ class LogicManager:
         # right before the first pass, so it holds for the later ones too.
         own_countdown_run = bool(overrides) and all(values.get("_countdown_tick") for values in overrides.values())
         resting: set[str] = set()
-        resting_filters: set[str] = set()
 
         def _let_rest() -> None:
-            # All levels of the countdown reach the blocks behind them, a pulse
-            # only when it fires. A Change Filter or an Edge
-            # Detection only follows what is new: at an unchanged level it
-            # would take the change of an object whose event is yet to come.
-            reached, news = set(refreshed_ical_nodes), set(refreshed_ical_nodes)
-            for node in flow.nodes:
-                if node.id not in overrides:
-                    continue
-                shown = countdown_engine.outputs(countdown_views.get(node.id), node.data, None)
-                reported = countdown_reported[node.id]
-                for edge in _effective_edges:
-                    if edge.source != node.id:
-                        continue
-                    handle = edge.sourceHandle
-                    if handle in _COUNTDOWN_PULSE_HANDLES:
-                        if not shown[handle]:
-                            continue
-                        news.add(edge.target)
-                    # (The idle text may come from an input, unknown before the pass.)
-                    elif reported.get(handle, _NO_VALUE) != shown.get(handle) or (handle == "text" and not shown["running"]):
-                        news.add(edge.target)
-                    reached.add(edge.target)
-            reached = _downstream_closure(reached, _effective_edges) | overrides.keys()
-            # A Memory passes a change on one run later, when it is none any more.
-            memories = {node.id for node in flow.nodes if node.type == "memory"}
-            news = _downstream_closure(news | (memories & reached), _effective_edges)
-            resting.update({node.id for node in flow.nodes} - reached)
-            resting_filters.update({node.id for node in flow.nodes if node.type in ("change_filter", "edge_detect")} - news)
+            # All levels of the countdown reach the blocks behind them, a pulse only when it fires.
+            fed = set(refreshed_ical_nodes)
+            for edge in _effective_edges:
+                if edge.source in overrides and (
+                    edge.sourceHandle not in _COUNTDOWN_PULSE_HANDLES or overrides[edge.source].get(f"_{edge.sourceHandle}")
+                ):
+                    fed.add(edge.target)
+            resting.update({node.id for node in flow.nodes} - _downstream_closure(fed, _effective_edges) - overrides.keys())
 
         def _reached_by_hems(node_id: str, sent: list[str]) -> None:
             targets = {edge.target for edge in _effective_edges if edge.source == node_id and (edge.sourceHandle or "out") in sent}
-            behind = _downstream_closure(targets, _effective_edges)
-            resting.difference_update(behind)
-            resting_filters.difference_update(behind)
+            resting.difference_update(_downstream_closure(targets, _effective_edges))
 
         def _read_countdowns() -> None:
             countdown_views.update(self._countdown_views(graph_id, flow, overrides))
@@ -5756,7 +5775,7 @@ class LogicManager:
             executor.run_tag = run_tag
             executor.active_pulses = active_pulses
             executor.countdowns = countdown_views
-            executor.resting, executor.resting_filters = resting, resting_filters
+            executor.resting = resting
             if own_countdown_run:
                 executor.on_hems_sent = _reached_by_hems
                 results = self._countdown_api_results.get(graph_id, {})
@@ -5883,14 +5902,23 @@ class LogicManager:
                 # a real value — `vs is not None` alone is therefore true for
                 # every configured DataPoint and never actually detects "never
                 # received a value". Match initialize_graph's seeded check.
-                if vs is not None and vs.value is not None:
-                    aug_overrides[node.id] = {"value": vs.value, "changed": False}
+                value = None if vs is None else vs.value
+                if own_countdown_run and value is not None:
+                    value = self._value_known_to_sheet(graph_id, dp_id_str, value)
+                if value is not None:
+                    aug_overrides[node.id] = {"value": value, "changed": False}
                 else:
                     unseeded_read_ids.add(node.id)
             except (ValueError, TypeError, AttributeError):
                 unseeded_read_ids.add(node.id)
         # Event / manual overrides take priority over registry seed
         aug_overrides.update(overrides)
+        if not own_countdown_run and any(node.type == "countdown" for node in flow.nodes):
+            self._sheet_values[graph_id] = {
+                node.data["datapoint_id"]: (aug_overrides[node.id].get("value"), None)
+                for node in flow.nodes
+                if node.type == "datapoint_read" and node.id in aug_overrides and node.data.get("datapoint_id")
+            }
         # A node in `overrides` is the actual triggering event for this
         # execution and therefore genuinely delivers a value now, even if the
         # registry lookup above found nothing yet (e.g. this is the DataPoint's
