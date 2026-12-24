@@ -150,6 +150,8 @@ change* on them) and statistics blocks do not count unchanged values several tim
   sheet is enabled again, the block outputs its idle state once; a start that is still true does not
   start it. If the start comes from a block that has a value only once an event arrives (e.g. **Python
   Script**), the first event that makes it true counts as a start.
+- **Saving** a logic sheet triggers neither start nor stop, even if the input is true afterwards, for
+  example because the block is new or connected differently. Only the next event counts.
 
 ## Operating Hours {#logic-block-operating-hours}
 

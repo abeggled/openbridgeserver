@@ -164,6 +164,8 @@ nicht mehrfach zählen.
   auszulösen. Nach dem erneuten Aktivieren gibt der Block einmal den Ruhezustand aus; ein Start, der
   noch wahr ist, startet ihn nicht. Hängt der Start an einem Block, der erst mit einem Ereignis einen
   Wert liefert (z. B. **Python Script**), zählt das erste Ereignis, das ihn wahr macht, als Start.
+- **Speichern** eines Logikblatts löst weder Start noch Stopp aus, auch wenn der Eingang danach wahr
+  ist, etwa weil der Block neu ist oder anders verbunden wurde. Erst das nächste Ereignis zählt.
 
 ## Betriebsstunden {#logic-block-operating-hours}
 
