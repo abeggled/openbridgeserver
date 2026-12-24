@@ -143,10 +143,13 @@ change* on them) and statistics blocks do not count unchanged values several tim
 - **After server restart:** **Resume** continues with the correct remaining time; if the
   countdown has ended meanwhile, **Finished** fires once afterwards. **Cancel** discards it. With
   **Keep state across restarts** off its state is not saved. In both cases the block outputs its idle
-  state once after the restart.
+  state once after the restart. If the whole host restarts, its clock determines the remaining time.
+  If the clock is wrong, the remaining time is corrected once it is set; where that is ambiguous, the
+  countdown ends too early rather than too late.
 - **Disabling or deleting** the sheet discards the countdown without firing **Aborted**. When the
   sheet is enabled again, the block outputs its idle state once; a start that is still true does not
-  start it.
+  start it. If the start comes from a block that has a value only once an event arrives (e.g. **Python
+  Script**), the first event that makes it true counts as a start.
 
 ## Operating Hours {#logic-block-operating-hours}
 

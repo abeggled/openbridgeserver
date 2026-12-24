@@ -56,10 +56,10 @@ class CountdownState:
     # When the timing last changed; an input cannot count from before that.
     since: float = field(default=0.0, compare=False)
     # The level an input fed by pulses rests at while none of them fires, by
-    # input; unknown after a save or a restart, which may have changed it.
+    # input; unknown after a save that rewired it or a restart, which may have changed it.
     rest: dict[str, bool] = field(default_factory=dict)
     # The inputs ("start", "stop") whose level nobody has read yet, taken as high:
-    # one that stayed high is no new edge, but an event that reaches it is one.
+    # one that stayed high is no new edge, but an event that raises it is one.
     unread: set[str] = field(default_factory=set)
 
     @property
@@ -203,8 +203,8 @@ class Inputs:
     # an event reached it together with a pulse. None: only a pulse, or none feeds it.
     start_rest: str | None = None
     stop_rest: str | None = None
-    # The inputs an event reached, also through other blocks.
-    reached: frozenset[str] = frozenset()
+    # The inputs whose level an event decided, also through other blocks.
+    decided: frozenset[str] = frozenset()
     # None: a connected duration input delivered nothing, so there is no telling
     # how long to count and a start is ignored.
     duration: int | None = 0
@@ -250,7 +250,7 @@ def apply(state: CountdownState, inputs: Inputs, now: float, arrived: float | No
         set_pause(state, inputs.pause, at)
     stop_level, stop_rose = _level(state, "stop", inputs.stop, inputs.stop_rest)
     start_level, start_rose = _level(state, "start", inputs.start, inputs.start_rest)
-    first_read = state.unread & inputs.reached
+    first_read = state.unread & inputs.decided
     stopped = bool(stop_level) and (inputs.stop_event or stop_rose or not state.prev_stop or "stop" in first_read)
     started = bool(start_level) and (inputs.start_event or start_rose or not state.prev_start or "start" in first_read)
     if stop_level is not None:
@@ -534,7 +534,9 @@ def restore_target(state: CountdownState, saved: dict[str, Any], now: float, wal
     origin = SavedTarget(target, saved_at, saved_at - wall, wall_offset)
     if first is not None and first.behind > 0:
         # Restored before by a clock earlier than the save. Far behind it was one
-        # not set yet; a little, the one it was saved by may have been fast.
+        # not set yet. A little, it may as well have been the one it was saved by
+        # that was fast: nothing tells, so the countdown rather ends too early
+        # than runs on after its end.
         origin = replace(first, offset=wall_offset)
         if first.behind > _UNSET_CLOCK_S and wall >= first.saved_at:
             target = first.target

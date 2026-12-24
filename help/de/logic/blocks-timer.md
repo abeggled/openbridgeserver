@@ -157,10 +157,13 @@ nicht mehrfach zählen.
 - **Nach Server-Neustart:** **Fortsetzen** setzt den Countdown mit der richtigen
   Restzeit fort; ist er inzwischen abgelaufen, löst **Abgelaufen** einmal nach. **Abbrechen**
   verwirft ihn. Ist **Zustand über Neustart erhalten** aus, wird sein Zustand nicht gespeichert. In
-  beiden Fällen gibt der Block nach dem Neustart einmal den Ruhezustand aus.
+  beiden Fällen gibt der Block nach dem Neustart einmal den Ruhezustand aus. Startet der ganze
+  Rechner neu, bestimmt seine Uhr die Restzeit. Geht sie falsch, wird die Restzeit korrigiert, sobald
+  die Uhr gestellt ist; ist das nicht eindeutig möglich, endet der Countdown eher zu früh als zu spät.
 - **Deaktivieren oder Löschen** des Logikblatts verwirft den Countdown, ohne **Abgebrochen**
   auszulösen. Nach dem erneuten Aktivieren gibt der Block einmal den Ruhezustand aus; ein Start, der
-  noch wahr ist, startet ihn nicht.
+  noch wahr ist, startet ihn nicht. Hängt der Start an einem Block, der erst mit einem Ereignis einen
+  Wert liefert (z. B. **Python Script**), zählt das erste Ereignis, das ihn wahr macht, als Start.
 
 ## Betriebsstunden {#logic-block-operating-hours}
 

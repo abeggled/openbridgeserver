@@ -4418,3 +4418,92 @@ def test_the_idle_pass_waits_for_a_sheet_a_save_has_just_unloaded(clock: _Clock)
         assert _texts(manager) == ["00:00:00"] and not manager._countdowns_to_show_idle
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("motion", "starts"), [(False, False), (True, False), ("only", True)])
+def test_an_event_that_does_not_decide_the_unread_start_level_starts_nothing(clock: _Clock, motion: object, starts: bool) -> None:
+    """A script that is true holds the OR in front of start, whatever motion says."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60,
+            extra_nodes=[
+                node("motion", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("py", "python_script", {"script": f"result = {motion != 'only'}"}),
+                node("or", "or"),
+            ],
+            extra_edges=[_edge("motion", "or", "value", "in1"), _edge("py", "or", "result", "in2"), _edge("or", "cd", "out", "start")],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._show_countdown_idle("g", "cd")
+        await manager._show_idle_countdowns()
+        assert manager._countdowns["g"]["cd"].unread == {"start"}
+        await manager._execute_graph("g", "G", flow, _event("motion", motion is not False))
+        assert manager._countdown_active("g", "cd") is starts
+        assert not manager._countdowns["g"]["cd"].unread
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_start_by_hand_counts_while_its_level_is_unread(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60, extra_nodes=[node("py", "python_script", {"script": "result = False"})], extra_edges=[_edge("py", "cd", "result", "start")]
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._show_countdown_idle("g", "cd")
+        await manager._show_idle_countdowns()
+        await manager._execute_graph("g", "G", flow, {}, debug_overrides={"cd": {"start": True}})
+        assert manager._countdown_active("g", "cd")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_the_levels_read_with_the_idle_state_are_saved(clock: _Clock) -> None:
+    """Else a restart takes a start that stayed true as a new one."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        start = uuid.UUID(next(n for n in flow.nodes if n.id == "start").data["datapoint_id"])
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=True, quality="good", ts=None) if dp == start else None
+        for enabled in (False, True):
+            _rows(manager, _row(flow, enabled=enabled))
+            await manager.reload()
+        saved = json.loads(manager._db.execute_and_commit.await_args.args[1][0])["state"]["cd"]
+        assert saved["cd_prev_start"] is True and saved["cd_unread"] == []
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("boot", ["same", "another"])
+def test_a_countdown_restored_in_the_same_boot_is_saved_by_the_clock_as_it_now_is(clock: _Clock, boot: str) -> None:
+    """After another boot the row stays as it is: only its own clock tells what the target meant."""
+    state = CountdownState(total_s=3600, target=clock.now + 1800)
+    manager = _manager()
+    manager._boot_id = "same"
+    _restored(manager, {}, engine.to_persisted(state) | engine.target_to_persisted(state, clock.now, 0.0, boot, None))
+    manager._adopt_persisted_countdowns()
+    assert manager._countdown_active("g", "cd")
+    assert ("g" in manager._timer_dirty) is (boot == "same")
+
+
+@pytest.mark.parametrize("rewired", [False, True])
+def test_only_a_save_that_rewires_the_inputs_forgets_the_resting_levels(clock: _Clock, rewired: bool) -> None:
+    manager = _manager()
+    flow = _flow(extra_nodes=[node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})])
+    manager._graphs["g"] = ("G", True, flow)
+    manager._resume_countdowns()
+    state = CountdownState(rest={"start": True})
+    manager._countdowns["g"] = {"cd": state}
+    history = manager._countdown_histories[("g", "cd")] = engine.History(state)
+    saved = flow.model_copy(deep=True)  # any reload brings new objects, also for the sheets not saved
+    if rewired:
+        next(edge for edge in saved.edges if edge.targetHandle == "start").source = "other"
+    manager._graphs["g"] = ("G", True, saved)
+    manager._resume_countdowns()
+    assert state.rest == history._base.rest == ({} if rewired else {"start": True})
