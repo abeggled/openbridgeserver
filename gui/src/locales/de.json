@@ -35,7 +35,8 @@
     "password": "Passwort",
     "submit": "Anmelden",
     "submitting": "Anmelden …",
-    "logoAlt": "open bridge server"
+    "logoAlt": "open bridge server",
+    "celebrate": "Konfetti zum Geburtstag von open bridge server"
   },
   "setup": {
     "title": "Ersteinrichtung",
@@ -924,11 +925,35 @@
         },
         "port": {
           "title": "Port",
-          "description": "Modbus-TCP-Port (Standard: 502)"
+          "description": "Modbus-TCP-Port (Standard: 502, mit TLS: 802)"
         },
         "timeout": {
           "title": "Timeout (s)",
           "description": "Anfrage-Timeout in Sekunden"
+        },
+        "tls": {
+          "title": "TLS verwenden",
+          "description": "Verschlüsselte Verbindung nach Modbus/TCP Security (MBAP-Framing innerhalb von TLS, Standard-Port 802). Schlägt TLS fehl, wird nicht auf unverschlüsseltes Modbus TCP zurückgefallen."
+        },
+        "tls_verify": {
+          "title": "Serverzertifikat prüfen",
+          "description": "Prüft Zertifikatskette, Gültigkeit und Hostname des Servers. Nur für Testumgebungen oder Geräte mit selbstsigniertem Zertifikat deaktivieren."
+        },
+        "tls_ca_file": {
+          "title": "CA-Datei (PEM)",
+          "description": "Pfad zu einer eigenen CA auf dem OBS-Host bzw. im Container, z. B. /data/certs/ca.pem. Ist sie gesetzt, wird nur dieser CA vertraut; leer = Zertifikatsspeicher des Systems."
+        },
+        "tls_client_cert_file": {
+          "title": "Clientzertifikat (PEM)",
+          "description": "Optional: Pfad zum Clientzertifikat für gegenseitige Authentifizierung (mTLS). Wird auch bei deaktivierter Serverprüfung verwendet."
+        },
+        "tls_client_key_file": {
+          "title": "Privater Schlüssel (PEM)",
+          "description": "Pfad zum privaten Schlüssel des Clientzertifikats. Leer, wenn der Schlüssel in der Zertifikatsdatei enthalten ist."
+        },
+        "tls_client_key_password": {
+          "title": "Passwort des privaten Schlüssels",
+          "description": "Nur für verschlüsselte Schlüsseldateien."
         }
       },
       "SNMP": {
@@ -1383,6 +1408,9 @@
       "webhookDuplicateSlug": "Doppelte Slugs ignoriert: {slugs}",
       "webhookInvalidConfig": "Ungültige Instanz-Konfiguration",
       "haActionFailed": "Home Assistant hat {action} abgelehnt",
+      "modbusTlsConfigError": "TLS-Konfiguration ungültig: {error}",
+      "modbusTlsCertificateRejected": "TLS-Zertifikat von {host}:{port} abgelehnt: {reason}",
+      "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}",
       "streamSourceNoHost": "Kein Host konfiguriert",
       "streamSourceConnected": "Verbunden",
       "streamSourceDisconnected": "Getrennt",
@@ -1393,7 +1421,15 @@
       "configError": "Konfigurationsfehler: {error}",
       "configValidationError": "Konfigurations-Validierungsfehler: {error}",
       "connectOk": "Verbindung zu {type} erfolgreich",
-      "connectFailed": "Verbindungsversuch fehlgeschlagen"
+      "connectFailed": "Verbindungsversuch fehlgeschlagen",
+      "modbusTlsConfigError": "TLS-Konfiguration ungültig: {error}",
+      "modbusTlsCertificateRejected": "TLS-Zertifikat von {host}:{port} abgelehnt: {reason}",
+      "modbusTlsHandshakeFailed": "TLS-Verbindungsaufbau zu {host}:{port} fehlgeschlagen: {reason}",
+      "modbusTlsNoResponse": "TLS-Verbindung zu {host}:{port} aufgebaut, aber keine Modbus-Antwort: {reason}. Verlangt der Server ein Clientzertifikat, Zertifikat, Schlüssel und CA prüfen.",
+      "modbusConnectionClosed": "{host}:{port} hat die Verbindung ohne Modbus-Antwort geschlossen: {reason}",
+      "modbusGatewayOnly": "Das Gateway {host}:{port} antwortet, erreicht aber das Zielgerät nicht.",
+      "modbusUnitsSilent": "Verbindung zu {host}:{port} steht, aber keine abgefragte Unit-ID antwortet. Unit-ID prüfen oder suchen.",
+      "modbusUnitScanDone": "Suche nach Unit-IDs an {host}:{port} abgeschlossen."
     },
     "allowlist": {
       "bindingLabel": "Erlaubte Netze (CIDR)",
@@ -1579,6 +1615,32 @@
       "nameLabel": "Objektname",
       "resetName": "Vorschlag wiederherstellen: {name}",
       "nameHint": "Namen neuer Objekte lassen sich hier vor dem Import ändern."
+    },
+    "modbusTcp": {
+      "tlsVerifyDisabledHint": "Die Verbindung ist verschlüsselt, die Identität des Servers wird jedoch nicht geprüft.",
+      "unitIdLabel": "Unit-ID für den Test",
+      "unitIdHintTls": "Leer: Der Test fragt die Unit-IDs der aktiven Verknüpfungen ab.",
+      "unitIdHintPlain": "Leer: Ohne TLS prüft der Test nur den Verbindungsaufbau.",
+      "scanHint": "Die Suche liest die Unit-IDs 1–247 nacheinander, schreibt nichts und dauert bis zu etwa zwei Minuten.",
+      "scanStart": "Unit-ID suchen",
+      "scanCancel": "Suche abbrechen",
+      "scanFound": "Gefundene Unit-IDs:",
+      "scanUse": "Unit-ID {unit} für den Test übernehmen",
+      "scanNothingFound": "Keine Unit-ID gefunden.",
+      "scanGateway": "Für {n} Unit-IDs meldet das Gateway, dass das Zielgerät nicht erreichbar ist.",
+      "scanUntested": "{n} Unit-IDs wurden nicht geprüft.",
+      "scanState": {
+        "running": "Suche läuft: {scanned} von {total} Unit-IDs geprüft",
+        "done": "Suche beendet: {scanned} Unit-IDs geprüft",
+        "cancelled": "Suche abgebrochen: {scanned} von {total} Unit-IDs geprüft",
+        "failed": "Suche fehlgeschlagen: {scanned} von {total} Unit-IDs geprüft"
+      },
+      "units": {
+        "answered": "Antwort von Unit-ID: {units}",
+        "gateway": "Gateway antwortet, Zielgerät nicht erreichbar, Unit-ID: {units}",
+        "silent": "Keine Antwort von Unit-ID: {units}",
+        "untested": "Nicht geprüft, Unit-ID: {units}"
+      }
     }
   },
   "history": {
@@ -4464,5 +4526,30 @@
       "state": "Zustand",
       "busLoadHint": "Aktives Lesen sendet ein Telegramm; ein Gerät mit gesetztem Lese-Flag antwortet. Die passive Überwachung belastet den Bus nicht."
     }
+  },
+  "occasions": {
+    "birthday": "Heute wird open bridge server {n} Jahr alt! | Heute wird open bridge server {n} Jahre alt!",
+    "newYear": "Frohes neues Jahr!",
+    "lunarNewYear": "Frohes chinesisches Neujahr!",
+    "eidAlFitr": "Eid Mubarak – frohes Fest des Fastenbrechens!",
+    "passover": "Chag Pessach Sameach – frohes Pessachfest!",
+    "easter": "Frohe Ostern!",
+    "vesak": "Frohes Vesakfest!",
+    "eidAlAdha": "Eid Mubarak – frohes Opferfest!",
+    "roshHashanah": "Schana Tova – frohes Rosch ha-Schana!",
+    "diwali": "Frohes Diwali!",
+    "christmas": "Frohe Weihnachten!"
+  },
+  "occasionLinks": {
+    "newYear": "https://de.wikipedia.org/wiki/Neujahr",
+    "lunarNewYear": "https://de.wikipedia.org/wiki/Chinesisches_Neujahrsfest",
+    "eidAlFitr": "https://de.wikipedia.org/wiki/Fest_des_Fastenbrechens",
+    "passover": "https://de.wikipedia.org/wiki/Pessach",
+    "easter": "https://de.wikipedia.org/wiki/Ostern",
+    "vesak": "https://de.wikipedia.org/wiki/Vesakh",
+    "eidAlAdha": "https://de.wikipedia.org/wiki/Opferfest",
+    "roshHashanah": "https://de.wikipedia.org/wiki/Rosch_ha-Schana",
+    "diwali": "https://de.wikipedia.org/wiki/Diwali",
+    "christmas": "https://de.wikipedia.org/wiki/Weihnachten"
   }
 }
