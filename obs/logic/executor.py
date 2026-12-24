@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
-from obs.logic import alarm_ack, hems_surplus
+from obs.logic import alarm_ack, countdown, hems_surplus
 from obs.logic.booleans import to_bool
 from obs.logic.graph_analysis import TICK_BOUNDARY_NODE_TYPES, analyze_topology
 from obs.logic.models import FlowData, LogicNode
@@ -350,6 +350,18 @@ class GraphExecutor:
         self.event_input_handles: dict[str, set[str]] | None = None
         # The outputs of the run in progress, for blocks that look upstream (alarm_ack).
         self._run_outputs: dict[str, dict[str, Any]] = {}
+        # Set by LogicManager per graph run: what each countdown block shows
+        # (obs.logic.countdown.view, plus the pulses of the run that sends them).
+        self.countdowns: dict[str, dict[str, Any]] = {}
+        # The blocks this run is no event for, set by the manager for a run a
+        # countdown started for itself. An API Client, a Host Check or a
+        # Wake-on-LAN among them does not act and shows its last result
+        # (api_results); a Change Filter or an Edge Detection reports nothing
+        # and keeps what it remembers for the run of the event.
+        self.resting: set[str] = set()
+        self.api_results: dict[str, dict[str, Any]] = {}
+        # Told what a hems_surplus block sends, before the blocks behind it are evaluated.
+        self.on_hems_sent: Callable[[str, list[str]], None] | None = None
         self.app_config = app_config or {}
         self.input_capture = input_capture
         # Parsed/filtered calendar results are runtime-only and intentionally
@@ -616,6 +628,11 @@ class GraphExecutor:
                     # feeding it, and its output never depends on them within
                     # the run (a timer's level is read by the manager afterwards).
                     unresolved = []
+                if node.type == "countdown":
+                    # Its outputs follow the manager's state, not its inputs: a
+                    # failed duration must not swallow the end of a countdown. An
+                    # absent idle text means the configured one.
+                    unresolved = []
                 absorbed = False
                 if unresolved and node.type == "gate" and all(item[0] == "in" for item in unresolved):
                     enable = self._to_bool(inputs.get("enable"))
@@ -675,6 +692,10 @@ class GraphExecutor:
                 if node.type == "python_script":
                     inputs = {port: _replay_known_output_value(val) for port, val in inputs.items()}
                 result = self._eval_node(node, inputs)
+                if node.id in self.resting:
+                    result = self._at_rest(node, result)
+                if node.type == "hems_surplus" and self.on_hems_sent is not None:
+                    self.on_hems_sent(node.id, result["_emitted"])
                 if node.type == "datapoint_write" and _skips_unchanged(edge_map.get(node.id, {}), hems_only_on_change):
                     # A Write Object fed straight from a hems_surplus block with
                     # "output only on change" (and no trigger of its own) gets the
@@ -717,6 +738,18 @@ class GraphExecutor:
         if commit_memory:
             self._commit_memory_inputs(outputs, input_overrides, edge_map)
         return outputs
+
+    def _at_rest(self, node: LogicNode, result: dict[str, Any]) -> dict[str, Any]:
+        """*result* of a block that must not act in this run, though its trigger may be high."""
+        if node.type not in ("api_client", "host_check", "wake_on_lan") or not self._to_bool(result["_trigger"]):
+            return result
+        shown: dict[str, Any] = {}
+        if node.type == "api_client":
+            shown = {port: _replay_known_output_value(value) for port, value in self.api_results.get(node.id, {}).items()}
+        elif node.type == "host_check":
+            state = self.hysteresis_state.get(node.id) or {}
+            shown = {"reachable": state.get("hc_last_reachable", False), "latency_ms": state.get("hc_last_latency_ms")}
+        return {**result, **shown, "_trigger": False}
 
     @staticmethod
     def _resolve_effective_inputs(node: LogicNode, inputs: dict[str, Any], executor: GraphExecutor | None = None) -> dict[str, Any]:
@@ -2026,6 +2059,8 @@ class GraphExecutor:
                     # like "first value received" and fire a spurious pulse.
                     return {"out": prev_value, "changed": False}
                 value = inputs["in"]
+                if node.id in self.resting:
+                    return {"out": value, "changed": False}
                 has_prev = isinstance(state, dict) and "value" in state
                 # `value` is stored as an isolated deep copy — never the same
                 # object (or containing the same nested mutable objects) as
@@ -2144,6 +2179,8 @@ class GraphExecutor:
                     # manager re-run this node once the real value is known.
                     # Checked before "reset" because that input can be fed
                     # from the same unresolved source.
+                    return idle
+                if node.id in self.resting:
                     return idle
                 if self._to_bool(inputs.get("reset")):
                     # Reset wins over a value arriving on the same tick (same
@@ -2748,6 +2785,23 @@ class GraphExecutor:
                 # The manager starts and ends the pulse and hands each run the
                 # pulses that are on, so every run in between sees the level.
                 return {"out": node.id in self.active_pulses}
+
+            case "countdown":
+                # The manager owns the countdown (issue #1165): it reads the
+                # control inputs below before the run's writes, ticks the
+                # block in runs of its own and hands every run what it shows.
+                result = countdown.outputs(self.countdowns.get(node.id), d, inputs.get("default_text"))
+                result.update(
+                    {
+                        "_start": inputs.get("start"),
+                        "_stop": inputs.get("stop"),
+                        "_pause": inputs.get("pause"),
+                        "_hours": inputs.get("hours"),
+                        "_minutes": inputs.get("minutes"),
+                        "_seconds": inputs.get("seconds"),
+                    }
+                )
+                return result
 
             case "value_sequence":
                 # The manager owns the async task; execution only exposes the

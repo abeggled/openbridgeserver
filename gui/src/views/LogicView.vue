@@ -462,6 +462,7 @@ const nodeTypeComponents = {
   math_formula: _generic, math_map: _generic,
   // Timer
   timer_delay: _generic, timer_pulse: _generic, timer_cron: _generic, datetime: _generic,
+  countdown: _generic,
   value_sequence: _generic,
   // AI
   ai_logic: _generic,
