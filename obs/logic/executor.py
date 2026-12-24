@@ -423,26 +423,34 @@ class GraphExecutor:
             outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
         )
 
-    def _alarm_input_is_pulse(self, node_id: str) -> bool:
-        """Whether an alarm_ack's ``alarm`` input is fed by an impulse (#1588).
+    def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None) -> tuple[bool, bool]:
+        """How impulses feed an alarm_ack's ``alarm`` input (#1588): ``(only, fired)``.
 
-        It is when an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
-        output lies upstream of it.
+        An impulse is an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
+        output. *only*: every path to the input passes one, so the input holds
+        no level. *fired*: one of them is true in *outputs* (of the run in
+        progress), so a true at the input is a new alarm even beside a level.
         """
         node_types = {node.id: node.type for node in self.flow.nodes}
         incoming: dict[str, list[Any]] = {}
         for edge in self.flow.edges:
             incoming.setdefault(edge.target, []).append(edge)
         pending = [edge for edge in incoming.get(node_id, []) if (edge.targetHandle or "in") == "alarm"]
+        only, fired = bool(pending), False
         seen: set[str] = set()
         while pending:
             edge = pending.pop()
             if edge.sourceHandle == "changed" or (node_types.get(edge.source), edge.sourceHandle) in _ALARM_PULSE_OUTPUTS:
-                return True
-            if edge.source not in seen:
-                seen.add(edge.source)
-                pending.extend(incoming.get(edge.source, []))
-        return False
+                fired = fired or self._to_bool((outputs or {}).get(edge.source, {}).get(edge.sourceHandle))
+                continue
+            if edge.source in seen:
+                continue
+            seen.add(edge.source)
+            if edge.source in incoming:
+                pending.extend(incoming[edge.source])
+            else:
+                only = False  # a source reached past no impulse: a level
+        return only, fired
 
     def execute(
         self,
@@ -3065,6 +3073,7 @@ class GraphExecutor:
                 # object would use up the edge where no notification can go out.
                 state = self.hysteresis_state.setdefault(node.id, {})
                 arrived = self.event_input_handles.get(node.id, set()) if self.event_input_handles is not None else None
+                pulse_only, pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs)
                 return alarm_ack.evaluate(
                     d,
                     inputs,
@@ -3073,7 +3082,8 @@ class GraphExecutor:
                     tick=bool(inputs.get("_tick")),
                     arrived=arrived,
                     level_alarm=self._alarm_input_is_level(node.id, self._run_outputs),
-                    pulse_alarm=self._alarm_input_is_pulse(node.id),
+                    pulse_alarm=pulse_only,
+                    pulse_fired=pulse_fired,
                 )
 
             case "consumption_counter":

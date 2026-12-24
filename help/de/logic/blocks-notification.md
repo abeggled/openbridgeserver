@@ -59,7 +59,7 @@ Den Ausgang **Melden** auf den Trigger und **Text** auf den Nachricht-Eingang ei
 
 | Eingang | Bedeutung |
 |---|---|
-| **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. Ein Impuls, z. B. von einem **Trigger**, einer **Flankenerkennung** oder dem Ausgang **Geändert**, meldet nach einer Quittierung jedes Mal einen neuen Alarm; ein solcher Alarm endet nur mit der Quittierung. |
+| **Alarm** | Wahr = Alarmbedingung liegt an. Ein leerer Wert ändert nichts. Ein Impuls, z. B. von einem **Trigger**, einer **Flankenerkennung** oder dem Ausgang **Geändert**, meldet nach einer Quittierung jedes Mal einen neuen Alarm. Stammt **Alarm** nur aus Impulsen, endet ein solcher Alarm nur mit der Quittierung; kommt daneben, z. B. über **ODER**, ein Objekt hinzu, beendet dessen Wert falsch einen Alarm mit *Alarm erlischt von selbst* weiterhin. |
 | **Quittierung** | Quittiert beim Wechsel von falsch auf wahr. Ein Objekt, das wahr bleibt, quittiert keinen späteren Alarm; es muss zuerst wieder falsch werden. Hatte das Objekt bisher keinen Wert, gilt sein erster Wert nur als Ausgangswert und quittiert nicht. Ein Impuls, z. B. von einem **Trigger**, quittiert jedes Mal. |
 | **Nachricht** | Ersetzt den eingestellten Meldungstext, solange er einen Wert hat. |
 | **Intervall (min)** | Ersetzt das eingestellte Wiederholintervall, solange er eine Zahl grösser 0 hat. |
@@ -104,7 +104,9 @@ Telegrammen. Eine Wiederholung, die gerade versendet wird, geht auch beim Speich
 Logikblatts noch hinaus. Bei einer Wiederholung und beim Abgleich nach dem Start wirken nur die
 Bausteine, die vom Baustein aus erreicht werden: Die übrigen Zweige des Logikblatts schreiben
 dabei nichts, senden keine Anfrage, kein Wake-on-LAN, keinen Host-Check und keine Meldung und
-starten keine Wertesequenz und keinen Verzögerungs- oder Impuls-Timer.
+starten keine Wertesequenz und keinen Verzögerungs- oder Impuls-Timer. Ihre Bausteine behalten
+ihren Zustand, z. B. erkennt ein **Änderungsfilter** eine Änderung erst mit ihrem eigenen
+Telegramm, und ein **Host Check** gibt sein letztes Ergebnis weiter.
 
 Steht der Alarm beim Speichern des Logikblatts oder beim Start schon an, meldet der Baustein
 ihn erst beim nächsten Telegramm des Objekts. Ein gespeicherter Wert allein löst keine

@@ -55,7 +55,7 @@ Connect **Report** to the trigger and **Text** to the message input of a
 
 | Input | Meaning |
 |---|---|
-| **Alarm** | True = the alarm condition is present. An empty value changes nothing. A pulse, e.g. from a **Trigger**, an **Edge Detection** or the **Changed** output, reports a new alarm every time after an acknowledgement; such an alarm ends only with the acknowledgement. |
+| **Alarm** | True = the alarm condition is present. An empty value changes nothing. A pulse, e.g. from a **Trigger**, an **Edge Detection** or the **Changed** output, reports a new alarm every time after an acknowledgement. If **Alarm** comes from pulses only, such an alarm ends only with the acknowledgement; if an object joins them, e.g. through **OR**, its value false still ends an alarm with *Alarm clears by itself*. |
 | **Acknowledge** | Acknowledges on a change from false to true. An object that stays true does not acknowledge a later alarm; it has to become false first. If the object had no value so far, its first value is only a starting point and does not acknowledge. A pulse, e.g. from a **Trigger**, acknowledges every time. |
 | **Message** | Replaces the configured message text while it has a value. |
 | **Interval (min)** | Replaces the configured repeat interval while it holds a number greater than 0. |
@@ -99,7 +99,9 @@ pulses is no all-clear, nor is that of the **Changed** output of **Read Object**
 telegrams. A repetition being sent when the logic sheet is saved still goes out. A repetition
 and the comparison after a start act only on the blocks reached from the block: the other
 branches of the logic sheet write nothing then, send no request, Wake-on-LAN, host check or
-message, and start no value sequence and no delay or pulse timer.
+message, and start no value sequence and no delay or pulse timer. Their blocks keep their state:
+a **Change Filter**, for example, sees a change only with its own telegram, and a **Host Check**
+passes on its last result.
 
 If the alarm is already present when the logic sheet is saved or at start, the block reports it
 only with the object's next telegram. A stored value alone does not trigger a first report.

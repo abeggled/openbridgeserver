@@ -109,6 +109,7 @@ def evaluate(
     arrived: set[str] | None = None,
     level_alarm: bool = True,
     pulse_alarm: bool = False,
+    pulse_fired: bool = False,
 ) -> dict[str, Any]:
     """Advance the alarm by one run and return the block's outputs.
 
@@ -117,9 +118,12 @@ def evaluate(
     inputs whose value arrived in this run; ``None`` means all of them.
     ``level_alarm`` tells whether a cached ``alarm`` value is an object's
     level (true) or may be the resting value of a pulse source (false).
-    ``pulse_alarm`` tells that the ``alarm`` input is fed by an impulse: each
-    true that arrives is a new alarm, and the input holds no level, so no
-    false ends an episode; only the acknowledgement does.
+    ``pulse_alarm`` tells that only impulses feed the ``alarm`` input: it
+    holds no level, so no false ends an episode; only the acknowledgement
+    does. ``pulse_fired`` tells that an impulse upstream fired in this run.
+    A true that arrives from an impulse is a new alarm and leaves the level
+    of the input as it was: beside an object's level, that level still ends
+    an auto alarm the object started.
     """
     previous_alarm = state.get("alarm_level")
     previous_ack = state.get("ack_level")
@@ -130,11 +134,13 @@ def evaluate(
         # report goes out, does a known false object level count, e.g. a sensor
         # that cleared while the server was down.
         alarm_in = None
+    pulse = alarm_in is not None and to_bool(alarm_in) is True and (pulse_alarm or pulse_fired)
     if pulse_alarm:
-        # An impulse holds no level: it counts in its own run only.
+        # Only impulses: the input holds no level, nor did it in a level stored before.
         previous_alarm = False if previous_alarm is not None else None
-        alarm_in = True if alarm_in is not None and to_bool(alarm_in) is True else None
-    alarm = previous_alarm if alarm_in is None else to_bool(alarm_in)
+        if not pulse:
+            alarm_in = None
+    alarm = previous_alarm if alarm_in is None or pulse else to_bool(alarm_in)
     ack_in = inputs.get("ack")
     if arrived is not None and "ack" not in arrived and previous_ack is not None and to_bool(ack_in) is not False:
         # A cached true only sets a baseline that is still unknown. A false
@@ -142,13 +148,13 @@ def evaluate(
         # a release never acknowledges, it only re-arms the next pulse.
         ack_in = None
     ack = previous_ack if ack_in is None else to_bool(ack_in)
-    state["alarm_level"] = False if pulse_alarm and alarm is not None else alarm
+    state["alarm_level"] = alarm
     state["ack_level"] = ack
 
     # Only an observed change from false counts: the first known level, from
     # an earlier press or an object without a value until now, is a baseline.
     ack_edge = ack is True and previous_ack is False
-    rising = alarm is True and previous_alarm is not True
+    rising = pulse or (alarm is True and previous_alarm is not True)
     falling = alarm is False and previous_alarm is True
     latching = config.get("clear_mode", CLEAR_LATCHING) != CLEAR_AUTO
 

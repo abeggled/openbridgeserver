@@ -310,7 +310,7 @@ def test_each_pulse_after_an_acknowledgement_starts_a_new_alarm():
     assert _pulse(block, ack=True)["active"] is False  # acknowledged, and a pulse holds no level
     _pulse(block, ack=False)
     assert fired(_pulse(block, alarm=True)) == "Alarm"
-    assert block.state["alarm_level"] is False
+    assert block.state["alarm_level"] is None  # an impulse leaves no level
 
 
 def test_the_resting_false_of_a_pulse_ends_no_alarm():
@@ -324,3 +324,18 @@ def test_a_level_left_from_before_counts_as_no_pulse():
     block = Block()
     block.state.update(alarm_level=True, ack_level=False)  # stored while the input was a level
     assert fired(_pulse(block, alarm=True)) == "Alarm"
+
+
+def test_a_fired_pulse_beside_a_level_keeps_the_level():
+    block = Block(clear_mode="auto", end_message="Ende")
+
+    def run(**inputs) -> dict:
+        fired_now = inputs.pop("fired", False)
+        return alarm_ack.evaluate(block.config, inputs, block.state, block.now, tick=False, arrived=set(inputs), pulse_fired=fired_now)
+
+    run(alarm=False, ack=False)
+    assert fired(run(alarm=True, fired=True)) == "Alarm"
+    assert block.state["alarm_level"] is False  # the object's level is still false
+    run(ack=True)  # acknowledged: the alarm ends at once
+    assert fired(run(alarm=True)) == "Alarm"  # the object itself goes true: a new alarm
+    assert fired(run(alarm=False)) == "Ende"

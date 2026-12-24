@@ -852,6 +852,50 @@ def _contains_opaque_tag(v: Any) -> bool:
     return False
 
 
+def _host_check_config_sig(host: str, timeout_s: float, count: int) -> str:
+    """The settings a stored host_check result belongs to."""
+    return f"{host}\0{timeout_s:g}\0{count}"
+
+
+def _outside_writes_scope(flow: FlowData, writes_from: str | None) -> frozenset[str]:
+    """The blocks a run of *writes_from*'s own clock leaves alone: all not downstream of it."""
+    if writes_from is None:
+        return frozenset()
+    edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
+    return frozenset(node.id for node in flow.nodes) - _downstream_closure({writes_from}, edges)
+
+
+class _ScopedState:
+    """A run's view of a per-node state dict that keeps the blocks outside its scope unchanged.
+
+    Those blocks run on a copy of their state, which the run drops; the others
+    share the live entries. ``commit`` brings over only the entries the run
+    itself replaced or removed, so a run of the same sheet that overlapped
+    with it keeps what it wrote.
+    """
+
+    def __init__(self, live: dict[str, Any], outside: frozenset[str]) -> None:
+        self.live = live
+        self.outside = outside
+        self.view = dict(live)
+        self.view.update(_safe_deepcopy_state({key: value for key, value in live.items() if key in outside}))
+        self._initial = {key: value for key, value in self.view.items() if key not in outside}
+
+    def commit(self) -> None:
+        for key, value in self.view.items():
+            if key not in self.outside and self._initial.get(key, _NO_STATE) is not value:
+                self.live[key] = value
+        for key in self._initial.keys() - self.view.keys():
+            self.live.pop(key, None)
+
+
+_NO_STATE = object()
+
+
+def _scoped(live: dict[str, Any], outside: frozenset[str]) -> _ScopedState | None:
+    return _ScopedState(live, outside) if outside else None
+
+
 def _safe_deepcopy_state(state: dict[str, Any]) -> dict[str, Any]:
     """Deep-copy a per-node state dict (hyst/graph_state) without letting one
     node's non-deep-copyable stored value (e.g. a Memory node holding a
@@ -4456,7 +4500,13 @@ class LogicManager:
         ical_app_config = dict(self._app_config)
         # One instant for every ###VAR### of this logic run (#1301).
         api_time_snapshot = make_time_snapshot(ical_app_config, execute_now)
-        graph_state = self._node_state.setdefault(graph_id, {})
+        # The run of a block's own clock (writes_from, alarm_ack) acts only on
+        # that block's branch: the other branches send no request, packet or
+        # message, start no value sequence or timer and write nothing, and
+        # their state stays as it was, for the next run of their own events.
+        outside_scope = _outside_writes_scope(flow, writes_from)
+        scoped_node_state = _scoped(self._node_state.setdefault(graph_id, {}), outside_scope)
+        graph_state = self._node_state[graph_id] if scoped_node_state is None else scoped_node_state.view
         # One level per pulse for every pass of this run.
         active_pulses = self._active_pulses(graph_id)
         timer_epoch = self._timer_epochs.setdefault(graph_id, object())
@@ -4798,7 +4848,14 @@ class LogicManager:
                 }
 
         # ── Pre-fetch iCal URLs (refresh only when cache is stale) ───────────
-        hyst = self._hysteresis.setdefault(graph_id, {})
+        scoped_hyst = _scoped(self._hysteresis.setdefault(graph_id, {}), outside_scope)
+        hyst = self._hysteresis[graph_id] if scoped_hyst is None else scoped_hyst.view
+
+        def _commit_scoped_state() -> None:
+            for scoped in (scoped_hyst, scoped_node_state):
+                if scoped is not None:
+                    scoped.commit()
+
         refreshed_ical_nodes: set[str] = set()
         ical_variable_errors: dict[str, str] = {}
 
@@ -5078,13 +5135,6 @@ class LogicManager:
         for _e in flow.edges:
             _effective_edge_by_target[(_e.target, _e.targetHandle or "in")] = _e
         _effective_edges = list(_effective_edge_by_target.values())
-        # The run of a block's own clock (writes_from, alarm_ack) acts only on
-        # that block's branch: the other branches send no request, packet or
-        # message, start no value sequence or timer and write nothing, and keep
-        # their trigger levels for the next run.
-        outside_scope = (
-            frozenset() if writes_from is None else frozenset(n.id for n in flow.nodes) - _downstream_closure({writes_from}, _effective_edges)
-        )
         _change_filter_ids = {n.id for n in flow.nodes if n.type == "change_filter"}
         _rollback_source_ids = unseeded_read_ids | (random_value_ids if needs_random_value_snapshot else set())
         _potential_no_result_mapping_ids = {
@@ -5176,6 +5226,7 @@ class LogicManager:
         except Exception:
             logger.exception("Graph %s (%s) execution error", graph_id, name)
             self._undo_hems_run(graph_id, flow, run_tag)  # nothing was published
+            _commit_scoped_state()
             return {}
 
         for ical_error_id, ical_error in ical_variable_errors.items():
@@ -6537,9 +6588,29 @@ class LogicManager:
             _freshness_settled_async_ids.add(node.id)
             return True
 
+        def _host_check_outside_scope(node: Any, target_set: set[str]) -> bool:
+            # No ping outside the run's scope, but the last result for the
+            # current settings, as a run without a new ping would pass on.
+            out = outputs.get(node.id, {})
+            last = hyst.get(node.id, {})
+            timeout_s, count = _normalise_host_check_ping_config(node.data.get("timeout_s"), node.data.get("count"))
+            config_sig = _host_check_config_sig((node.data.get("host") or "").strip(), timeout_s, count)
+            if (
+                GraphExecutor._to_bool(out.get("_trigger"))
+                and last.get("hc_prev_trigger")
+                and last.get("hc_config_sig") == config_sig
+                and last.get("hc_runtime_token") == _HOST_CHECK_RUNTIME_TOKEN
+            ):
+                outputs[node.id]["reachable"] = last.get("hc_last_reachable", False)
+                outputs[node.id]["latency_ms"] = last.get("hc_last_latency_ms")
+                target_set.add(node.id)
+                return True
+            _settle_outside_scope(node)
+            return False
+
         async def _run_host_check_node(node: Any, target_set: set[str], log_suffix: str = "") -> bool:
-            if _settle_outside_scope(node):
-                return False
+            if node.id in outside_scope:
+                return _host_check_outside_scope(node, target_set)
             out = outputs.get(node.id, {})
             hyst_hc = hyst.setdefault(node.id, {})
             is_triggered = GraphExecutor._to_bool(out.get("_trigger"))
@@ -6558,7 +6629,7 @@ class LogicManager:
                 return False
             try:
                 timeout_s, count = _normalise_host_check_ping_config(node.data.get("timeout_s"), node.data.get("count"))
-                config_sig = f"{host}\0{timeout_s:g}\0{count}"
+                config_sig = _host_check_config_sig(host, timeout_s, count)
             except Exception:
                 logger.exception("Graph %s: host_check %s failed", graph_id[:8], host)
                 target_set.add(node.id)
@@ -8861,6 +8932,7 @@ class LogicManager:
                 )
 
         # ── Persist node state (statistics / hysteresis) to DB ───────────
+        _commit_scoped_state()
         await self._persist_node_state(graph_id)
 
         # Select each node's capture from the execution pass whose output was

@@ -21,9 +21,10 @@ import httpx
 import pytest
 
 from obs.adapters.message.providers.base import MessageSendResult
+from obs.core.event_bus import DataValueEvent
 from obs.logic import alarm_ack
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import LogicManager
+from obs.logic.manager import LogicManager, _scoped, _ScopedState
 from obs.logic.models import FlowData
 from tests.unit.conftest import edge, node
 
@@ -1012,27 +1013,167 @@ async def test_a_pulse_while_the_alarm_is_open_starts_no_new_episode():
 
 
 @pytest.mark.parametrize(
-    ("nodes", "edges", "pulse"),
+    ("nodes", "edges", "fired_outputs", "expected"),
     [
-        # A Trigger behind another block.
+        # A Trigger beside a Read Object: no impulse input only, fired when it is true.
         (
-            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("and", "and", {})],
-            [edge("ra", "and", "value", "in1"), edge("cron", "and", "trigger", "in2"), edge("and", "aa", "out", "alarm")],
-            True,
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
+            [edge("ra", "or", "value", "in1"), edge("cron", "or", "trigger", "in2"), edge("or", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}},
+            (False, True),
         ),
-        ([node("ed", "edge_detect", {})], [edge("ed", "aa", "rising", "alarm")], True),
-        ([node("ra", "datapoint_read", {"datapoint_id": ALARM_DP})], [edge("ra", "aa", "changed", "alarm")], True),
+        # ... and an idle Trigger has not fired.
+        (
+            [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
+            [edge("ra", "or", "value", "in1"), edge("cron", "or", "trigger", "in2"), edge("or", "aa", "out", "alarm")],
+            {"cron": {"trigger": False}},
+            (False, False),
+        ),
+        # Impulses only, also behind another block and on two paths.
+        (
+            [node("ed", "edge_detect", {}), node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("or", "or", {}), node("not", "not", {})],
+            [
+                edge("ed", "or", "rising", "in1"),
+                edge("ra", "or", "changed", "in2"),
+                edge("or", "not", "out", "in"),
+                edge("not", "aa", "out", "alarm"),
+            ],
+            None,
+            (True, False),
+        ),
         # A level that the port type calls a trigger, e.g. "Tagsüber", is none.
-        ([node("sun", "astro_sun", {})], [edge("sun", "aa", "is_day", "alarm")], False),
-        # A Read Object reached twice: no pulse, and the loop ends.
+        ([node("sun", "astro_sun", {})], [edge("sun", "aa", "is_day", "alarm")], None, (False, False)),
+        # A Read Object reached twice: no impulse, and the loop ends.
         (
             [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("and", "and", {})],
             [edge("ra", "and", "value", "in1"), edge("ra", "and", "value", "in2"), edge("and", "aa", "out", "alarm")],
-            False,
+            None,
+            (False, False),
         ),
-        # Only the alarm input counts.
-        ([node("cron", "timer_cron", {})], [edge("cron", "aa", "trigger", "ack")], False),
+        # Only the alarm input counts; an unwired one is fed by nothing.
+        ([node("cron", "timer_cron", {})], [edge("cron", "aa", "trigger", "ack")], None, (False, False)),
     ],
 )
-def test_the_alarm_input_is_a_pulse_behind_an_event_output(nodes, edges, pulse):
-    assert GraphExecutor(_level_flow(nodes, edges), {})._alarm_input_is_pulse("aa") is pulse
+def test_the_alarm_input_knows_its_impulses(nodes, edges, fired_outputs, expected):
+    assert GraphExecutor(_level_flow(nodes, edges), {})._alarm_pulse_input("aa", fired_outputs) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_cron", [False, True])
+async def test_an_object_level_beside_a_trigger_still_ends_its_auto_alarm(with_cron):
+    nodes = [node("or", "or"), *([node("cron", "timer_cron", {"cron": "0 12 * * *"})] if with_cron else [])]
+    edges = [edge("ra", "or", "value", "in1"), *([edge("cron", "or", "trigger", "in2")] if with_cron else []), edge("or", "aa", "out", "alarm")]
+    flow = _flow(nodes, edges, clear_mode="auto", end_message="Ende")
+    flow.edges.pop(0)  # the alarm comes through the OR only
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, False)
+    await sheet.event(ALARM_DP, True)
+    cleared = await sheet.event(ALARM_DP, False)
+    assert (cleared["aa"]["active"], cleared["aa"]["unacked"]) == (False, False)
+    assert sheet.sent == ["Leckage Keller", "Ende"]
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_beside_an_object_level_reports_after_each_acknowledgement():
+    nodes = [node("or", "or"), node("cron", "timer_cron", {"cron": "0 12 * * *"})]
+    edges = [edge("ra", "or", "value", "in1"), edge("cron", "or", "trigger", "in2"), edge("or", "aa", "out", "alarm")]
+    flow = _flow(nodes, edges, clear_mode="auto")
+    flow.edges.pop(0)
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, False)
+    await sheet.event(ACK_DP, False)
+    await sheet.run({"cron": {"trigger": True}})
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert acknowledged["aa"]["active"] is False  # the object level is false: the alarm ends
+    await sheet.event(ACK_DP, False)
+    await sheet.run({"cron": {"trigger": True}})
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+
+
+# ── Review round 8 of #1591 ────────────────────────────────────────────────
+
+
+def _flow_with_filter(source: str, target: str) -> FlowData:
+    return _flow(
+        [
+            node("sensor", "datapoint_read", {"datapoint_id": source}),
+            node("filter", "change_filter"),
+            node("writer", "datapoint_write", {"datapoint_id": target}),
+        ],
+        [edge("sensor", "filter", "value", "in"), edge("filter", "writer", "changed", "trigger"), edge("filter", "writer", "out", "value")],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat_first", [False, True])
+async def test_a_repetition_leaves_a_change_in_another_branch_to_its_event(repeat_first):
+    source, target = str(uuid.uuid4()), str(uuid.uuid4())
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False, source: False}, _flow_with_filter(source, target))
+    await sheet.event(ALARM_DP, True)
+    assert _written(sheet, target) == [False]
+    sheet.manager._event_bus.publish.reset_mock()
+    sheet.values[source] = True  # in the registry, its event still to come
+    if repeat_first:
+        await _repeat(sheet)
+        assert sheet.sent == ["Leckage Keller", "Leckage Keller"] and _written(sheet, target) == []
+    await sheet.manager._on_value_event(DataValueEvent(datapoint_id=uuid.UUID(source), value=True, quality="good", source_adapter="test"))
+    assert _written(sheet, target) == [True]
+
+
+def _host_flow(target: str, **host) -> FlowData:
+    return _flow(
+        [
+            node("on", "const_value", {"value": "true", "data_type": "boolean"}),
+            node("ping", "host_check", {"host": "192.0.2.1", **host}),
+            node("and", "and"),
+            node("write", "datapoint_write", {"datapoint_id": target}),
+        ],
+        [
+            edge("on", "ping", "value", "trigger"),
+            edge("ping", "and", "reachable", "in1"),
+            edge("aa", "and", "active", "in2"),
+            edge("and", "write", "out", "value"),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "written"),
+    [
+        (None, [True]),  # the last result goes on, without a new ping
+        ({"count": 3}, [False]),  # it belongs to other settings: no result
+        ("trigger", [False]),  # the host check is not triggered: no result either
+    ],
+)
+async def test_a_repetition_passes_on_the_last_host_check_result(monkeypatch, change, written):
+    ping = AsyncMock(return_value=(True, 1.0))
+    monkeypatch.setattr("obs.logic.manager._ping_host", ping)
+    target = str(uuid.uuid4())
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, _host_flow(target))
+    await sheet.event(ALARM_DP, True)
+    assert _written(sheet, target) == [True]
+    sheet.manager._event_bus.publish.reset_mock()
+    if change == "trigger":
+        next(n for n in sheet.flow.nodes if n.id == "on").data["value"] = "false"
+    elif change is not None:
+        next(n for n in sheet.flow.nodes if n.id == "ping").data.update(change)
+    await _repeat(sheet)
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+    assert ping.await_count == 1
+    assert _written(sheet, target) == written
+
+
+def test_a_scoped_state_brings_over_only_what_the_run_changed():
+    kept, replaced, removed, other = {"n": 1}, {"n": 2}, {"n": 3}, {"n": 4}
+    live = {"kept": kept, "replaced": replaced, "removed": removed, "outside": other}
+    scoped = _ScopedState(live, frozenset({"outside"}))
+    scoped.view["outside"]["n"] = 99  # a block outside the scope works on a copy
+    scoped.view["replaced"] = {"n": 20}
+    scoped.view["added"] = {"n": 5}
+    del scoped.view["removed"]
+    scoped.view["kept"]["n"] = 10  # shared with the live entry
+    live["kept"] = {"n": 11}  # meanwhile replaced by an overlapping run
+    scoped.commit()
+    assert live == {"kept": {"n": 11}, "replaced": {"n": 20}, "outside": {"n": 4}, "added": {"n": 5}}
+    assert _scoped(live, frozenset()) is None
