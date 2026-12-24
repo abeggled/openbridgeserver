@@ -828,6 +828,12 @@ async def import_db(
         if db_disconnected:
             await db.connect()
             db_disconnected = False
+        try:
+            from obs.logic.manager import get_logic_manager
+
+            get_logic_manager().restore_failed()
+        except Exception:
+            logger.exception("Logic engine: resuming after a failed DB restore failed")
         if knx_health_suspended:
             # The restore failed: the diagnostics run on with the database that is back now.
             try:

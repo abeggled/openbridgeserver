@@ -1545,10 +1545,12 @@ async def test_import_db_failed_restore_restarts_knx_diagnostics(monkeypatch, tm
     fake_file = MagicMock()
     fake_file.read = AsyncMock(return_value=b"SQLite format 3\x00" + b"x" * 1024)
     suspend = AsyncMock(side_effect=RuntimeError("knx stop failed") if suspend_fails else None)
+    logic_manager = MagicMock(stop=AsyncMock())
+    logic_manager.restore_failed.side_effect = RuntimeError("logic engine failed") if suspend_fails else None
 
     with (
         patch("obs.adapters.registry.stop_all", new_callable=AsyncMock),
-        patch("obs.logic.manager.get_logic_manager", return_value=MagicMock(stop=AsyncMock())),
+        patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
         patch("obs.knx_health.service.suspend_knx_health", suspend),
         patch("obs.knx_health.service.resume_knx_health", AsyncMock(side_effect=RuntimeError("knx restart failed"))) as resume,
         patch.object(config_api, "AuditLogWriter", MagicMock(return_value=MagicMock(write_contract=AsyncMock()))),
@@ -1560,6 +1562,8 @@ async def test_import_db_failed_restore_restarts_knx_diagnostics(monkeypatch, tm
     suspend.assert_awaited_once()
     # Not suspended: nothing to restart.
     assert resume.await_count == (0 if suspend_fails else 1)
+    logic_manager.stop.assert_awaited_once_with(restoring=True)
+    logic_manager.restore_failed.assert_called_once_with()  # the logic saves its state again
 
 
 # ===========================================================================

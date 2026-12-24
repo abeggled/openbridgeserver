@@ -4232,7 +4232,7 @@ def test_a_restored_backup_resumes_its_countdown_on_the_same_manager(clock: _Clo
             assert not manager._countdowns_adopted
         else:
             manager._hysteresis["g"] = {"hyst": True}
-        await manager.stop()
+        await manager.stop(restoring=True)
         _rows(manager, backup)
         await manager.start()
         await _settle(manager)
@@ -4651,11 +4651,42 @@ def test_a_run_that_outlasts_stop_is_saved_unless_the_database_is_replaced(clock
         gate.release.set()
         await waiting
         assert (manager._db.execute_and_commit.await_count > writes) is not restoring
-        assert manager._countdown_active("g", "cd") is not restoring
-        # The restore failed, nothing started again: what runs from now on is saved.
+        manager.restore_failed()  # the sheets are still the old ones
         await manager._execute_graph("g", "G", flow, _event("start", True))
         assert manager._countdown_active("g", "cd") and manager._db.execute_and_commit.await_count > writes
         await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_a_run_begun_while_the_database_is_replaced_leaves_the_backup_alone(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also its event goes no further through the sheets."""
+    gate = _Gate()
+    monkeypatch.setattr("obs.logic.manager._ping_host", gate)
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _with_ping("start", seconds=60)
+        _rows(manager, _row(flow))
+        await manager.start()
+        await manager.stop(restoring=True)
+        start = uuid.UUID(next(n for n in flow.nodes if n.id == "start").data["datapoint_id"])
+        manager._graphs["h"] = ("H", True, flow)
+        event = DataValueEvent(datapoint_id=start, value=True, quality="good", source_adapter="mqtt")
+        waiting = asyncio.create_task(manager._on_value_event(event))
+        await asyncio.wait_for(gate.entered.wait(), 2)
+        backup = {"cd": engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 1800))}
+        _rows(manager, _row(flow, state=backup))
+        await manager.start()
+        await _settle(manager)  # the resumed countdown shows itself
+        manager._graphs["h"] = ("H", True, flow)
+        writes = manager._db.execute_and_commit.await_count
+        gate.release.set()
+        await waiting
+        assert engine.remaining(manager._countdowns["g"]["cd"], clock.now) == 1800
+        assert "h" not in manager._countdowns
+        assert manager._db.execute_and_commit.await_count == writes
+        await manager.stop()
 
     asyncio.run(exercise())
 
@@ -4715,23 +4746,74 @@ def test_an_object_without_a_value_counts_as_false_for_the_level(clock: _Clock) 
     asyncio.run(exercise())
 
 
+async def _initialized(manager: LogicManager, flow: FlowData, read: str, value: object) -> None:
+    dp = uuid.UUID(next(n for n in flow.nodes if n.id == read).data["datapoint_id"])
+    await manager._on_value_event(DataValueEvent(datapoint_id=dp, value=value, quality="good", source_adapter="logic", initialization=True))
+
+
+@pytest.mark.parametrize("own", [False, True])
 @pytest.mark.parametrize("value", [False, True])
-def test_a_pause_that_an_initialization_pass_ends_lets_the_countdown_go_on(clock: _Clock, value: bool) -> None:
+def test_a_pause_follows_what_an_initialization_pass_writes(clock: _Clock, value: bool, own: bool) -> None:
+    """Of another sheet, or of its own, whose event the sheet skips."""
+
     async def exercise() -> None:
         manager = _manager()
         flow = _flow(seconds=60)
         manager._graphs["g"] = ("G", True, flow)
-        state = CountdownState(total_s=60, paused_left=30.0, paused=True)
+        state = CountdownState(total_s=60, paused_left=30.0, paused=True) if not value else CountdownState(total_s=60, target=clock.now + 30)
         manager._countdowns["g"] = {"cd": state}
-        pause = uuid.UUID(next(n for n in flow.nodes if n.id == "pause").data["datapoint_id"])
-        await manager._on_value_event(DataValueEvent(datapoint_id=pause, value=value, quality="good", source_adapter="logic", initialization=True))
-        assert state.paused is value
-        assert engine.remaining(state, clock.now) == 30
-        assert value or ("g", "cd") in manager._countdown_tasks
-        # A sheet without a countdown, and one the pass has found gone.
-        manager._countdowns.clear()
-        await manager._release_countdowns("g", {str(pause): False})
-        await manager._release_countdowns("gone", {str(pause): False})
+        if own:
+            manager._bulk_init_pending.add("g")
+        await _initialized(manager, flow, "pause", value)
+        assert state.paused is value and engine.remaining(state, clock.now) == 30
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("handle", ["start", "stop"])
+def test_a_level_an_initialization_pass_writes_is_no_event(clock: _Clock, handle: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        other = node("other", "datapoint_read", {"datapoint_id": str(uuid.uuid4())})
+        flow = _flow(seconds=60, extra_nodes=[other])
+        by_dp = {n.data["datapoint_id"]: n.id for n in flow.nodes if n.type == "datapoint_read"}
+        values: dict[str, object] = {}
+        manager._registry.get_value.side_effect = lambda dp: SimpleNamespace(value=values.get(by_dp.get(str(dp), "")), quality="good", ts=None)
+        manager._graphs["g"] = ("G", True, flow)
+        if handle == "stop":
+            manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 60)}
+        values[handle] = True
+        await _initialized(manager, flow, handle, True)
+        assert getattr(manager._countdowns["g"]["cd"], f"prev_{handle}")
+        await manager._execute_graph("g", "G", flow, _event("other", 1))
+        assert manager._countdown_active("g", "cd") is (handle == "stop")
+        # It falls the same way, and the next rise counts again.
+        values[handle] = False
+        await _initialized(manager, flow, handle, False)
+        values[handle] = True
+        await manager._execute_graph("g", "G", flow, _event("other", 2))
+        assert manager._countdown_active("g", "cd") is (handle == "start")
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("handle", ["start", "pause"])
+def test_a_run_from_before_does_not_undo_the_level_of_an_initialization_pass(clock: _Clock, handle: str) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._graphs["g"] = ("G", True, flow)
+        state = CountdownState(prev_start=True) if handle == "start" else CountdownState(total_s=60, paused_left=30.0, paused=True)
+        manager._countdowns["g"] = {"cd": state}
+        run = next(manager._hems_run_ids)
+        manager._countdown_open_runs["g"] = {run: _CountdownRun(clock.now, flow, frozenset({"other"}))}
+        await _initialized(manager, flow, handle, False)
+        _run_inputs(manager, flow, run, {f"_{handle}": True, "_seconds": 60})
+        state = manager._countdowns.get("g", {}).get("cd", CountdownState())
+        assert not state.paused and not state.prev_start
+        assert manager._countdown_active("g", "cd") is (handle == "pause")
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
