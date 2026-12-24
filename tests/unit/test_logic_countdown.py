@@ -972,7 +972,7 @@ def test_restart_with_cancel_keeps_the_input_levels(clock: _Clock) -> None:
     _restored(manager, {"on_server_restart": "cancel"}, engine.to_persisted(CountdownState(total_s=60, target=clock.now + 5, prev_start=True)))
     manager._adopt_persisted_countdowns()
     assert manager._countdowns["g"]["cd"] == CountdownState(prev_start=True)
-    assert manager._countdowns_to_show_idle == {"g": {"cd": False}}
+    assert manager._countdowns_to_show_idle == {"g": {"cd": None}}
     assert not manager._countdown_pending
 
 
@@ -1106,9 +1106,9 @@ def test_drop_idle_countdown_keeps_a_replaced_state() -> None:
 def test_views_skip_sheets_and_blocks_without_state(clock: _Clock) -> None:
     manager = _manager()
     flow = _flow()
-    assert manager._countdown_views("g", flow, {}, 1) == {}
+    assert manager._countdown_views("g", flow, {}) == {}
     manager._countdowns["g"] = {"other": CountdownState(prev_start=True)}
-    assert manager._countdown_views("g", flow, {}, 1) == {}
+    assert manager._countdown_views("g", flow, {}) == {}
 
 
 # ── Review findings on #1596 ─────────────────────────────────────────────
@@ -1613,7 +1613,7 @@ def test_a_countdown_started_during_the_idle_writes_stops_them(clock: _Clock) ->
 
 def test_reading_the_levels_of_a_block_without_state_does_nothing() -> None:
     manager = _manager()
-    manager._read_idle_countdown_levels("g", "cd", {"_start": True}, set())
+    manager._read_idle_countdown_levels("g", "cd", {"_start": True}, set(), (True, True))
     assert manager._countdowns == {}
 
 
@@ -3284,7 +3284,7 @@ def test_a_resumed_countdown_does_not_report_running_again(clock: _Clock) -> Non
     manager = _manager()
     _restored(manager, {}, engine.to_persisted(CountdownState(total_s=60, target=clock.now + 40)))
     manager._adopt_persisted_countdowns()
-    assert manager._countdown_reported == {("g", "cd"): (0, {"running": True})}
+    assert manager._countdown_reported == {("g", "cd"): {"running": (0, True)}}
 
 
 @pytest.mark.parametrize("joined", ["changed", "level"])
@@ -3481,7 +3481,12 @@ def test_an_overtaken_own_run_does_not_replace_what_a_newer_one_reported() -> No
     manager = _manager()
     manager._note_countdown_writes("g", "cd", (2, 2), {"running": False}, own_run=True)
     manager._note_countdown_writes("g", "cd", (1, 1), {"running": True}, own_run=True)
-    assert manager._countdown_reported[("g", "cd")][1]["running"] is False
+    assert manager._countdown_reported[("g", "cd")]["running"] == (2, False)
+    # An idle text a newer run sent does not stand for the other levels.
+    manager._note_countdown_writes("g", "cd", (2, 4), {"running": True, "text": "new"}, sent_text=True)
+    manager._note_countdown_writes("g", "cd", (3, 3), {"running": True, "text": "old"}, own_run=True)
+    reported = manager._countdown_reported[("g", "cd")]
+    assert (reported["running"], reported["text"]) == ((3, True), (4, "new"))
 
 
 def test_unchanged_inputs_leave_the_task_alone_at_a_fraction_of_a_second(clock: _Clock) -> None:
@@ -3726,11 +3731,11 @@ def test_a_second_restart_before_the_clock_is_set_keeps_the_saved_target(clock: 
     offset = -90 * 86400.0
     monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
     manager = _manager()
-    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 1800))
+    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 1800)) | {"cd_saved_at": clock.now}
     _restored(manager, {}, dict(saved))
     manager._adopt_persisted_countdowns()
     state = manager._countdowns["g"]["cd"]
-    assert engine.remaining(state, clock.now) == 3600
+    assert engine.remaining(state, clock.now) == 1800
     second = _manager()
     _restored(second, {}, manager._countdown_states_to_persist("g", None)["cd"])
     offset = 0.0  # set while the server was down
@@ -3738,7 +3743,7 @@ def test_a_second_restart_before_the_clock_is_set_keeps_the_saved_target(clock: 
     assert engine.remaining(second._countdowns["g"]["cd"], clock.now) == 1800
     state.target = clock.now + 100  # an input changed it: from now on its own target counts
     row = manager._countdown_states_to_persist("g", None)["cd"]
-    assert row["cd_target"] == state.target + offset and "cd_saved_target" not in row
+    assert row["cd_target"] == state.target + offset and not any(key.startswith("cd_first") for key in row)
 
 
 def test_importing_a_sheet_shows_its_running_countdown_idle(clock: _Clock) -> None:
@@ -3797,18 +3802,6 @@ def test_only_an_event_at_the_idle_text_makes_the_text_news(
 @pytest.mark.parametrize(("source", "feeds"), [("secs", False), ("start", True), ("stop", True), ("pause", True)])
 def test_only_a_run_with_a_start_stop_or_pause_is_waited_for(source: str, feeds: bool) -> None:
     assert _CountdownRun(0.0, _flow(), frozenset({source})).may_feed("cd") is feeds
-
-
-def test_a_target_saved_by_a_fast_clock_does_not_start_the_time_over_at_each_restart(clock: _Clock) -> None:
-    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 86400))
-    for left in (3600, 600):  # the clock was set while the server was down; then 50 minutes pass
-        manager = _manager()
-        _restored(manager, {}, saved)
-        manager._adopt_persisted_countdowns()
-        state = manager._countdowns["g"]["cd"]
-        assert engine.remaining(state, clock.now) == left
-        saved = manager._countdown_states_to_persist("g", None)["cd"]
-        clock.now += 3000
 
 
 def test_a_start_whose_run_a_save_overtakes_still_counts(clock: _Clock) -> None:
@@ -3893,13 +3886,16 @@ def test_an_event_right_after_the_start_still_shows_the_countdown_idle(clock: _C
     manager = _manager()
     flow = _flow()
     manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 60)}
-    assert manager._countdown_views("g", flow, _event("pause", False), 5) == {}
-    assert manager._countdown_orders("g", flow, 5) == {"cd": (0, 5)}
-    own = manager._countdown_views("g", flow, {"cd": {"_countdown_tick": True, "_finished": True}}, 6)
+    assert manager._countdown_views("g", flow, _event("pause", False)) == {}
+    assert manager._countdown_orders("g", flow, {}, 5) == {"cd": (0, 5)}
+    tick = {"cd": {"_countdown_tick": True, "_finished": True}}
+    own = manager._countdown_views("g", flow, tick)
+    assert manager._countdown_orders("g", flow, tick, 6) == {"cd": (6, 6)}
+    manager._note_countdown_views("g", tick, own, 6)
     assert own == {"cd": {"remaining_s": 60, "total_s": 60, "running": True, "finished": True, "aborted": False}}
     clock.now += 7
-    assert manager._countdown_views("g", flow, {}, 7) == {"cd": {"remaining_s": 60, "total_s": 60, "running": True}}  # no pulse either
-    assert manager._countdown_orders("g", flow, 7) == {"cd": (6, 7)}
+    assert manager._countdown_views("g", flow, {}) == {"cd": {"remaining_s": 60, "total_s": 60, "running": True}}  # no pulse either
+    assert manager._countdown_orders("g", flow, {}, 7) == {"cd": (6, 7)}
 
 
 @pytest.mark.parametrize("through", ["disabled", "imported"])
@@ -3981,37 +3977,72 @@ def test_a_closed_gate_before_the_idle_text_keeps_it_from_being_news(clock: _Clo
     asyncio.run(exercise())
 
 
-def test_a_clock_saved_a_little_fast_never_lengthens_the_countdown(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Saved with 3000 s left by a clock 2100 s ahead, which was set while the server was down."""
-    offset = 0.0
-    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
-    saved = engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 5100))
-    for left in (3600, 1800):
-        manager = _manager()
-        _restored(manager, {}, saved)
-        manager._adopt_persisted_countdowns()
-        state = manager._countdowns["g"]["cd"]
-        assert engine.remaining(state, clock.now) == left
-        saved = manager._countdown_states_to_persist("g", None)["cd"]
-        clock.now += 1800
-    clock.now -= 1800
-    offset = 2.0  # an ordinary step of the clock
-    manager._follow_wall_clock_step(("g", "cd"), state, clock.now)
-    assert engine.remaining(state, clock.now) == 1800
+HOUR, DAY = 3600.0, 86400.0
 
 
-def test_a_first_target_that_passed_ends_a_countdown_restored_twice(clock: _Clock, monkeypatch: pytest.MonkeyPatch) -> None:
-    offset = -600.0  # ten minutes behind, set during the second downtime
-    monkeypatch.setattr("obs.logic.manager._countdown_wall_offset", lambda: offset)
-    first = _manager()
-    _restored(first, {}, engine.to_persisted(CountdownState(total_s=3600, target=clock.now + 300)))
-    first._adopt_persisted_countdowns()
-    assert engine.remaining(first._countdowns["g"]["cd"], clock.now) == 900
-    second = _manager()
-    _restored(second, {}, first._countdown_states_to_persist("g", None)["cd"])
-    offset, clock.now = 0.0, clock.now + 200
-    second._adopt_persisted_countdowns()
-    assert engine.remaining(second._countdowns["g"]["cd"], clock.now) == 100
+@pytest.mark.parametrize(
+    ("clock_errors", "downtimes", "left"),
+    [
+        # Clock error at the save, then at each restart; the time each restart
+        # took; what is left after each (of 3000 s; the second save comes at once).
+        ((0, 0, 0), (100, 100), (2900, 2800)),
+        ((0, -90 * DAY, 0), (1200, 100), (3000, 1700)),  # not set yet at the first restart
+        ((0, -90 * DAY, -90 * DAY), (1200, 100), (3000, 2900)),  # nor at the second
+        ((0, HOUR / 2, 0), (100, 100), (1100, 2800)),  # ahead at the first restart
+        ((DAY, 0, 0), (100, 100), (3000, 2900)),  # saved by a clock that was fast: only the time since the restart counts
+        ((2100, 0, 0), (100, 2500), (3000, 500)),
+        ((2100, 0, 0), (100, 3900), (3000, 0)),  # ended meanwhile
+        ((0, 0, -DAY), (100, 100), (2900, 3000)),  # not set yet only at the second: as at the save, until it is set
+    ],
+)
+def test_a_countdown_restored_by_a_clock_that_was_wrong(
+    clock_errors: tuple[float, ...], downtimes: tuple[float, ...], left: tuple[float, ...]
+) -> None:
+    now, true_offset = 1000.0, 5e8
+    offset = true_offset + clock_errors[0]
+    state = CountdownState(total_s=3600, target=now + 3000)
+    row = engine.to_persisted(state, offset) | {"cd_saved_at": now + offset}
+    for error, downtime, expected in zip(clock_errors[1:], downtimes, left, strict=True):
+        now, offset = now + downtime, true_offset + error
+        state = engine.from_persisted(row, offset)
+        origin = engine.restore_target(state, row, now, offset)
+        assert max(0, round(state.target - now)) == expected
+        row = engine.to_persisted(state, offset) | {"cd_saved_at": now + offset} | origin.to_persisted()
+
+
+@pytest.mark.parametrize(
+    ("saved_ahead", "clock_error", "step", "left"),
+    [
+        (0, -90 * DAY, 90 * DAY, 2000),  # set after the restart
+        (0, HOUR, -HOUR, 2000),  # ahead at the restart, e.g. local time read as UTC
+        (2100, 0, 2, None),  # saved by a fast clock: an ordinary step tells nothing about it
+        (0, 0, -1800, None),  # set back to before the save: no better than before
+    ],
+)
+def test_only_a_clock_later_than_the_save_corrects_a_restored_target(saved_ahead: float, clock_error: float, step: float, left: int | None) -> None:
+    """3000 s left at the save, 1000 s of downtime."""
+    now, offset = 1000.0, 5e8 + clock_error
+    row = engine.to_persisted(CountdownState(total_s=3600, target=3000.0), 5e8 + saved_ahead) | {"cd_saved_at": 5e8 + saved_ahead}
+    origin = engine.restore_target(engine.from_persisted(row, offset), row, now, offset)
+    corrected = origin.after_step(step)
+    assert (None if corrected is None else round(corrected - (now + offset + step))) == left
+
+
+def test_a_paused_countdown_or_one_without_the_time_of_its_save_is_restored() -> None:
+    paused = CountdownState(total_s=60, paused_left=30.0)
+    assert engine.restore_target(paused, {}, 0.0, 0.0) is None and paused.paused_left == 30.0
+    state = CountdownState(total_s=60, target=1000.0)
+    assert engine.restore_target(state, {"cd_saved_at": "?"}, 0.0, 0.0) == engine.SavedTarget(1000.0, 0.0, 0.0)
+    assert state.target == 60.0  # at most the whole duration
+
+
+def test_a_save_without_a_change_keeps_the_time_of_the_last_one(clock: _Clock) -> None:
+    manager = _manager()
+    manager._countdowns["g"] = {"cd": CountdownState(total_s=60, target=clock.now + 60)}
+    first = manager._countdown_states_to_persist("g", None, changed=False)
+    clock.now += 5
+    assert manager._countdown_states_to_persist("g", None, changed=False) == first
+    assert manager._countdown_states_to_persist("g", None)["cd"]["cd_saved_at"] == first["cd"]["cd_saved_at"] + 5
 
 
 def _rows(manager: LogicManager, *rows: dict) -> None:
@@ -4065,7 +4096,8 @@ def test_a_removed_block_is_shown_idle_when_it_is_back(clock: _Clock, monkeypatc
 
 
 @pytest.mark.parametrize("worker", [False, True])
-def test_an_own_run_a_save_makes_obsolete_has_shown_nothing(clock: _Clock, worker: bool) -> None:
+@pytest.mark.parametrize("during_pass", [False, True])
+def test_an_own_run_a_save_makes_obsolete_has_shown_nothing(clock: _Clock, worker: bool, during_pass: bool) -> None:
     async def exercise() -> None:
         manager = _manager()
         script = [node("py", "python_script", {"script": "result = 1"})] if worker else []
@@ -4079,10 +4111,13 @@ def test_an_own_run_a_save_makes_obsolete_has_shown_nothing(clock: _Clock, worke
         generations = manager._ical_cache_generations
 
         class Saved(dict):
-            """A save lands between the start of the run and its first pass."""
+            """A save lands before the first pass, or during it: the run looks before and after."""
+
+            unnoticed = 1 if during_pass else 0
 
             def get(self, key: str, default: object = None) -> object:
-                return object()
+                self.unnoticed -= 1
+                return super().get(key, default) if self.unnoticed >= 0 else object()
 
         manager._ical_cache_generations = Saved(generations)
         report: dict = {}
@@ -4090,7 +4125,7 @@ def test_an_own_run_a_save_makes_obsolete_has_shown_nothing(clock: _Clock, worke
         assert await manager._execute_graph("g", "G", flow, tick, obsolete_report=report) == {}
         assert report["obsolete"]
         manager._ical_cache_generations = generations
-        assert manager._countdown_views("g", flow, {}, 10**6)["cd"]["remaining_s"] == 600
+        assert manager._countdown_views("g", flow, {})["cd"]["remaining_s"] == 600
         await _stop_tasks(manager)
 
     asyncio.run(exercise())
@@ -4176,5 +4211,86 @@ def test_a_start_that_stayed_true_does_not_start_a_block_that_is_back(clock: _Cl
         await manager._execute_graph("g", "G", flow, _event("start", True))  # pressed again
         assert manager._countdown_active("g", "cd")
         await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_a_start_level_the_idle_pass_cannot_read_stays_as_seen_last(clock: _Clock, last: bool) -> None:
+    """Start is fed by a script, which the initialization pass does not run."""
+
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(
+            seconds=60, extra_nodes=[node("py", "python_script", {"script": "result = True"})], extra_edges=[_edge("py", "cd", "result", "start")]
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        manager._countdowns["g"] = {"cd": CountdownState(prev_start=last)}
+        for enabled in (False, True):
+            manager._graphs["g"] = ("G", enabled, flow)
+            manager._resume_countdowns()
+        assert manager._countdowns["g"]["cd"].prev_start  # until the pass
+        await manager._show_idle_countdowns()
+        assert ("g" in manager._countdowns) is last
+        # Disabled again before the pass came: what was seen last still counts.
+        manager._show_countdown_idle("g", "cd", (last, False))
+        manager._dismiss_countdowns({("g", "cd")})
+        assert manager._countdowns_unshown == {("g", "cd"): (last, False)}
+
+    asyncio.run(exercise())
+
+
+def test_a_run_from_before_the_countdown_was_dropped_does_not_start_it(clock: _Clock) -> None:
+    manager = _manager()
+    flow = _flow(seconds=60)
+    manager._graphs["g"] = ("G", True, flow)
+    manager._ensure_countdown_task = MagicMock()  # type: ignore[method-assign]
+    manager._dismiss_countdowns({("g", "cd")})
+    cutoff = manager._countdown_cutoffs[("g", "cd")]
+    for run in (cutoff, cutoff + 1):
+        _run_inputs(manager, flow, run, {"_start": True, "_seconds": 60}, fresh=True)
+        assert manager._countdown_active("g", "cd") is (run > cutoff)
+
+
+def test_a_gate_with_a_broken_configuration_does_not_stop_the_sheet(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        other = uuid.uuid4()
+        flow = _flow(
+            extra_nodes=[
+                node("motion", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+                node("and", "and", {"input_count": ""}),
+                node("cf", "change_filter"),
+                node("not", "not"),
+                node("or", "or"),
+                node("w_other", "datapoint_write", {"datapoint_id": str(other)}),
+            ],
+            extra_edges=[
+                _edge("motion", "and", "value", "in1"),
+                _edge("cf", "not", "changed", "in1"),
+                _edge("and", "or", "out", "in1"),
+                _edge("not", "or", "out", "in2"),
+                _edge("or", "cd", "out", "start"),
+                _edge("motion", "w_other", "value", "value"),
+            ],
+        )
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._execute_graph("g", "G", flow, _event("motion", True))
+        assert [value for value, _depth in _published_to(manager, other)] == [True]
+        await _stop_tasks(manager)
+
+    asyncio.run(exercise())
+
+
+def test_the_idle_pass_waits_for_a_sheet_a_save_has_just_unloaded(clock: _Clock) -> None:
+    async def exercise() -> None:
+        manager = _manager()
+        flow = _flow(seconds=60)
+        manager._show_countdown_idle("g", "cd", (False, False))
+        await manager._show_idle_countdowns()
+        assert _texts(manager) == [] and manager._countdowns_to_show_idle
+        manager._graphs["g"] = ("G", True, flow)
+        await manager._show_idle_countdowns()
+        assert _texts(manager) == ["00:00:00"] and not manager._countdowns_to_show_idle
 
     asyncio.run(exercise())

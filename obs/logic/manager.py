@@ -1001,7 +1001,10 @@ def _event_decides_level(
         probe = GraphExecutor(flow, {})  # a Gate notes its value: none may carry over
         for node in order:
             inputs = {port: level(origin, results) for port, origin in origins.get(node.id, {}).items()}
-            results[(node.id, "out")] = probe._eval_node(node, GraphExecutor._resolve_effective_inputs(node, inputs))["out"]
+            try:
+                results[(node.id, "out")] = probe._eval_node(node, GraphExecutor._resolve_effective_inputs(node, inputs))["out"]
+            except (TypeError, ValueError, OverflowError):
+                results[(node.id, "out")] = None  # as in the run itself: a gate with a broken configuration
         if not GraphExecutor._to_bool(level(origins[node_id][handle], results)):
             return True
     return False
@@ -2077,9 +2080,9 @@ class LogicManager:
         self._countdown_wakes: dict[tuple[str, str], asyncio.Event] = {}
         self._countdown_shown: dict[tuple[str, str], dict[str, Any]] = {}
         # Per (graph id, node id): the runs of the sheet its task has in flight, the levels
-        # the newest of them reported (with its tag), and how many in a row failed before they acted.
+        # the newest of them reported of each level (with its tag), and how many in a row failed before they acted.
         self._countdown_runs: dict[tuple[str, str], set[asyncio.Task]] = {}  # type: ignore[type-arg]
-        self._countdown_reported: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        self._countdown_reported: dict[tuple[str, str], dict[str, tuple[int, Any]]] = {}
         # Per (graph id, node id): the newest run its task started for it, by tag, and the view that
         # run got. The runs of other events show the same (_countdown_views).
         self._countdown_own_views: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
@@ -2088,12 +2091,14 @@ class LogicManager:
         # per restored countdown its target, the same before it was clamped, and the offset both were
         # computed with.
         self._countdown_saved_offsets: dict[str, float] = {}
-        self._countdown_restored: dict[tuple[str, str], tuple[float, float, float]] = {}
+        self._countdown_restored: dict[tuple[str, str], tuple[float, countdown_engine.SavedTarget, float]] = {}
+        self._countdown_saved_at: dict[str, float] = {}  # per sheet, when the state was last saved for a change
         # Per sheet its flow when the countdowns were last resumed: did a save change what feeds an input?
         self._countdown_flows: dict[str, FlowData] = {}
         # Blocks that were gone, disabled or reset (None: every block of the sheet), whose data points
         # may still show a countdown that ran: shown idle by the next reload that finds them enabled.
-        self._countdowns_unshown: set[tuple[str, str | None]] = set()
+        # With the start and stop level seen last.
+        self._countdowns_unshown: dict[tuple[str, str | None], tuple[bool, bool]] = {}
         # Per sheet a hash of the node state last written, for runs that skip an unchanged one.
         self._persisted_state_hashes: dict[str, str] = {}
         # Per (graph id, node id): the inputs runs delivered ahead of an older run.
@@ -2108,8 +2113,8 @@ class LogicManager:
         self._countdown_cutoffs: dict[tuple[str, str], int] = {}
         # Countdowns whose pulse waits for an older run to read its inputs.
         self._countdowns_held: set[tuple[str, str]] = set()
-        # Per sheet the blocks still to show idle after a restart -> are their input levels unknown?
-        self._countdowns_to_show_idle: dict[str, dict[str, bool]] = {}
+        # Per sheet the blocks still to show idle -> the start and stop level seen last, if these are to be read again.
+        self._countdowns_to_show_idle: dict[str, dict[str, tuple[bool, bool] | None]] = {}
         # Sheets whose persisted countdown state has been taken over.
         self._countdowns_adopted: set[str] = set()
         # application-level config (e.g. timezone) — loaded from app_settings table
@@ -3152,8 +3157,8 @@ class LogicManager:
     # would delay the end. The state is persisted with the node state; after a
     # restart on_server_restart decides whether it resumes.
 
-    def _countdown_views(self, graph_id: str, flow: FlowData, overrides: dict[str, dict[str, Any]], run: int) -> dict[str, dict[str, Any]]:
-        """What every countdown of a sheet shows in *run* with *overrides*.
+    def _countdown_views(self, graph_id: str, flow: FlowData, overrides: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """What every countdown of a sheet shows in a run with *overrides*.
 
         The run a countdown's task started for it (its override) shows the time
         as it stands and carries the pulse the task took along. Any other run
@@ -3171,7 +3176,6 @@ class LogicManager:
             tick = overrides.get(node.id, {})
             if tick.get("_countdown_tick"):
                 shown = countdown_engine.view(states[node.id], now)
-                self._countdown_own_views[key] = (run, dict(shown))
                 shown["finished"] = bool(tick.get("_finished"))
                 shown["aborted"] = bool(tick.get("_aborted"))
                 views[node.id] = shown
@@ -3179,9 +3183,19 @@ class LogicManager:
                 views[node.id] = dict(self._countdown_own_views[key][1])
         return views
 
-    def _countdown_orders(self, graph_id: str, flow: FlowData, run: int) -> dict[str, tuple[int, int]]:
+    def _note_countdown_views(self, graph_id: str, overrides: dict[str, dict[str, Any]], views: dict[str, dict[str, Any]], run: int) -> None:
+        """*run* has evaluated the sheet with *views*: from now on other runs show the same of the countdown it is for."""
+        for node_id in views.keys() & overrides.keys():
+            levels = {name: value for name, value in views[node_id].items() if name not in _COUNTDOWN_PULSE_HANDLES}
+            self._countdown_own_views[(graph_id, node_id)] = (run, levels)
+
+    def _countdown_orders(self, graph_id: str, flow: FlowData, overrides: dict[str, dict[str, Any]], run: int) -> dict[str, tuple[int, int]]:
         """How new what *run* shows of each countdown is: the countdown's own run it comes from, then its tag."""
-        return {node.id: (self._countdown_own_views.get((graph_id, node.id), (0, {}))[0], run) for node in flow.nodes if node.type == "countdown"}
+        return {
+            node.id: (run if node.id in overrides else self._countdown_own_views.get((graph_id, node.id), (0, {}))[0], run)
+            for node in flow.nodes
+            if node.type == "countdown"
+        }
 
     def _apply_countdown_inputs(
         self,
@@ -3206,9 +3220,9 @@ class LogicManager:
         if "__error__" in output:
             return
         current = self._current_timer_node(graph_id, node)
-        if current is None:
-            return
         key = (graph_id, node.id)
+        if current is None or run <= self._countdown_cutoffs.get(key, 0):  # gone, or dropped since the run began
+            return
         nodes = self._countdowns.setdefault(graph_id, {})
         state = nodes.get(node.id) or countdown_engine.CountdownState()
         before, target_before = countdown_engine.to_persisted(state), state.target
@@ -3285,9 +3299,11 @@ class LogicManager:
         if "__error__" in output or run <= self._countdown_cutoffs.get(key, 0):
             return
         levels = {handle: output.get(handle) for handle in _COUNTDOWN_LEVEL_HANDLES}
-        reported_run, reported = self._countdown_reported.get(key, (0, {}))
-        if (own_run or sent_text) and reported_run < run:
-            self._countdown_reported[key] = (run, levels if own_run else {**reported, "text": levels["text"]})
+        if own_run or sent_text:
+            reported = self._countdown_reported.setdefault(key, {})
+            for handle in _COUNTDOWN_LEVEL_HANDLES if own_run else ("text",):
+                if reported.get(handle, (0, None))[0] < run:
+                    reported[handle] = (run, levels[handle])
         if self._countdown_written.get(key, ((0, 0), {}))[0] < order:
             self._countdown_written[key] = (order, levels)
 
@@ -3330,21 +3346,24 @@ class LogicManager:
         if (task is None or task.done()) and not self._timers_stopping:
             self._countdown_tasks[key] = asyncio.create_task(self._run_countdown(graph_id, node_id), name=f"countdown-{graph_id[:8]}-{node_id[:8]}")
 
-    def _countdown_states_to_persist(self, graph_id: str, node_ids: set[str] | None) -> dict[str, dict[str, Any]]:
+    def _countdown_states_to_persist(self, graph_id: str, node_ids: set[str] | None, *, changed: bool = True) -> dict[str, dict[str, Any]]:
         """Countdown state of a sheet as node state; *node_ids* limits it to persisted nodes.
 
-        A restored one keeps the instant it was first saved with as well: the wall
-        clock may still have to be set (_follow_wall_clock_step), also after
-        another restart.
+        It tells when it was saved, or when it last was for a change
+        (*changed*): else each save would differ. A restored target stays as it
+        was saved first (countdown_engine.SavedTarget).
         """
         offset = self._countdown_saved_offsets[graph_id] = _countdown_wall_offset()
+        if changed or graph_id not in self._countdown_saved_at:
+            self._countdown_saved_at[graph_id] = _countdown_now()
         persisted: dict[str, dict[str, Any]] = {}
         for node_id, state in self._countdowns.get(graph_id, {}).items():
             if node_ids is None or node_id in node_ids:
                 persisted[node_id] = countdown_engine.to_persisted(state, offset)
-                target, saved_target, offset_then = self._countdown_restored.get((graph_id, node_id), (None, 0.0, 0.0))
-                if target is not None and state.target == target:
-                    persisted[node_id]["cd_saved_target"] = round(saved_target + offset_then, 1)
+                persisted[node_id]["cd_saved_at"] = round(self._countdown_saved_at[graph_id] + offset, 1)
+                restored = self._countdown_restored.get((graph_id, node_id))
+                if restored is not None and state.target == restored[0]:
+                    persisted[node_id] |= restored[1].to_persisted()
         return persisted
 
     def _adopt_persisted_countdowns(self, *, restart: bool = False) -> None:
@@ -3368,7 +3387,7 @@ class LogicManager:
                 if node.type != "countdown":
                     continue
                 if restart and node.data.get("persist_state") is False:
-                    self._show_countdown_idle(graph_id, node.id)
+                    self._show_countdown_idle(graph_id, node.id, (True, True))
                 saved = hyst.pop(node.id, None)
                 if not adopting or not isinstance(saved, dict) or node.data.get("persist_state") is False:
                     if isinstance(saved, dict):
@@ -3381,25 +3400,17 @@ class LogicManager:
                     state.total_s = 0
                     state.pulses.clear()
                     self._timer_dirty.add(graph_id)
-                    self._countdowns_to_show_idle.setdefault(graph_id, {})[node.id] = False
+                    self._countdowns_to_show_idle.setdefault(graph_id, {})[node.id] = None
                     show = False
                 elif state.active:
-                    self._countdown_reported[(graph_id, node.id)] = (0, {"running": True})  # no news after the restart
-                    saved_target = state.target
-                    if (first := countdown_engine.saved_instant(saved, "cd_saved_target", offset)) is not None and saved_target is not None:
-                        # Restored before, maybe with a clock not set yet. The first
-                        # target counts if it is earlier (as in _follow_wall_clock_step),
-                        # or if the other one, saved by that clock, tells nothing.
-                        saved_target = first
-                        if first < state.target or (state.target <= now and first <= now + state.total_s):
-                            state.target = first
-                    countdown_engine.clamp_target(state, now)
+                    self._countdown_reported[(graph_id, node.id)] = {"running": (0, True)}  # no news after the restart
+                    origin = countdown_engine.restore_target(state, saved, now, offset)
                     self._countdown_own_views[(graph_id, node.id)] = (0, countdown_engine.view(state, now))
                     if countdown_engine.due(state, now):
                         countdown_engine.finish(state)  # ended while the server was down
                         self._timer_dirty.add(graph_id)
-                    elif state.target is not None and saved_target is not None:
-                        self._countdown_restored[(graph_id, node.id)] = (state.target, saved_target, offset)
+                    elif origin is not None and state.target is not None:
+                        self._countdown_restored[(graph_id, node.id)] = (state.target, origin, offset)
                 if state.idle:
                     continue
                 self._countdowns.setdefault(graph_id, {})[node.id] = restored[node.id] = state
@@ -3440,26 +3451,26 @@ class LogicManager:
         """Write the idle state of the countdowns a restart dropped to their data points.
 
         By the side-effect-free initialization pass, limited to what they feed:
-        a restart is no event for the rest of the sheet.
+        a restart is no event for the rest of the sheet. One a save has just
+        unloaded is shown by that save.
         """
-        while self._countdowns_to_show_idle:
-            graph_id = next(iter(self._countdowns_to_show_idle))
+        while (graph_id := next(iter(self._countdowns_to_show_idle.keys() & self._graphs.keys()), None)) is not None:
             await self.initialize_graph(graph_id, idle_countdowns=self._countdowns_to_show_idle.pop(graph_id))
 
     def _countdown_active(self, graph_id: str, node_id: str) -> bool:
         state = self._countdowns.get(graph_id, {}).get(node_id)
         return state is not None and state.active
 
-    def _read_idle_countdown_levels(self, graph_id: str, node_id: str, output: dict[str, Any], unknown: set[str]) -> None:
+    def _read_idle_countdown_levels(self, graph_id: str, node_id: str, output: dict[str, Any], unknown: set[str], last: tuple[bool, bool]) -> None:
         """Take the start and stop level of a block without saved state from the initialization pass.
 
-        An input in *unknown* (its source is not evaluated there) stays high.
+        An input in *unknown* (its source is not evaluated there) is taken as seen *last*.
         """
         state = self._countdowns.get(graph_id, {}).get(node_id)
         if state is None:
             return
-        state.prev_start = "start" in unknown or GraphExecutor._to_bool(output.get("_start"))
-        state.prev_stop = "stop" in unknown or GraphExecutor._to_bool(output.get("_stop"))
+        state.prev_start = last[0] if "start" in unknown else GraphExecutor._to_bool(output.get("_start"))
+        state.prev_stop = last[1] if "stop" in unknown else GraphExecutor._to_bool(output.get("_stop"))
         self._countdown_histories.pop((graph_id, node_id), None)
         if state.idle:
             self._drop_idle_countdown(graph_id, node_id, state)
@@ -3482,10 +3493,10 @@ class LogicManager:
             blocks = _countdown_keys(graph_id, flow)
             self._dismiss_countdowns(_countdown_keys(graph_id, flows_before.get(graph_id)) - blocks if enabled else blocks)
             if enabled:
-                back = blocks if (graph_id, None) in self._countdowns_unshown else blocks & self._countdowns_unshown
-                self._countdowns_unshown -= {*back, (graph_id, None)}
-                for _graph_id, node_id in back:
-                    self._show_countdown_idle(graph_id, node_id)
+                every = self._countdowns_unshown.pop((graph_id, None), None)
+                for key in blocks:
+                    if (levels := self._countdowns_unshown.pop(key, every)) is not None:
+                        self._show_countdown_idle(*key, levels)
         for graph_id, nodes in list(self._countdowns.items()):
             entry = self._graphs.get(graph_id)
             types = {node.id: node.type for node in entry[2].nodes} if entry is not None else {}
@@ -3521,15 +3532,17 @@ class LogicManager:
         """These blocks are gone, disabled or reset: older runs show nothing of them any more."""
         for key in keys:
             self._countdown_cutoffs[key] = next(self._hems_run_ids)
-            self._countdowns_unshown.add(key)
+            state = self._countdowns.get(key[0], {}).get(key[1], countdown_engine.CountdownState())
+            levels = self._countdowns_to_show_idle.get(key[0], {}).pop(key[1], None) or (state.prev_start, state.prev_stop)
+            self._countdowns_unshown.setdefault(key, levels)
 
-    def _show_countdown_idle(self, graph_id: str, node_id: str) -> None:
+    def _show_countdown_idle(self, graph_id: str, node_id: str, last: tuple[bool, bool]) -> None:
         """Have the initialization pass show a block without state idle and read its input levels.
 
         They are taken as high until then, so that a start that stayed true
-        starts nothing.
+        starts nothing; *last* are those seen last, for what the pass cannot tell.
         """
-        self._countdowns_to_show_idle.setdefault(graph_id, {})[node_id] = True
+        self._countdowns_to_show_idle.setdefault(graph_id, {})[node_id] = last
         self._countdowns.setdefault(graph_id, {})[node_id] = countdown_engine.CountdownState(prev_start=True, prev_stop=True)
 
     def _drop_countdown_runtime(self, key: tuple[str, str]) -> None:
@@ -3552,15 +3565,17 @@ class LogicManager:
             task = self._countdown_tasks.pop(key)
             task.cancel()
 
-    def _forget_countdowns(self, graph_id: str) -> None:
-        """Cancel and drop every countdown of a deleted sheet."""
+    def _forget_countdowns(self, graph_id: str, *, reset: bool = False) -> None:
+        """Cancel and drop every countdown of a sheet that was deleted, or *reset* and coming back."""
         self._countdowns.pop(graph_id, None)
         self._countdowns_adopted.discard(graph_id)
         self._countdowns_to_show_idle.pop(graph_id, None)
-        self._countdowns_unshown = {key for key in self._countdowns_unshown if key[0] != graph_id}
-        self._countdown_cutoffs = {key: run for key, run in self._countdown_cutoffs.items() if key[0] != graph_id}
+        if not reset:
+            self._countdowns_unshown = {key: levels for key, levels in self._countdowns_unshown.items() if key[0] != graph_id}
+            self._countdown_cutoffs = {key: run for key, run in self._countdown_cutoffs.items() if key[0] != graph_id}
         self._countdown_flows.pop(graph_id, None)
         self._countdown_saved_offsets.pop(graph_id, None)
+        self._countdown_saved_at.pop(graph_id, None)
         self._persisted_state_hashes.pop(graph_id, None)
         for key in {
             *self._countdown_tasks,
@@ -3658,20 +3673,17 @@ class LogicManager:
         """Was the wall clock set since the countdown was saved or restored, so that it has to be saved again?
 
         A running countdown is not affected, but its saved target is. One
-        restored before the clock was set (a host without RTC before NTP) was
-        given the wrong remaining time: it is corrected, once, unless an input
-        changed its target since. That only ever shortens it: it was given at
-        least the time that was left when it was saved, so a later target was
-        saved by a clock that was fast itself.
+        restored before the clock was set was given the wrong remaining time: it
+        is corrected, once, unless an input changed its target since.
         """
         offset = _countdown_wall_offset()
         if (restored := self._countdown_restored.get(key)) is not None:
-            target, saved_target, offset_then = restored
+            target, origin, offset_then = restored
             if state.target != target:
                 del self._countdown_restored[key]
-            elif abs(offset - offset_then) > _COUNTDOWN_CLOCK_STEP_S and (corrected := saved_target - (offset - offset_then)) < target:
+            elif abs(offset - offset_then) > _COUNTDOWN_CLOCK_STEP_S and (corrected := origin.after_step(offset - offset_then)) is not None:
                 del self._countdown_restored[key]
-                state.target = corrected
+                state.target = corrected - offset
                 self._countdown_pending.setdefault(key, 0)
         return state.target is not None and abs(offset - self._countdown_saved_offsets.get(key[0], offset)) > _COUNTDOWN_CLOCK_STEP_S
 
@@ -4323,7 +4335,7 @@ class LogicManager:
         logic_depth: int = 0,
         seed_overrides: dict[str, Any] | None = None,
         *,
-        idle_countdowns: dict[str, bool] | None = None,
+        idle_countdowns: dict[str, tuple[bool, bool] | None] | None = None,
     ) -> None:
         """Seed Read Object nodes with their current registry values right
         after a graph is saved or activated (issue #1031).
@@ -4344,8 +4356,8 @@ class LogicManager:
 
         With *idle_countdowns* the pass runs after a restart instead (issue
         #1165): it publishes only what descends from a level output of these
-        countdown blocks, shown idle. The value tells whether to take the
-        block's start and stop levels from this pass.
+        countdown blocks, shown idle. With a value, the block's start and stop
+        levels are taken from this pass, or from the value if it cannot tell.
         """
         entry = self._graphs.get(graph_id)
         if not entry:
@@ -4674,10 +4686,10 @@ class LogicManager:
                     break
 
             for node_id in idle_ids:
-                if idle_countdowns and idle_countdowns[node_id]:
+                if idle_countdowns and (last_levels := idle_countdowns[node_id]) is not None:
                     unevaluated = excluded_ids | _downstream_closure(excluded_ids, all_edges_init)
                     unknown = {e.targetHandle for e in all_edges_init if e.target == node_id and e.source in unevaluated}
-                    self._read_idle_countdown_levels(graph_id, node_id, outputs.get(node_id, {}), unknown)
+                    self._read_idle_countdown_levels(graph_id, node_id, outputs.get(node_id, {}), unknown, last_levels)
 
             # Start/stop the operating-hours accumulators exactly like
             # _execute_graph's _apply_operating_hours_state, but only for
@@ -5028,10 +5040,9 @@ class LogicManager:
         """
         self._hysteresis.pop(graph_id, None)
         self._forget_timers(graph_id)
-        countdowns = _countdown_keys(graph_id, self._countdown_flows.get(graph_id))
-        self._forget_countdowns(graph_id)
-        self._dismiss_countdowns(countdowns)
-        self._countdowns_unshown.add((graph_id, None))
+        self._dismiss_countdowns(_countdown_keys(graph_id, self._countdown_flows.get(graph_id)))
+        self._forget_countdowns(graph_id, reset=True)
+        self._countdowns_unshown[(graph_id, None)] = (False, False)
         self._ical_result_caches.pop(graph_id, None)
         self._ical_cache_generations[graph_id] = object()
         self._node_state.pop(graph_id, None)
@@ -5239,16 +5250,19 @@ class LogicManager:
         # One level per pulse for every pass of this run.
         active_pulses = self._active_pulses(graph_id)
         # What every countdown shows in all passes of this run, read right before the first
-        # one: a run a save made obsolete before that has shown nothing.
+        # one and noted after it: a run a save made obsolete by then has shown nothing.
         countdown_views: dict[str, dict[str, Any]] = {}
         countdown_orders: dict[str, tuple[int, int]] = {}
 
         def _read_countdowns() -> None:
-            countdown_views.update(self._countdown_views(graph_id, flow, overrides, run_tag))
-            countdown_orders.update(self._countdown_orders(graph_id, flow, run_tag))
+            countdown_views.update(self._countdown_views(graph_id, flow, overrides))
+            countdown_orders.update(self._countdown_orders(graph_id, flow, overrides, run_tag))
 
         # The levels its own run before this one reported (one of them may overtake this run).
-        countdown_reported = {node_id: self._countdown_reported.get((graph_id, node_id), (0, {}))[1] for node_id in overrides}
+        countdown_reported = {
+            node_id: {handle: value for handle, (_run, value) in self._countdown_reported.get((graph_id, node_id), {}).items()}
+            for node_id in overrides
+        }
         timer_epoch = self._timer_epochs.setdefault(graph_id, object())
         timer_run_seq = next(self._timer_run_seqs)
         run_started_at = monotonic()
@@ -5930,6 +5944,7 @@ class LogicManager:
                         pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
                         _read_countdowns()
                         outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
+                        self._note_countdown_views(graph_id, overrides, countdown_views, run_tag)
                         _merge_worker_state(base_hyst, execution_hyst, hyst)
                         # The worker snapshot is discarded from here on. Point the
                         # executor at the live state, or the deferred Memory commit
@@ -5946,6 +5961,7 @@ class LogicManager:
                 pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
                 _read_countdowns()
                 outputs = await _execute_pass(executor, aug_overrides)
+                self._note_countdown_views(graph_id, overrides, countdown_views, run_tag)
         except _ObsoleteGraphExecution:
             raise
         except Exception:
@@ -9914,14 +9930,14 @@ class LogicManager:
                     state_to_save[node_id] = _without_ical_runtime(node_state)
                 # Delay/pulse timers and countdowns keep their state in the manager.
                 state_to_save.update(self._timer_states_to_persist(graph_id, set(current_nodes) - no_persist))
-                state_to_save.update(self._countdown_states_to_persist(graph_id, set(current_nodes) - no_persist))
+                state_to_save.update(self._countdown_states_to_persist(graph_id, set(current_nodes) - no_persist, changed=timers_dirty))
             else:
                 # During a semantic save, invalidate_cache() briefly removes
                 # the graph entry before reload() restores it.  Never let that
                 # cache gap serialize large calendar bodies or attempt metadata.
                 state_to_save = {node_id: _without_ical_runtime(node_state) for node_id, node_state in hyst.items()}
                 state_to_save.update(self._timer_states_to_persist(graph_id, None))
-                state_to_save.update(self._countdown_states_to_persist(graph_id, None))
+                state_to_save.update(self._countdown_states_to_persist(graph_id, None, changed=timers_dirty))
             # _persist_default covers values json can't natively encode
             # (e.g. a change_filter holding a datetime.time/date from a KNX
             # DPT10/11 object, or bytes from an UNKNOWN-type DataPoint) —

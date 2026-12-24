@@ -130,6 +130,13 @@ erneutes Wahr-Telegramm am Eingang **Start** übernimmt **Stunden**, **Minuten**
 startet den Countdown; nicht verbundene Zeiteingänge zählen als 0. Liefert ein verbundener
 Zeiteingang keinen Wert, z. B. weil sein Objekt noch keinen hat, wird der Start ignoriert.
 
+::: tip Eigenes Logikblatt
+Bei jeder Ausgabe läuft — wie bei Zeitsteuerung und Überschussregelung — das ganze Logikblatt. Den
+Block deshalb auf ein eigenes Blatt legen, damit andere Write-Objekte nicht bei jedem Ausgabetakt
+erneut schreiben (oder dort *Nur bei Änderung* aktivieren) und Statistikblöcke unveränderte Werte
+nicht mehrfach zählen.
+:::
+
 - **Ausgänge:** **Stunden**, **Minuten** und **Sekunden** teilen die Restzeit auf, **Text** zeigt sie
   formatiert, **Restzeit (s)** und **Fortschritt (%)** eignen sich für Balken und Vergleiche.
   **Läuft** ist auch während einer Pause wahr.

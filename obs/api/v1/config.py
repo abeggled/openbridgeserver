@@ -777,15 +777,6 @@ async def import_db(
         except Exception:
             logger.exception("KNX diagnostics reload after DB restore failed")
 
-        # Logic Engine neu starten
-        try:
-            from obs.logic.manager import get_logic_manager
-
-            logic_mgr = get_logic_manager()
-            await logic_mgr.start()
-        except Exception:
-            logger.exception("Logic engine restart after DB restore failed")
-
         # Adapter neu starten
         adapters_restarted = 0
         try:
@@ -797,6 +788,16 @@ async def import_db(
             adapters_restarted = len(adapter_registry.get_all_instances())
         except Exception:
             logger.exception("Adapter restart after DB restore failed")
+
+        # Logic Engine neu starten — nach den Adaptern wie beim Serverstart: Countdowns aus dem
+        # Backup laufen sofort weiter, und was sie schreiben, soll die Geräte erreichen (#1165)
+        try:
+            from obs.logic.manager import get_logic_manager
+
+            logic_mgr = get_logic_manager()
+            await logic_mgr.start()
+        except Exception:
+            logger.exception("Logic engine restart after DB restore failed")
 
         # Update-Kanal und -Status (#1370) gehören zur Installation, nicht zum Backup:
         # zurückschreiben und die Systemdatenpunkte neu befüllen — erst nach dem

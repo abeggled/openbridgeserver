@@ -1494,8 +1494,14 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
     monkeypatch.setattr(config_api, "get_registry", lambda: reg)
 
     logic_manager = MagicMock()
+    restarted: list[str] = []
+
+    def _fail(what: str) -> None:
+        restarted.append(what)
+        raise RuntimeError(f"{what} restart failed")
+
     logic_manager.stop = AsyncMock(side_effect=RuntimeError("logic engine stop failed"))
-    logic_manager.start = AsyncMock(side_effect=RuntimeError("logic engine restart failed"))
+    logic_manager.start = AsyncMock(side_effect=lambda: _fail("logic engine"))
 
     db = _DbStub()
 
@@ -1504,7 +1510,7 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
 
     with (
         patch("obs.adapters.registry.stop_all", AsyncMock(side_effect=RuntimeError("adapter stop failed"))),
-        patch("obs.adapters.registry.start_all", AsyncMock(side_effect=RuntimeError("adapter restart failed"))),
+        patch("obs.adapters.registry.start_all", AsyncMock(side_effect=lambda *_args: _fail("adapter"))),
         patch("obs.adapters.registry.get_all_instances", return_value={}),
         patch("obs.core.event_bus.get_event_bus", return_value=MagicMock()),
         patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
@@ -1516,7 +1522,8 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
     assert result["ok"] is True
     assert result["adapters_restarted"] == 0
     logic_manager.stop.assert_awaited_once()
-    logic_manager.start.assert_awaited_once()
+    # What a resumed countdown writes at once has to reach the devices (#1165).
+    assert restarted == ["adapter", "logic engine"]
     suspend.assert_awaited_once()
     resume.assert_awaited_once()
 

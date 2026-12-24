@@ -117,6 +117,12 @@ at the **Start** input takes over **Hours**, **Minutes** and **Seconds** and sta
 time inputs that are not connected count as 0. If a connected time input delivers no value, e.g.
 because its object has none yet, the start is ignored.
 
+::: tip Own logic sheet
+Like schedules and the Surplus Control, each output runs the whole logic sheet. Put the block on a
+sheet of its own so other Write Objects are not written again at every output (or enable *Only on
+change* on them) and statistics blocks do not count unchanged values several times.
+:::
+
 - **Outputs:** **Hours**, **Minutes** and **Seconds** split the remaining time, **Text** shows it
   formatted, and **Remaining (s)** and **Progress (%)** suit bars and comparisons.
   **Running** is also true during a pause.

@@ -28,6 +28,8 @@ DEFAULT_IDLE_TEXT = "00:00:00"
 # An imported duration beyond this many seconds (about 31 years) is capped:
 # a target that far out is a typo, and a float that large loses the seconds.
 MAX_DURATION_S = 1_000_000_000
+# A clock this far behind the last save was not set yet.
+_UNSET_CLOCK_S = 86400
 # Pulses waiting for a run of their own; more than this is a runaway loop.
 MAX_PENDING_PULSES = 100
 
@@ -435,22 +437,17 @@ def _finite_or_none(raw: Any) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def saved_instant(saved: dict[str, Any], key: str, wall_offset: float) -> float | None:
-    """A wall-clock instant of the saved state on the clock the countdowns run on; None if unusable."""
-    value = _finite_or_none(saved.get(key))
-    return None if value is None else value - wall_offset
-
-
 def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> CountdownState:
     """Rebuild a state from :func:`to_persisted`; unusable fields count as idle."""
     try:
         total = int(saved.get("cd_total_s") or 0)
     except (TypeError, ValueError, OverflowError):
         total = 0
+    target = _finite_or_none(saved.get("cd_target"))
     owed = saved.get("cd_pulses")
     state = CountdownState(
         total_s=max(0, min(total, MAX_DURATION_S)),
-        target=saved_instant(saved, "cd_target", wall_offset),
+        target=None if target is None else target - wall_offset,
         paused_left=_finite_or_none(saved.get("cd_paused_left")),
         prev_start=saved.get("cd_prev_start") is True,
         prev_stop=saved.get("cd_prev_stop") is True,
@@ -463,3 +460,49 @@ def from_persisted(saved: dict[str, Any], wall_offset: float = 0.0) -> Countdown
     if state.active and state.total_s <= 0:
         state.target = state.paused_left = None  # no duration: nothing to resume
     return state
+
+
+@dataclass(frozen=True)
+class SavedTarget:
+    """What a restored countdown goes back to once the wall clock is set (wall-clock instants).
+
+    A target counts only for a clock that is not earlier than the save: one
+    that is, was set back since, or not set yet (a host without RTC before NTP).
+    """
+
+    target: float
+    saved_at: float
+    # What the clock was behind saved_at when the target was restored (negative: ahead).
+    behind: float
+
+    def after_step(self, step: float) -> float | None:
+        """The target when the clock was set by *step* since; None while it does not count."""
+        return self.target if step >= self.behind else None
+
+    def to_persisted(self) -> dict[str, float]:
+        """For the node state, in addition to the target the countdown was given instead, if any."""
+        if self.behind <= 0:
+            return {"cd_target": round(self.target, 1), "cd_saved_at": round(self.saved_at, 1)}
+        return {"cd_first_target": round(self.target, 1), "cd_first_saved_at": round(self.saved_at, 1), "cd_first_behind": round(self.behind, 1)}
+
+
+def restore_target(state: CountdownState, saved: dict[str, Any], now: float, wall_offset: float) -> SavedTarget | None:
+    """Give a state from :func:`from_persisted` its target: at most the time that was left at the save."""
+    if state.target is None:
+        return None
+    wall = now + wall_offset
+    target, saved_at = state.target + wall_offset, _finite_or_none(saved.get("cd_saved_at"))
+    if saved_at is None:
+        saved_at = wall
+    origin = SavedTarget(target, saved_at, saved_at - wall)
+    first, first_at, behind = (_finite_or_none(saved.get(f"cd_first_{key}")) for key in ("target", "saved_at", "behind"))
+    if first is not None and first_at is not None and behind is not None:
+        # Restored before by a clock earlier than the save. Far behind it was one
+        # not set yet; a little, the one it was saved by may have been fast.
+        origin = SavedTarget(first, first_at, behind)
+        if behind > _UNSET_CLOCK_S and wall >= first_at:
+            target, saved_at = first, first_at
+            origin = SavedTarget(first, first_at, first_at - wall)
+    state.target = now + target - max(wall, saved_at)
+    clamp_target(state, now)
+    return origin
