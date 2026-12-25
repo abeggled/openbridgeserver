@@ -1062,17 +1062,101 @@ async def test_a_pulse_while_the_alarm_is_open_starts_no_new_episode():
         ),
         # ... and so do a gate's negated input and its negated output, which cancel out.
         (
-            [node("cron", "timer_cron", {}), node("and", "and", {"negate_in1": True, "negate_out": True})],
-            [edge("cron", "and", "trigger", "in1"), edge("and", "aa", "out", "alarm")],
-            {"cron": {"trigger": True}, "and": {"out": True}},
+            [
+                node("cron", "timer_cron", {}),
+                node("on", "const_value", {"value": "true", "data_type": "bool"}),
+                node("and", "and", {"negate_in1": True, "negate_out": True}),
+            ],
+            [edge("cron", "and", "trigger", "in1"), edge("on", "and", "value", "in2"), edge("and", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "on": {"value": True}, "and": {"out": True}},
+            (False, True),
+        ),
+        (
+            [
+                node("cron", "timer_cron", {}),
+                node("on", "const_value", {"value": "true", "data_type": "bool"}),
+                node("and", "and", {"negate_in1": True}),
+            ],
+            [edge("cron", "and", "trigger", "in1"), edge("on", "and", "value", "in2"), edge("and", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "on": {"value": True}, "and": {"out": False}},
+            (False, False),
+        ),
+        # A closed AND between two NOTs stops the impulse, beside an object that is true (round 11) ...
+        (
+            [
+                node("cron", "timer_cron", {}),
+                node("n1", "not", {}),
+                node("gate", "and", {}),
+                node("off", "const_value", {"value": "false", "data_type": "bool"}),
+                node("n2", "not", {}),
+                node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}),
+                node("comb", "and", {}),
+            ],
+            [
+                edge("cron", "n1", "trigger", "in1"),
+                edge("n1", "gate", "out", "in1"),
+                edge("off", "gate", "value", "in2"),
+                edge("gate", "n2", "out", "in1"),
+                edge("n2", "comb", "out", "in1"),
+                edge("ra", "comb", "value", "in2"),
+                edge("comb", "aa", "out", "alarm"),
+            ],
+            {
+                "cron": {"trigger": True},
+                "n1": {"out": False},
+                "off": {"value": False},
+                "gate": {"out": False},
+                "n2": {"out": True},
+                "ra": {"value": True},
+                "comb": {"out": True},
+            },
+            (False, False),
+        ),
+        # ... two XORs, each beside a true, hand it on ...
+        (
+            [
+                node("cron", "timer_cron", {}),
+                node("on", "const_value", {"value": "true", "data_type": "bool"}),
+                node("x1", "xor", {}),
+                node("x2", "xor", {}),
+            ],
+            [
+                edge("cron", "x1", "trigger", "in1"),
+                edge("on", "x1", "value", "in2"),
+                edge("x1", "x2", "out", "in1"),
+                edge("on", "x2", "value", "in2"),
+                edge("x2", "aa", "out", "alarm"),
+            ],
+            {"cron": {"trigger": True}, "on": {"value": True}, "x1": {"out": False}, "x2": {"out": True}},
+            (False, True),
+        ),
+        # ... a block with a state between them counts by its output being true ...
+        (
+            [node("cron", "timer_cron", {}), node("g", "gate", {})],
+            [edge("cron", "g", "trigger", "in"), edge("g", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "g": {"out": True}},
             (True, True),
         ),
         (
-            [node("cron", "timer_cron", {}), node("and", "and", {"negate_in1": True})],
-            [edge("cron", "and", "trigger", "in1"), edge("and", "aa", "out", "alarm")],
-            {"cron": {"trigger": True}, "and": {"out": False}},
+            [node("cron", "timer_cron", {}), node("g", "gate", {}), node("n1", "not", {})],
+            [edge("cron", "g", "trigger", "in"), edge("g", "n1", "out", "in1"), edge("n1", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "g": {"out": False}, "n1": {"out": True}},
             (True, False),
         ),
+        # ... a loop ends ...
+        (
+            [node("cron", "timer_cron", {}), node("o1", "or", {}), node("o2", "or", {})],
+            [
+                edge("o2", "o1", "out", "in1"),
+                edge("cron", "o1", "trigger", "in2"),
+                edge("o1", "o2", "out", "in1"),
+                edge("o1", "aa", "out", "alarm"),
+            ],
+            {"cron": {"trigger": True}, "o1": {"out": True}, "o2": {"out": True}},
+            (True, True),
+        ),
+        # ... and an edge from a block that no longer exists carries nothing.
+        ([], [edge("ghost", "aa", "out", "alarm")], {"ghost": {"out": True}}, (False, False)),
         # ... and an idle Trigger has not fired.
         (
             [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
@@ -1203,6 +1287,58 @@ async def test_a_trigger_pulse_through_two_nots_reopens_an_acknowledged_alarm(in
 
     second = await sheet.run(pulse)
     assert (second["or"]["out"], second["aa"]["unacked"], sheet.sent) == (True, True, ["Leckage Keller"] * 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["blocked_and", "direct", "two_xor"])
+async def test_only_an_impulse_that_gets_through_reopens_an_acknowledged_alarm(route):
+    """A closed AND between two NOTs stops it, two XORs hand it on (review round 11 of #1591)."""
+    on = node("on", "const_value", {"value": "true", "data_type": "bool"})
+    nodes = [node("cron", "timer_cron", {"cron": "0 12 * * *"})]
+    if route == "blocked_and":
+        nodes += [
+            node("invert", "not"),
+            node("gate", "and"),
+            node("restore", "not"),
+            node("off", "const_value", {"value": "false", "data_type": "bool"}),
+            node("combine", "and"),
+        ]
+        edges = [
+            edge("cron", "invert", "trigger", "in1"),
+            edge("invert", "gate", "out", "in1"),
+            edge("off", "gate", "value", "in2"),
+            edge("gate", "restore", "out", "in1"),
+            edge("restore", "combine", "out", "in1"),
+        ]
+    elif route == "two_xor":
+        nodes += [node("combine", "or"), node("x1", "xor"), node("x2", "xor"), on]
+        edges = [
+            edge("cron", "x1", "trigger", "in1"),
+            edge("on", "x1", "value", "in2"),
+            edge("x1", "x2", "out", "in1"),
+            edge("on", "x2", "value", "in2"),
+            edge("x2", "combine", "out", "in1"),
+        ]
+    else:
+        nodes += [node("combine", "or")]
+        edges = [edge("cron", "combine", "trigger", "in1")]
+    edges += [edge("ra", "combine", "value", "in2"), edge("combine", "aa", "out", "alarm")]
+    flow = _flow(nodes, edges)
+    flow.edges[:] = [e for e in flow.edges if (e.source, e.target) != ("ra", "aa")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, False)
+    pulse = _cron_fire_overrides(["cron"])
+    if route == "blocked_and":
+        await sheet.event(ALARM_DP, True)
+    else:
+        await sheet.run(pulse)
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert (acknowledged["aa"]["acked"], len(sheet.sent)) == (True, 1)
+
+    result = await sheet.run(pulse)
+    assert result["combine"]["out"] is True
+    reported = route != "blocked_and"
+    assert (result["aa"]["unacked"], len(sheet.sent)) == (reported, 2 if reported else 1)
 
 
 # ── Review round 8 of #1591 ────────────────────────────────────────────────

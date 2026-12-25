@@ -109,6 +109,9 @@ _ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
 # edge, a ``changed`` output. On an ``alarm`` input each of their true values is
 # a new alarm, and their resting false between two events is no all-clear.
 _ALARM_PULSE_OUTPUTS = frozenset({("timer_cron", "trigger"), ("timer_delay", "trigger"), ("edge_detect", "rising"), ("edge_detect", "falling")})
+# Blocks without state between an impulse and an alarm input: evaluating them
+# once more, with the impulse at rest, tells whether it reached the input.
+_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare"})
 
 
 class NotWholeFloat(float):
@@ -440,40 +443,75 @@ class GraphExecutor:
 
         An impulse is an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
         output. *only*: every path to the input passes one, so the input holds
-        no level. *fired*: one of them is true in *outputs* (of the run in
-        progress) and gets through to the input, so a true at the input is a
-        new alarm even beside a level. It gets through when every edge on its
-        way carries the value that passes it on: an AND whose other input is
-        false stops it. A NOT, or a gate's negated input or output, inverts
-        that value, so two NOTs in a row hand the impulse on again.
+        no level. *fired*: an impulse true in *outputs* (of the run in progress)
+        gets through to the input, so a true there is a new alarm even beside a
+        level. It gets through a block whose output is true when the impulse
+        makes that output true, or when one of its inputs carries the impulse
+        already (an OR beside an object that is true). Whether the impulse
+        makes an output true is found out by evaluating the blocks of
+        ``_ALARM_PURE_TYPES`` once more with every impulse at rest; any other
+        block counts as made true when what comes in changes. So an AND that
+        is closed stops an impulse, and two NOTs or XORs in a row hand it on.
         """
         outputs = outputs or {}
-        node_types = {node.id: node.type for node in self.flow.nodes}
-        node_data = {node.id: node.data or {} for node in self.flow.nodes}
-        incoming: dict[str, list[Any]] = {}
-        for edge in self.flow.edges:
-            incoming.setdefault(edge.target, []).append(edge)
-        # (edge, open, want): open while every edge between it and the input
-        # carries *want*, the value that hands a true impulse on to the input.
-        pending = [(edge, True, True) for edge in incoming.get(node_id, []) if (edge.targetHandle or "in") == "alarm"]
-        only, fired = bool(pending), False
-        seen: set[tuple[str, bool, bool]] = set()
+        nodes = {node.id: node for node in self.flow.nodes}
+        edge_map = self._build_edge_map()
+        alarm_source = edge_map.get(node_id, {}).get("alarm")
+        if alarm_source is None:
+            return False, False
+
+        def is_pulse(source: str, handle: str) -> bool:
+            return handle == "changed" or (getattr(nodes.get(source), "type", None), handle) in _ALARM_PULSE_OUTPUTS
+
+        only, pending, seen = True, [alarm_source], set()
         while pending:
-            edge, open_, want = pending.pop()
-            open_ = open_ and self._to_bool(outputs.get(edge.source, {}).get(edge.sourceHandle or "out")) is want
-            if edge.sourceHandle == "changed" or (node_types.get(edge.source), edge.sourceHandle) in _ALARM_PULSE_OUTPUTS:
-                fired = fired or (open_ and want)  # an inverted impulse is a dip, no new alarm
+            source, handle = pending.pop()
+            if is_pulse(source, handle) or source in seen:
                 continue
-            if (edge.source, open_, want) in seen:
-                continue
-            seen.add((edge.source, open_, want))
-            if edge.source in incoming:
-                data = node_data.get(edge.source, {})
-                out_want = want ^ (node_types.get(edge.source) == "not") ^ bool(data.get("negate_out"))
-                pending.extend((upstream, open_, out_want ^ bool(data.get(f"negate_{upstream.targetHandle}"))) for upstream in incoming[edge.source])
+            seen.add(source)
+            wired = edge_map.get(source) if source in nodes else None
+            if wired:
+                pending.extend(wired.values())
             else:
                 only = False  # a source reached past no impulse: a level
-        return only, fired
+
+        resting: dict[tuple[str, str], Any] = {}
+
+        def at_rest(source: str, handle: str) -> Any:
+            """The value of *source*'s *handle* with every impulse upstream at rest."""
+            key = (source, handle)
+            if key in resting:
+                return resting[key]
+            actual = outputs.get(source, {}).get(handle)
+            resting[key] = actual  # a loop back to here changes nothing
+            wired = edge_map.get(source, {}) if source in nodes else {}
+            upstream = {port: at_rest(*origin) for port, origin in wired.items()}
+            if is_pulse(source, handle):
+                value = False if self._to_bool(actual) else actual
+            elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
+                value = actual  # no impulse changes what comes in
+            elif nodes[source].type in _ALARM_PURE_TYPES:
+                value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+            else:
+                value = False if self._to_bool(actual) else actual
+            resting[key] = value
+            return value
+
+        handing_on: dict[tuple[str, str], bool] = {}
+
+        def hands_on(source: str, handle: str) -> bool:
+            """*source*'s *handle* is true and carries an impulse: the impulse makes
+            it true, or it stays true and one of its inputs carries one."""
+            key = (source, handle)
+            if key not in handing_on:
+                handing_on[key] = False  # a loop back to here carries nothing
+                wired = edge_map.get(source, {}) if source in nodes else {}
+                handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
+                    not self._to_bool(at_rest(source, handle)) or any(hands_on(*origin) for origin in wired.values())
+                )
+            return handing_on[key]
+
+        return only, hands_on(*alarm_source)
 
     def execute(
         self,
