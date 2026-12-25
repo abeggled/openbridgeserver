@@ -1046,6 +1046,33 @@ async def test_a_pulse_while_the_alarm_is_open_starts_no_new_episode():
             {"cron": {"trigger": True}, "and": {"out": True}, "or": {"out": True}},
             (False, True),
         ),
+        # Two NOTs hand a fired impulse on again (review round 10 of #1591) ...
+        (
+            [node("cron", "timer_cron", {}), node("n1", "not", {}), node("n2", "not", {})],
+            [edge("cron", "n1", "trigger", "in1"), edge("n1", "n2", "out", "in1"), edge("n2", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "n1": {"out": False}, "n2": {"out": True}},
+            (True, True),
+        ),
+        # ... one NOT turns it into a dip, no new alarm ...
+        (
+            [node("cron", "timer_cron", {}), node("n1", "not", {})],
+            [edge("cron", "n1", "trigger", "in1"), edge("n1", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "n1": {"out": False}},
+            (True, False),
+        ),
+        # ... and so do a gate's negated input and its negated output, which cancel out.
+        (
+            [node("cron", "timer_cron", {}), node("and", "and", {"negate_in1": True, "negate_out": True})],
+            [edge("cron", "and", "trigger", "in1"), edge("and", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "and": {"out": True}},
+            (True, True),
+        ),
+        (
+            [node("cron", "timer_cron", {}), node("and", "and", {"negate_in1": True})],
+            [edge("cron", "and", "trigger", "in1"), edge("and", "aa", "out", "alarm")],
+            {"cron": {"trigger": True}, "and": {"out": False}},
+            (True, False),
+        ),
         # ... and an idle Trigger has not fired.
         (
             [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
@@ -1143,6 +1170,39 @@ async def test_a_trigger_pulse_stopped_by_an_and_does_not_reopen_an_acknowledged
     out = await sheet.run(_cron_fire_overrides(["cron"]))
     assert (out["and"]["out"], out["or"]["out"]) == (allow_cron, True)
     assert (out["aa"]["unacked"], sheet.sent) == (allow_cron, ["Leckage Keller"] * (2 if allow_cron else 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inverted", [False, True])
+async def test_a_trigger_pulse_through_two_nots_reopens_an_acknowledged_alarm(inverted):
+    """Two NOTs in a row hand a pulse on to the alarm input (review round 10 of #1591)."""
+    flow = _flow(
+        [
+            node("cron", "timer_cron", {"cron": "0 12 * * *"}),
+            node("or", "or"),
+            *([node("inhibit", "not"), node("permitted", "not")] if inverted else []),
+        ],
+        [
+            edge("ra", "or", "value", "in1"),
+            *(
+                [edge("cron", "inhibit", "trigger", "in1"), edge("inhibit", "permitted", "out", "in1"), edge("permitted", "or", "out", "in2")]
+                if inverted
+                else [edge("cron", "or", "trigger", "in2")]
+            ),
+            edge("or", "aa", "out", "alarm"),
+        ],
+    )
+    flow.edges[:] = [e for e in flow.edges if not (e.source == "ra" and e.target == "aa")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, False)
+    pulse = _cron_fire_overrides(["cron"])
+    first = await sheet.run(pulse)
+    assert (first["or"]["out"], sheet.sent) == (True, ["Leckage Keller"])
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert (acknowledged["or"]["out"], acknowledged["aa"]["acked"]) == (False, True)
+
+    second = await sheet.run(pulse)
+    assert (second["or"]["out"], second["aa"]["unacked"], sheet.sent) == (True, True, ["Leckage Keller"] * 2)
 
 
 # ── Review round 8 of #1591 ────────────────────────────────────────────────
