@@ -516,15 +516,53 @@ Sicherheit*.
   - `response`: `json` oder `text`.
   - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` oder `STRING`.
   - `unit`: Einheit des Werts.
+  - `current_slot`: statt `value` der aktuelle Eintrag einer Zeitreihe, siehe unten.
 
-**Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}` und, in einem
-Befehl, `${value}` (der geschriebene Wert). Platzhalter werden als Wert eingesetzt und nie
+**Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}`, in einem
+Befehl `${value}` (der geschriebene Wert) und in Wertpfaden und Query-Werten
+`${date.today}` und `${date.tomorrow}` (das Datum in der Zeitzone aus *Einstellungen*, z. B.
+`2026-12-25`). Platzhalter werden als Wert eingesetzt und nie
 ausgewertet. Steht ein Platzhalter allein in einem JSON-String des Bodys, behält der Wert
 seinen Typ: `{"on": "${value}"}` sendet `{"on": true}`.
 
 **Was ein Profil nicht darf.** Ein Pfad beginnt mit `/` und hat weder Host noch Query,
 `..`-Segmente oder `//`. Die Header `Host`, `Authorization` und die Transport-Header setzt
 OBS selbst. Code, Ausdrücke oder nachgeladene Dateien gibt es nicht.
+
+### Zeitreihen: der aktuelle Eintrag
+
+Strompreis- und PV-Prognose-APIs antworten mit einer Zeitreihe. Der aktuelle Wert ist der
+Eintrag, in dessen **Slot** die aktuelle Uhrzeit fällt. Dafür steht bei einer `poll`-Fähigkeit
+statt `value` ein `current_slot`:
+
+```json
+"current_slot": {
+  "series": "prices",
+  "value": "feed_in[0].value",
+  "slot": { "start": "start_timestamp", "end": "end_timestamp" }
+}
+```
+
+- **`series`**: Pfad zur Liste oder zum Objekt der Einträge. Bis zu vier Pfade als Liste werden
+  nacheinander gelesen, z. B. Tibbers `today` und `tomorrow`.
+- **`value`**: Pfad innerhalb des Eintrags. Leer bedeutet: der Eintrag selbst.
+- **`slot`**, in einer von drei Formen:
+
+| Form | Beispiel | Slot |
+|---|---|---|
+| `start` und `end` | BKW: `{"start": "start_timestamp", "end": "end_timestamp"}` | von Start bis Ende |
+| `start` oder `end` mit `duration` oder `duration_field` | Tibber: `{"start": "startsAt", "duration": "PT1H"}`, Solcast: `{"end": "period_end", "duration_field": "period"}` | feste Dauer oder Dauer aus dem Eintrag, ab dem Start oder bis zum Ende |
+| `keys` | forecast.solar: `{"keys": true}` bei `"series": "result.watts"` | die Schlüssel des Objekts sind die Zeiten, ein Slot reicht bis zum nächsten Schlüssel |
+
+Zeiten dürfen ISO 8601 mit oder ohne Offset sein oder Epoch in Sekunden oder Millisekunden. Eine
+Zeit ohne Offset gilt in der Zeitzone aus *Einstellungen*; nach einer Änderung dort die Instanz
+neu starten. Eine Dauer ist ISO 8601 (`PT15M`, `PT1H`, `P1D`) oder eine Zahl von Sekunden. Der
+Start gehört zum Slot, das Ende nicht. Beim letzten Schlüssel der Form `keys` beginnt kein Slot
+mehr.
+
+Zeigt `value` statt auf einen einzelnen Wert auf eine Liste oder ein Objekt, z. B.
+`result.watts`, wird die ganze Zeitreihe als JSON geliefert. Dafür eignet sich ein Objekt vom
+Typ `UNKNOWN`, oder `data_type` `STRING` für den JSON-Text.
 
 ### Verknüpfung anlegen
 
@@ -546,6 +584,12 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
   - Eine Antwort darf höchstens 1 MB groß sein.
 - Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
   nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet.
+- **Zeitreihen** wertet OBS an jeder Slot-Grenze neu aus, und Wertpfade mit `${date.*}` um
+  Mitternacht, beides ohne neue Anfrage. Neu abgefragt wird weiterhin nur nach dem Intervall.
+- Liegt die aktuelle Zeit in keinem Slot, etwa weil die gespeicherte Antwort veraltet ist oder
+  die Reihe eine Lücke hat, erfindet OBS keinen Wert: Das Objekt behält seinen letzten Wert,
+  und der Status nennt die Fähigkeit mit „no current data“. Bei forecast.solar ist das nachts
+  vor dem ersten Eintrag eines Tages der Fall.
 - Der Status der Instanz nennt die betroffenen Fähigkeiten. Geheime Werte erscheinen weder
   dort noch im Log oder im Support-Paket.
 

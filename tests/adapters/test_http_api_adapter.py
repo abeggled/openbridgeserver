@@ -95,13 +95,17 @@ class Stop(Exception):
 
 @pytest.fixture
 def sleeps(monkeypatch):
+    """Records every sleep and moves a fake clock on by it; the loop stops after *limit* sleeps."""
     recorded: list[float] = []
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
 
     def make(limit):
         async def fake_sleep(delay):
             recorded.append(delay)
             if len(recorded) >= limit:
                 raise Stop
+            clock[0] += delay
 
         monkeypatch.setattr(http_api, "_sleep", fake_sleep)
         return recorded

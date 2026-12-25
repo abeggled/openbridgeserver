@@ -1,0 +1,361 @@
+{
+ "data": {
+  "viewer": {
+   "homes": [
+    {
+     "currentSubscription": {
+      "priceInfo": {
+       "current": {
+        "total": 0.2875,
+        "energy": 0.2012,
+        "tax": 0.0862,
+        "startsAt": "2026-12-25T21:00:00.000+01:00",
+        "level": "NORMAL"
+       },
+       "today": [
+        {
+         "total": 0.25,
+         "energy": 0.175,
+         "tax": 0.075,
+         "startsAt": "2026-12-25T00:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2542,
+         "energy": 0.1779,
+         "tax": 0.0763,
+         "startsAt": "2026-12-25T01:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2583,
+         "energy": 0.1808,
+         "tax": 0.0775,
+         "startsAt": "2026-12-25T02:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2625,
+         "energy": 0.1837,
+         "tax": 0.0788,
+         "startsAt": "2026-12-25T03:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2667,
+         "energy": 0.1867,
+         "tax": 0.08,
+         "startsAt": "2026-12-25T04:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2708,
+         "energy": 0.1896,
+         "tax": 0.0812,
+         "startsAt": "2026-12-25T05:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.275,
+         "energy": 0.1925,
+         "tax": 0.0825,
+         "startsAt": "2026-12-25T06:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2792,
+         "energy": 0.1954,
+         "tax": 0.0838,
+         "startsAt": "2026-12-25T07:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2833,
+         "energy": 0.1983,
+         "tax": 0.085,
+         "startsAt": "2026-12-25T08:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2875,
+         "energy": 0.2012,
+         "tax": 0.0862,
+         "startsAt": "2026-12-25T09:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2917,
+         "energy": 0.2042,
+         "tax": 0.0875,
+         "startsAt": "2026-12-25T10:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2958,
+         "energy": 0.2071,
+         "tax": 0.0887,
+         "startsAt": "2026-12-25T11:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.25,
+         "energy": 0.175,
+         "tax": 0.075,
+         "startsAt": "2026-12-25T12:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2542,
+         "energy": 0.1779,
+         "tax": 0.0763,
+         "startsAt": "2026-12-25T13:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2583,
+         "energy": 0.1808,
+         "tax": 0.0775,
+         "startsAt": "2026-12-25T14:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2625,
+         "energy": 0.1837,
+         "tax": 0.0788,
+         "startsAt": "2026-12-25T15:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2667,
+         "energy": 0.1867,
+         "tax": 0.08,
+         "startsAt": "2026-12-25T16:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2708,
+         "energy": 0.1896,
+         "tax": 0.0812,
+         "startsAt": "2026-12-25T17:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.275,
+         "energy": 0.1925,
+         "tax": 0.0825,
+         "startsAt": "2026-12-25T18:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2792,
+         "energy": 0.1954,
+         "tax": 0.0838,
+         "startsAt": "2026-12-25T19:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2833,
+         "energy": 0.1983,
+         "tax": 0.085,
+         "startsAt": "2026-12-25T20:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2875,
+         "energy": 0.2012,
+         "tax": 0.0862,
+         "startsAt": "2026-12-25T21:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2917,
+         "energy": 0.2042,
+         "tax": 0.0875,
+         "startsAt": "2026-12-25T22:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2958,
+         "energy": 0.2071,
+         "tax": 0.0887,
+         "startsAt": "2026-12-25T23:00:00.000+01:00",
+         "level": "NORMAL"
+        }
+       ],
+       "tomorrow": [
+        {
+         "total": 0.27,
+         "energy": 0.189,
+         "tax": 0.081,
+         "startsAt": "2026-12-26T00:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2742,
+         "energy": 0.1919,
+         "tax": 0.0823,
+         "startsAt": "2026-12-26T01:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2783,
+         "energy": 0.1948,
+         "tax": 0.0835,
+         "startsAt": "2026-12-26T02:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2825,
+         "energy": 0.1977,
+         "tax": 0.0847,
+         "startsAt": "2026-12-26T03:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2867,
+         "energy": 0.2007,
+         "tax": 0.086,
+         "startsAt": "2026-12-26T04:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2908,
+         "energy": 0.2036,
+         "tax": 0.0872,
+         "startsAt": "2026-12-26T05:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.295,
+         "energy": 0.2065,
+         "tax": 0.0885,
+         "startsAt": "2026-12-26T06:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2992,
+         "energy": 0.2094,
+         "tax": 0.0898,
+         "startsAt": "2026-12-26T07:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3033,
+         "energy": 0.2123,
+         "tax": 0.091,
+         "startsAt": "2026-12-26T08:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3075,
+         "energy": 0.2152,
+         "tax": 0.0922,
+         "startsAt": "2026-12-26T09:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3117,
+         "energy": 0.2182,
+         "tax": 0.0935,
+         "startsAt": "2026-12-26T10:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3158,
+         "energy": 0.2211,
+         "tax": 0.0947,
+         "startsAt": "2026-12-26T11:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.27,
+         "energy": 0.189,
+         "tax": 0.081,
+         "startsAt": "2026-12-26T12:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2742,
+         "energy": 0.1919,
+         "tax": 0.0823,
+         "startsAt": "2026-12-26T13:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2783,
+         "energy": 0.1948,
+         "tax": 0.0835,
+         "startsAt": "2026-12-26T14:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2825,
+         "energy": 0.1977,
+         "tax": 0.0847,
+         "startsAt": "2026-12-26T15:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2867,
+         "energy": 0.2007,
+         "tax": 0.086,
+         "startsAt": "2026-12-26T16:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2908,
+         "energy": 0.2036,
+         "tax": 0.0872,
+         "startsAt": "2026-12-26T17:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.295,
+         "energy": 0.2065,
+         "tax": 0.0885,
+         "startsAt": "2026-12-26T18:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.2992,
+         "energy": 0.2094,
+         "tax": 0.0898,
+         "startsAt": "2026-12-26T19:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3033,
+         "energy": 0.2123,
+         "tax": 0.091,
+         "startsAt": "2026-12-26T20:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3075,
+         "energy": 0.2152,
+         "tax": 0.0922,
+         "startsAt": "2026-12-26T21:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3117,
+         "energy": 0.2182,
+         "tax": 0.0935,
+         "startsAt": "2026-12-26T22:00:00.000+01:00",
+         "level": "NORMAL"
+        },
+        {
+         "total": 0.3158,
+         "energy": 0.2211,
+         "tax": 0.0947,
+         "startsAt": "2026-12-26T23:00:00.000+01:00",
+         "level": "NORMAL"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

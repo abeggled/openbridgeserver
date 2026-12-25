@@ -187,7 +187,7 @@ def test_kind_rules():
     invalid(with_capability(kind="command", request={"path": "/x"}, interval_s=60), "A command has no interval_s")
     invalid(with_capability(kind="poll", request={"path": "/x"}), "needs interval_s")
     invalid(with_capability(kind="poll", request={"path": "/x"}, interval_s=MIN_POLL_INTERVAL_S - 1), "greater than or equal")
-    invalid(with_capability(kind="poll", request={"path": "/x"}, interval_s=60, response="text", value="a"), "leave 'value' empty")
+    invalid(with_capability(kind="poll", request={"path": "/x"}, interval_s=60, response="text", value="a"), "leave 'value' and 'current_slot' empty")
 
 
 def test_names_versions_and_sizes():

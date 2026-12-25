@@ -1,0 +1,102 @@
+{
+ "forecasts": [
+  {
+   "pv_estimate": 0,
+   "pv_estimate10": 0.0,
+   "pv_estimate90": 0.0,
+   "period_end": "2026-12-25T08:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.12,
+   "pv_estimate10": 0.072,
+   "pv_estimate90": 0.144,
+   "period_end": "2026-12-25T08:30:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.41,
+   "pv_estimate10": 0.246,
+   "pv_estimate90": 0.492,
+   "period_end": "2026-12-25T09:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.83,
+   "pv_estimate10": 0.498,
+   "pv_estimate90": 0.996,
+   "period_end": "2026-12-25T09:30:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 1.21,
+   "pv_estimate10": 0.726,
+   "pv_estimate90": 1.452,
+   "period_end": "2026-12-25T10:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 1.44,
+   "pv_estimate10": 0.864,
+   "pv_estimate90": 1.728,
+   "period_end": "2026-12-25T10:30:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 1.52,
+   "pv_estimate10": 0.912,
+   "pv_estimate90": 1.824,
+   "period_end": "2026-12-25T11:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 1.47,
+   "pv_estimate10": 0.882,
+   "pv_estimate90": 1.764,
+   "period_end": "2026-12-25T11:30:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 1.29,
+   "pv_estimate10": 0.774,
+   "pv_estimate90": 1.548,
+   "period_end": "2026-12-25T12:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.98,
+   "pv_estimate10": 0.588,
+   "pv_estimate90": 1.176,
+   "period_end": "2026-12-25T12:30:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.61,
+   "pv_estimate10": 0.366,
+   "pv_estimate90": 0.732,
+   "period_end": "2026-12-25T13:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.27,
+   "pv_estimate10": 0.162,
+   "pv_estimate90": 0.324,
+   "period_end": "2026-12-25T13:30:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0.05,
+   "pv_estimate10": 0.03,
+   "pv_estimate90": 0.06,
+   "period_end": "2026-12-25T14:00:00.0000000Z",
+   "period": "PT30M"
+  },
+  {
+   "pv_estimate": 0,
+   "pv_estimate10": 0.0,
+   "pv_estimate90": 0.0,
+   "period_end": "2026-12-25T14:30:00.0000000Z",
+   "period": "PT30M"
+  }
+ ]
+}

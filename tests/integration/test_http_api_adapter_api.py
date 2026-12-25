@@ -71,6 +71,10 @@ async def test_the_adapter_type_is_registered(client, auth_headers):
         ({"profile": _profile(auth={"type": "bearer", "token": "literal-token"})}, "secret instance field"),
         ({"values": {}}, "key is required"),
         ({"base_url": "https://user:pw@api.example"}, "instance fields"),
+        (
+            {"profile": _profile(capabilities={"x": {"kind": "poll", "request": {"path": "/day/${date.today}"}, "interval_s": 900}})},
+            "only allowed in query values and value paths",
+        ),
     ],
 )
 async def test_an_invalid_profile_or_instance_is_refused(client, auth_headers, change, fragment):
@@ -86,6 +90,17 @@ async def test_an_invalid_profile_or_instance_is_refused(client, auth_headers, c
     )
     assert resp.status_code == 422, resp.text
     assert fragment in resp.text
+
+
+async def test_a_time_series_profile_is_saved(client, auth_headers):
+    series = {
+        "kind": "poll",
+        "request": {"path": "/tariffs", "query": {"date": "${date.today}"}},
+        "current_slot": {"series": "prices", "value": "feed_in[0].value", "slot": {"start": "start_timestamp", "end": "end_timestamp"}},
+        "interval_s": 3600,
+    }
+    instance = await _create_instance(client, auth_headers, profile=_profile(capabilities={"price": series}))
+    assert instance["config"]["profile"]["capabilities"]["price"]["current_slot"]["series"] == "prices"
 
 
 async def test_secrets_are_redacted_for_delegated_readers_and_kept_on_echo(client, auth_headers):
