@@ -137,6 +137,9 @@
                   {{ bindingDirectionLabel(b) }}
                 </Badge>
                 <Badge v-if="!b.enabled" variant="danger" size="xs">{{ $t('datapoints.detail.bindingDisabled') }}</Badge>
+                <span v-if="missingCapability[b.id]" :title="$t('adapters.httpApi.sharing.capabilityMissingTitle', { capability: missingCapability[b.id] })" data-testid="binding-capability-missing">
+                  <Badge variant="warning" size="xs">{{ $t('adapters.httpApi.sharing.capabilityMissing') }}</Badge>
+                </span>
               </div>
               <div v-if="b.adapter_type?.toUpperCase() === 'KNX'" class="mt-2 flex flex-col gap-2" data-testid="datapoint-knx-context">
                 <GaStyleNotice />
@@ -255,7 +258,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { dpApi, knxHealthApi, logicApi } from '@/api/client'
+import { adapterApi, dpApi, knxHealthApi, logicApi } from '@/api/client'
 import { useDatapointStore } from '@/stores/datapoints'
 import { useWebSocketStore } from '@/stores/websocket'
 import { useKnxProjectStore } from '@/stores/knxProject'
@@ -356,7 +359,25 @@ async function loadBindings() {
     bindingsLoaded.value = true
   }
   finally { bindingsLoading.value = false }
-  await loadGaHealth()
+  await Promise.all([loadGaHealth(), loadMissingCapabilities()])
+}
+
+// An HTTP_API binding whose capability the instance's profile no longer has delivers nothing (#1617).
+const missingCapability = ref({})
+
+async function loadMissingCapabilities() {
+  const httpApi = bindings.value.filter(b => b.adapter_type === 'HTTP_API' && b.adapter_instance_id)
+  const profiles = {}
+  await Promise.all([...new Set(httpApi.map(b => b.adapter_instance_id))].map(async (id) => {
+    try {
+      profiles[id] = (await adapterApi.getInstance(id)).data.config?.profile?.capabilities ?? null
+    } catch {
+      profiles[id] = null // best effort: without the profile there is nothing to say
+    }
+  }))
+  missingCapability.value = Object.fromEntries(httpApi
+    .filter(b => profiles[b.adapter_instance_id] && b.config?.capability && !(b.config.capability in profiles[b.adapter_instance_id]))
+    .map(b => [b.id, b.config.capability]))
 }
 
 // Health of the bound group addresses (#1474); best effort and admin-only, like its API.

@@ -1,0 +1,343 @@
+"""Sharing HTTP_API profiles through the API (#1617): export, import, objects, updates, rights."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import uuid
+
+import pytest
+
+from obs.api.auth import create_access_token
+
+pytestmark = pytest.mark.integration
+
+SECRET = "shelly-token-4711"
+BASE = "/api/v1/adapters/instances"
+
+
+def _profile(**changes) -> dict:
+    profile = {
+        "schema": 1,
+        "name": "Shelly Pro 2",
+        "version": "1.0",
+        "author": "Beispiel",
+        "instance_fields": {"token": {"secret": True}},
+        "auth": {"type": "bearer", "token": "${instance.token}"},
+        "binding_fields": {"relay": {"type": "integer", "options": [0, 1], "default": 0}},
+        "capabilities": {
+            "power": {
+                "kind": "poll",
+                "request": {"path": "/rpc/Switch.GetStatus", "query": {"id": "${binding.relay}"}},
+                "value": "apower",
+                "interval_s": 60,
+            },
+            "switch": {
+                "kind": "command",
+                "request": {"method": "POST", "path": "/rpc/Switch.Set", "body": {"id": "${binding.relay}", "on": "${value}"}},
+            },
+        },
+        "objects": {
+            "power_0": {
+                "capability": "power",
+                "name": "Leistung Kanal 1",
+                "data_type": "FLOAT",
+                "unit": "W",
+                "params": {"relay": 0},
+                "value_formula": "x / 1",
+            },
+            "switch_0": {"capability": "switch", "name": "Relais Kanal 1", "data_type": "BOOLEAN", "params": {"relay": 0}},
+        },
+    }
+    profile.update(changes)
+    return profile
+
+
+async def _instance(client, auth_headers, profile=None, values=None) -> str:
+    resp = await client.post(
+        f"{BASE}",
+        json={
+            "adapter_type": "HTTP_API",
+            "name": f"Shelly {uuid.uuid4().hex[:8]}",
+            "config": {
+                "base_url": "https://shelly.example",
+                "profile": profile or _profile(),
+                "values": {"token": SECRET} if values is None else values,
+            },
+            "enabled": False,
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _bindings(client, auth_headers, instance_id) -> list[dict]:
+    """The instance's bindings in full (direction, formula), sorted by capability."""
+    resp = await client.get(f"{BASE}/{instance_id}/bindings", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    full = []
+    for entry in resp.json():
+        of_dp = await client.get(f"/api/v1/datapoints/{entry['datapoint_id']}/bindings", headers=auth_headers)
+        full.append(next(item for item in of_dp.json() if item["id"] == entry["binding_id"]))
+    return sorted(full, key=lambda item: item["config"]["capability"])
+
+
+async def _create_objects(client, headers, instance_id, **body) -> dict:
+    resp = await client.post(f"{BASE}/{instance_id}/http-api/objects", json=body, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _status(objects) -> dict:
+    return {item["object_id"]: item["status"] for item in objects}
+
+
+# ── export ───────────────────────────────────────────────────────────────
+
+
+async def test_the_export_carries_the_profile_and_no_instance_data(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/profile", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == _profile()
+    assert SECRET not in resp.text and "shelly.example" not in resp.text
+
+
+async def test_the_export_refuses_an_embedded_secret(client, auth_headers):
+    instance_id = await _instance(client, auth_headers, profile=_profile(description=f"mein Token ist {SECRET}"))
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/profile", headers=auth_headers)
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "secretInProfile"
+    assert resp.json()["detail"]["params"] == {"where": "description"}
+    assert SECRET not in resp.text
+
+
+async def test_the_routes_are_only_for_http_api_instances(client, auth_headers):
+    resp = await client.post(
+        f"{BASE}",
+        json={"adapter_type": "WEBHOOK", "name": f"Hook {uuid.uuid4().hex[:8]}", "config": {}, "enabled": False},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201, resp.text
+    other = resp.json()["id"]
+    assert (await client.get(f"{BASE}/{other}/http-api/profile", headers=auth_headers)).status_code == 400
+    assert (await client.post(f"{BASE}/{other}/http-api/objects-preview", json={}, headers=auth_headers)).status_code == 400
+    missing = str(uuid.uuid4())
+    assert (await client.post(f"{BASE}/{missing}/http-api/profile-preview", json={"profile": _profile()}, headers=auth_headers)).status_code == 404
+
+
+# ── objects ──────────────────────────────────────────────────────────────
+
+
+async def test_objects_are_created_once_and_a_deleted_one_only_comes_back_on_request(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    preview = await client.post(f"{BASE}/{instance_id}/http-api/objects-preview", json={}, headers=auth_headers)
+    assert preview.status_code == 200, preview.text
+    assert [(item["object_id"], item["status"], item["proposed"]) for item in preview.json()["objects"]] == [
+        ("power_0", "new", True),
+        ("switch_0", "new", True),
+    ]
+
+    created = await _create_objects(client, auth_headers, instance_id)
+    assert created["created"] == 2 and created["errors"] == []
+    assert _status(created["objects"]) == {"power_0": "exists", "switch_0": "exists"}
+    bindings = {item["config"]["capability"]: item for item in await _bindings(client, auth_headers, instance_id)}
+    assert bindings["power"]["direction"] == "SOURCE" and bindings["power"]["value_formula"] == "x / 1"
+    assert bindings["switch"]["direction"] == "DEST"
+
+    # Renamed, disabled, deleted: a new import leaves all of it as the user made it.
+    power_dp = bindings["power"]["datapoint_id"]
+    assert (await client.patch(f"/api/v1/datapoints/{power_dp}", json={"name": "Mein Zähler"}, headers=auth_headers)).status_code == 200
+    switch = bindings["switch"]
+    assert (
+        await client.patch(f"/api/v1/datapoints/{switch['datapoint_id']}/bindings/{switch['id']}", json={"enabled": False}, headers=auth_headers)
+    ).status_code == 200
+    assert (await client.delete(f"/api/v1/datapoints/{power_dp}", headers=auth_headers)).status_code == 204
+
+    again = await _create_objects(client, auth_headers, instance_id, objects=["power_0", "switch_0"])
+    assert again["created"] == 0
+    assert _status(again["objects"]) == {"power_0": "deleted", "switch_0": "exists"}
+    remaining = await _bindings(client, auth_headers, instance_id)
+    assert [(item["config"]["capability"], item["enabled"]) for item in remaining] == [("switch", False)]
+
+    restored = await _create_objects(client, auth_headers, instance_id, restore_missing=True)
+    assert restored["created"] == 1
+    assert _status(restored["objects"]) == {"power_0": "exists", "switch_0": "exists"}
+    names = {item["config"]["capability"]: item for item in await _bindings(client, auth_headers, instance_id)}
+    dp = await client.get(f"/api/v1/datapoints/{names['power']['datapoint_id']}", headers=auth_headers)
+    assert dp.json()["name"] == "Leistung Kanal 1"
+
+
+async def test_parallel_imports_create_every_object_once(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    results = await asyncio.gather(*(client.post(f"{BASE}/{instance_id}/http-api/objects", json={}, headers=auth_headers) for _ in range(3)))
+    assert sorted(result.json()["created"] for result in results) == [0, 0, 2]
+    assert len(await _bindings(client, auth_headers, instance_id)) == 2
+
+
+async def test_a_binding_failure_leaves_no_object_behind(client, auth_headers, monkeypatch):
+    from obs.api.v1 import bindings as bindings_api
+
+    instance_id = await _instance(client, auth_headers)
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeError("binding refused")
+
+    monkeypatch.setattr(bindings_api, "create_binding", refuse)
+    result = await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    assert result["created"] == 0 and result["errors"] == ["power_0: binding refused"]
+    assert _status(result["objects"])["power_0"] == "new"
+
+
+async def test_an_instance_with_a_broken_profile_has_no_objects(client, auth_headers):
+    from obs.db.database import get_db
+
+    instance_id = await _instance(client, auth_headers)
+    await get_db().execute_and_commit("UPDATE adapter_instances SET config=? WHERE id=?", ('{"profile": {"schema": 2}}', instance_id))
+    resp = await client.post(f"{BASE}/{instance_id}/http-api/objects-preview", json={}, headers=auth_headers)
+    assert resp.status_code == 422
+    assert (await client.get(f"{BASE}/{instance_id}/http-api/profile", headers=auth_headers)).json()["detail"]["code"] == "invalidProfile"
+
+
+# ── rights ───────────────────────────────────────────────────────────────
+
+
+async def _delegate(client, auth_headers, instance_id) -> dict:
+    username = f"http-api-{uuid.uuid4().hex[:8]}"
+    resp = await client.post("/api/v1/auth/users", json={"username": username, "password": "TestPass123!", "is_admin": False}, headers=auth_headers)
+    assert resp.status_code == 201, resp.text
+    state = await client.get(f"/api/v1/authz/principals/user/{username}/grants", headers=auth_headers)
+    granted = await client.put(
+        f"/api/v1/authz/principals/user/{username}/grants",
+        json={"grants": [{"node_type": "adapter_instance", "node_id": instance_id, "role": "operator", "effect": "allow"}]},
+        headers={**auth_headers, "If-Match": state.headers["etag"]},
+    )
+    assert granted.status_code == 200, granted.text
+    return {"Authorization": f"Bearer {create_access_token(username)}"}
+
+
+async def test_a_delegated_user_creates_objects_but_cannot_change_the_profile(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    delegate = await _delegate(client, auth_headers, instance_id)
+    created = await _create_objects(client, delegate, instance_id)
+    assert created["created"] == 2
+    exported = await client.get(f"{BASE}/{instance_id}/http-api/profile", headers=delegate)
+    assert exported.status_code == 200 and SECRET not in exported.text
+    for path, body in (("profile-preview", {"profile": _profile()}), ("profile", {"profile": _profile()})):
+        resp = await client.post(f"{BASE}/{instance_id}/http-api/{path}", json=body, headers=delegate)
+        assert resp.status_code == 403, resp.text
+
+
+async def test_a_user_without_a_grant_gets_nothing(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    other = await _instance(client, auth_headers)
+    stranger = await _delegate(client, auth_headers, other)
+    assert (await client.post(f"{BASE}/{instance_id}/http-api/objects", json={}, headers=stranger)).status_code == 403
+    assert (await client.get(f"{BASE}/{instance_id}/http-api/profile", headers=stranger)).status_code == 404
+
+
+# ── import and update ────────────────────────────────────────────────────
+
+
+async def test_importing_a_profile_into_an_instance(client, auth_headers):
+    minimal = {
+        "schema": 1,
+        "name": "Leer",
+        "version": "0",
+        "capabilities": {"x": {"kind": "poll", "request": {"path": "/x"}, "interval_s": 60}},
+    }
+    instance_id = await _instance(client, auth_headers, profile=minimal, values={})
+    preview = await client.post(f"{BASE}/{instance_id}/http-api/profile-preview", json={"profile": _profile()}, headers=auth_headers)
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body["missing_values"] == ["token"]
+    assert {item["id"]: item["change"] for item in body["capabilities"]} == {"power": "new", "switch": "new", "x": "removed"}
+
+    without_token = await client.post(f"{BASE}/{instance_id}/http-api/profile", json={"profile": _profile()}, headers=auth_headers)
+    assert without_token.status_code == 422 and "token is required" in without_token.text
+    applied = await client.post(
+        f"{BASE}/{instance_id}/http-api/profile", json={"profile": _profile(), "values": {"token": SECRET}}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["created"] == 2
+    stored = await client.get(f"{BASE}/{instance_id}", headers=auth_headers)
+    assert stored.json()["config"]["profile"]["name"] == "Shelly Pro 2"
+    assert stored.json()["config"]["values"] == {"token": SECRET}
+
+
+async def test_an_invalid_profile_is_refused_on_preview_and_import(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    evil = _profile(capabilities={"x": {"kind": "command", "request": {"path": "https://evil.example/"}}}, objects={})
+    for path in ("profile-preview", "profile"):
+        resp = await client.post(f"{BASE}/{instance_id}/http-api/{path}", json={"profile": evil}, headers=auth_headers)
+        assert resp.status_code == 422 and "starts with '/'" in resp.text
+
+
+async def test_an_update_offers_new_objects_and_guards_used_capabilities(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id)
+    update = copy.deepcopy(_profile(version="2.0"))
+    del update["capabilities"]["switch"]
+    del update["objects"]["switch_0"]
+    update["capabilities"]["energy"] = {"kind": "poll", "request": {"path": "/rpc/Switch.GetEnergy"}, "value": "total", "interval_s": 300}
+    update["objects"]["energy"] = {"capability": "energy", "name": "Energie", "data_type": "FLOAT"}
+
+    preview = (await client.post(f"{BASE}/{instance_id}/http-api/profile-preview", json={"profile": update}, headers=auth_headers)).json()
+    assert preview["previous_version"] == "1.0"
+    assert [item["capability"] for item in preview["affected_bindings"]] == ["switch"]
+    assert [(item["object_id"], item["status"], item["proposed"]) for item in preview["objects"]] == [
+        ("power_0", "exists", False),
+        ("energy", "new", False),
+    ]
+
+    refused = await client.post(f"{BASE}/{instance_id}/http-api/profile", json={"profile": update}, headers=auth_headers)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "capabilitiesInUse"
+    assert [item["capability"] for item in refused.json()["detail"]["bindings"]] == ["switch"]
+
+    applied = await client.post(
+        f"{BASE}/{instance_id}/http-api/profile", json={"profile": update, "confirm_removed_capabilities": True}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["created"] == 0  # new objects are offered, not created
+    capabilities = sorted(item["config"]["capability"] for item in await _bindings(client, auth_headers, instance_id))
+    assert capabilities == ["power", "switch"]  # the binding on the removed capability stays
+
+    offered = await _create_objects(client, auth_headers, instance_id, objects=["energy"])
+    assert offered["created"] == 1
+
+
+async def test_an_enabled_instance_restarts_with_the_new_profile(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    assert (await client.patch(f"{BASE}/{instance_id}", json={"enabled": True}, headers=auth_headers)).status_code == 200
+    applied = await client.post(
+        f"{BASE}/{instance_id}/http-api/profile", json={"profile": _profile(version="1.1"), "objects": []}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["created"] == 0
+    from obs.adapters import registry
+
+    instance = registry.get_instance_by_id(instance_id)
+    assert instance is not None and instance._cfg.parsed_profile.version == "1.1"
+    assert (await client.patch(f"{BASE}/{instance_id}", json={"enabled": False}, headers=auth_headers)).status_code == 200
+
+
+async def test_round_trip_export_import_on_a_second_instance(client, auth_headers):
+    first = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, first)
+    exported = (await client.get(f"{BASE}/{first}/http-api/profile", headers=auth_headers)).json()
+
+    minimal = {"schema": 1, "name": "Neu", "version": "0", "capabilities": {"x": {"kind": "poll", "request": {"path": "/x"}, "interval_s": 60}}}
+    second = await _instance(client, auth_headers, profile=minimal, values={})
+    applied = await client.post(
+        f"{BASE}/{second}/http-api/profile", json={"profile": exported, "values": {"token": "other-token"}}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+
+    def shape(bindings):
+        return sorted((item["config"]["capability"], item["config"]["params"], item["direction"], item["value_formula"]) for item in bindings)
+
+    assert shape(await _bindings(client, auth_headers, second)) == shape(await _bindings(client, auth_headers, first))
+    again = (await client.get(f"{BASE}/{second}/http-api/profile", headers=auth_headers)).json()
+    assert again == exported

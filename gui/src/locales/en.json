@@ -1666,7 +1666,53 @@
       "kindPoll": "Read",
       "kindCommand": "Command",
       "instanceFields": "Instance data",
-      "secretHint": "Secret: stored only here, never put into the profile and hidden in logs."
+      "secretHint": "Secret: stored only here, never put into the profile and hidden in logs.",
+      "sharing": {
+        "open": "Profile & objects",
+        "openTitle": "Create objects from the profile, export the profile or take another one over",
+        "modalTitle": "Profile & objects – {name}",
+        "objectsTitle": "Objects",
+        "objectsHint": "The profile proposes datapoints with a ready binding. Existing ones stay untouched, even if you renamed or disabled them.",
+        "noObjects": "The profile proposes no objects.",
+        "restoreMissing": "Restore deleted objects",
+        "createObjects": "Create {n} objects",
+        "created": "{n} objects created.",
+        "profileTitle": "Share profile",
+        "exportHint": "The export holds the profile only: no base URL, no credentials, no instance values.",
+        "export": "Export profile",
+        "import": "Import profile",
+        "capabilities": "Capabilities",
+        "versionUpdate": "{from} → {to}",
+        "affectedHint": "{n} bindings use capabilities the new profile no longer has. They stay, but deliver nothing.",
+        "confirmRemoved": "Understood, take the profile over anyway",
+        "missingValues": "New instance data",
+        "apply": "Take profile over and create {n} objects",
+        "loadError": "Could not load the objects",
+        "createError": "Could not create the objects",
+        "exportError": "Export failed",
+        "previewError": "Could not check the profile",
+        "applyError": "Could not take the profile over",
+        "status": {
+          "new": "New",
+          "exists": "Exists",
+          "deleted": "Deleted"
+        },
+        "change": {
+          "new": "New",
+          "changed": "Changed",
+          "unchanged": "Unchanged",
+          "removed": "Removed"
+        },
+        "error": {
+          "secretInProfile": "Export aborted: a secret of the instance is in the profile ({where}). Remove it and use a secret instance field.",
+          "baseUrlInProfile": "Export aborted: the instance's base URL is in the profile ({where}).",
+          "authorMissing": "Export aborted: the profile needs an author.",
+          "invalidProfile": "Export aborted: the instance has no valid profile.",
+          "capabilitiesInUse": "Bindings use capabilities the new profile no longer has. Confirm that first."
+        },
+        "capabilityMissing": "Capability missing",
+        "capabilityMissingTitle": "The instance's profile no longer has the capability \"{capability}\": the binding delivers nothing."
+      }
     }
   },
   "history": {
