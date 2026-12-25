@@ -392,6 +392,21 @@ def test_create_backup_leaves_the_telemetry_state_out(tmp_path: Path, journal_mo
         assert conn.execute("SELECT value FROM app_settings WHERE key='telemetry.installation_id'").fetchone() == (installation_id,)
 
 
+@pytest.mark.parametrize("secure_delete", [False, True])
+def test_create_backup_holds_no_remains_of_a_previous_installation_id(tmp_path: Path, secure_delete: bool):
+    db_path = tmp_path / "obs.db"
+    previous_id = str(uuid.uuid4())
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(f"PRAGMA secure_delete={int(secure_delete)}")
+        conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO app_settings VALUES ('telemetry.installation_id', ?)", (previous_id,))
+        conn.commit()
+        conn.execute("DELETE FROM app_settings")
+        conn.commit()
+
+    assert previous_id.encode() not in create_backup(db_path).read_bytes()
+
+
 def test_create_backup_without_a_settings_table(tmp_path: Path):
     db_path = tmp_path / "empty.db"
     sqlite3.connect(db_path).close()

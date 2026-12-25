@@ -7,15 +7,17 @@ import json
 import logging
 import random
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
+from obs.api.v1 import config as config_api
 from obs.config import Settings, TelemetrySettings
 from obs.db.database import Database
 from obs.history import factory
@@ -620,6 +622,53 @@ async def test_a_restored_backup_brings_no_consent_back(make, db):
     await service.keep_after_restore()
     reloaded = await make()
     assert (reloaded.state.basic_consent, reloaded.state.installation_id) == (False, None)
+
+
+@pytest.mark.parametrize("registry_fails", [False, True])
+async def test_a_database_restore_never_stores_a_foreign_consent(tmp_path, monkeypatch, registry_fails):
+    """Also not when the restore fails after the database has been replaced."""
+
+    def service(database):
+        return TelemetryService(database, endpoint=ENDPOINT, config_locked=False, version="2026.12.0", clock=lambda: NOW)
+
+    foreign = Database(str(tmp_path / "foreign.db"))
+    await foreign.connect()
+    await service(foreign).set_consent(basic=True, features=True)
+    await foreign.execute_and_commit("INSERT INTO app_settings (key, value) VALUES ('marker', 'foreign')")
+    await foreign.disconnect()
+
+    live_path = tmp_path / "live.db"
+    live = Database(str(live_path))
+    await live.connect()
+    try:
+        local = service(live)
+        await local.set_consent(basic=True, features=False)
+        await local.set_consent(basic=False, features=False)
+        assert local.state.pending_deletions
+
+        monkeypatch.setattr(scheduler, "_service", local)
+        monkeypatch.setattr("obs.config.get_settings", lambda: SimpleNamespace(database=SimpleNamespace(path=str(live_path))))
+        monkeypatch.setattr("obs.adapters.registry.stop_all", AsyncMock())
+        monkeypatch.setattr("obs.adapters.registry.start_all", AsyncMock())
+        monkeypatch.setattr("obs.core.event_bus.get_event_bus", MagicMock())
+        logic = MagicMock(stop=AsyncMock(), start=AsyncMock(), release_countdowns=AsyncMock())
+        monkeypatch.setattr("obs.logic.manager.get_logic_manager", lambda: logic)
+        monkeypatch.setattr("obs.knx_health.service.suspend_knx_health", AsyncMock())
+        monkeypatch.setattr("obs.knx_health.service.resume_knx_health", AsyncMock())
+        monkeypatch.setattr("obs.update.service.get_optional_update_service", lambda: None)
+        registry = MagicMock(load_from_db=AsyncMock(side_effect=RuntimeError("registry reload failed") if registry_fails else None))
+        monkeypatch.setattr(config_api, "get_registry", lambda: registry)
+
+        upload = SimpleNamespace(read=AsyncMock(return_value=(tmp_path / "foreign.db").read_bytes()))
+        with pytest.raises(RuntimeError, match="registry reload failed") if registry_fails else nullcontext():
+            await config_api.import_db(file=upload, _admin="admin", db=live)
+
+        assert await live.fetchone("SELECT 1 FROM app_settings WHERE key='marker'")
+        restarted = service(live)
+        await restarted.load()
+        assert restarted.state == local.state
+    finally:
+        await live.disconnect()
 
 
 @pytest.mark.parametrize(("enabled", "locked"), [(None, False), (True, False), (False, True)])

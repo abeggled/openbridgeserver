@@ -49,7 +49,7 @@ from obs.core.formula import validate_formula
 from obs.core.registry import get_registry
 from obs.core.system_datapoints import SYSTEM_DATAPOINT_IDS, is_system_datapoint
 from obs.datetime_format import DATETIME_SETTING_KEYS, validate_datetime_setting
-from obs.db.backup import copy_for_backup
+from obs.db.backup import copy_for_backup, restore_copy
 from obs.db.database import Database, get_db
 from obs.logic.capabilities import LOGIC_CAPABILITIES, LOGIC_CREATE_CAPABILITY
 from obs.logic.cron_migration import log_changes as log_cron_changes
@@ -684,9 +684,13 @@ async def export_db(
 
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
         pass
-    try:
+
+    def copy() -> None:
         with closing(sqlite3.connect(src_path)) as src, closing(sqlite3.connect(tmp.name)) as dst:
             copy_for_backup(src, dst)
+
+    try:
+        await asyncio.to_thread(copy)
     except Exception as exc:
         os.unlink(tmp.name)
         raise HTTPException(status_code=500, detail=f"Backup fehlgeschlagen: {exc}") from exc
@@ -772,14 +776,11 @@ async def import_db(
             await lifecycle.disconnect()
             db_disconnected = True
 
-            # Restore via sqlite3.backup()
+            # Restore via sqlite3.backup(); der Telemetrie-Zustand dieser Installation bleibt (#1235)
             try:
-                src_conn = sqlite3.connect(tmp.name)
-                dst_conn = sqlite3.connect(dst_path)
-                src_conn.backup(dst_conn)
-                db_replaced = True
-                dst_conn.close()
-                src_conn.close()
+                with closing(sqlite3.connect(tmp.name)) as src_conn, closing(sqlite3.connect(dst_path)) as dst_conn:
+                    restore_copy(src_conn, dst_conn)
+                    db_replaced = True
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"Datenbankwiederherstellung fehlgeschlagen: {exc}") from exc
 
@@ -841,7 +842,7 @@ async def import_db(
         except Exception:
             logger.exception("Update status reload after DB restore failed")
 
-        # Dasselbe für die Telemetrie (#1235): eine Einwilligung aus dem Backup zählt nicht
+        # Dasselbe für die Telemetrie (#1235), falls das Backup noch keine app_settings hatte
         try:
             from obs.telemetry.scheduler import get_optional_telemetry_service
 
