@@ -1,4 +1,17 @@
 # Changes
+## 2027.1.0
+### Breaking changes 🚨
+* none
+
+### New features ✨
+* none
+
+### Fixes 🐞
+* none
+
+### Known Issues 🔔
+* none
+
 ## 2026.12.0
 ### Breaking changes 🚨
 * Adapter/Modbus TCP: With the `shared_bus` option, a read now waits at most `shared_bus_acquire_timeout_s` (default 30 s) without any transaction completing on the shared bus; until now it waited for the bus indefinitely. If the bus stops making progress (e.g. a wedged gateway or a sibling instance that never releases the bus), the read is skipped with a warning and published as `bad`, and the next poll retries it. Writes still wait until the bus is free and are never dropped. Set the option to `0` to keep the old unbounded behaviour. https://github.com/abeggled/openbridgeserver/pull/1105
