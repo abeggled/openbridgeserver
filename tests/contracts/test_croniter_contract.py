@@ -122,13 +122,10 @@ class TestCroniterDstPacificChatham:
     """A repeated span that starts within an hour: in Chatham 02:45-03:44 occurs twice (#1599).
 
     Decision in #1599: OBS follows the rule above, a slot in the repeated span fires
-    in both offsets, also its first slot 02:45. croniter 6.2 and 7 skip the second
-    02:45 (but repeat 03:00-03:30), croniter 8 fires it. Strict on purpose: under
-    croniter 8 the test passes and so fails as XPASS until the upgrade (#1552)
-    removes the marker.
+    in both offsets, also its first slot 02:45. croniter 6.2 and 7 skipped the second
+    02:45 (but repeated 03:00-03:30); croniter 8, required since #1552, fires it.
     """
 
-    @pytest.mark.xfail(reason="croniter < 8 skips the second 02:45 in Chatham; remove with #1552", strict=True)
     def test_first_slot_of_the_repeated_span_fires_in_both_offsets(self):
         start = datetime(2026, 4, 5, 2, 20, tzinfo=_CHATHAM)
         fires = [dt.isoformat() for dt in _next("*/15 2 * * *", start, 4)]
