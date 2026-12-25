@@ -6,6 +6,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from obs.api.auth import create_access_token
 from obs.telemetry import scheduler
 from obs.telemetry.scheduler import TelemetryService
 
@@ -54,12 +55,12 @@ async def test_the_session_never_sends(app):
 
 async def test_administrators_only(client, auth_headers, telemetry):
     name = "telemetry-reader"
-    credentials = {"username": name, "password": "reader-password-1"}
-    created = await client.post("/api/v1/auth/users", json={**credentials, "is_admin": False}, headers=auth_headers)
+    user = {"username": name, "password": "reader-password-1", "is_admin": False}
+    created = await client.post("/api/v1/auth/users", json=user, headers=auth_headers)
     assert created.status_code == 201, created.text
     try:
-        login = await client.post("/api/v1/auth/login", json=credentials)
-        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        # Not via /auth/login: its limit of 5/minute is shared with the rest of the session.
+        headers = {"Authorization": f"Bearer {create_access_token(name)}"}
         for method, path in [("GET", ""), ("PUT", ""), ("GET", "/preview"), ("POST", "/reset-id"), ("POST", "/prompt-seen")]:
             body = {"basic_consent": True} if method == "PUT" else None
             assert (await client.request(method, BASE + path, json=body)).status_code == 401
