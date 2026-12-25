@@ -976,7 +976,7 @@ async def test_a_finished_run_leaves_a_newer_run_registered():
     old, new = asyncio.get_running_loop().create_future(), asyncio.get_running_loop().create_future()
     manager._hems_runs[("g", "h")] = new
     old.cancel()
-    manager._hems_run_finished(("g", "h"), old, waking=False)
+    manager._exclusive_node_run_finished(manager._hems_runs, ("g", "h"), old, "HEMS surplus")
     assert manager._hems_runs[("g", "h")] is new
 
 

@@ -20,6 +20,7 @@ LOGIC_CREATE_CAPABILITY = "create_graph"
 PURE_LOGIC_NODE_TYPES = frozenset(
     {
         "ai_logic",
+        "alarm_ack",
         "and",
         "astro_sun",
         "avg_multi",

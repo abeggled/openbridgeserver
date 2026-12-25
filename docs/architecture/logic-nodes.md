@@ -17,6 +17,7 @@ module and its tests; shared infrastructure is only touched when the shared cont
 
 ```text
 obs/logic/
+├── alarm_ack.py             # state machine called by the alarm_ack dispatcher branch
 ├── booleans.py              # to_bool: the boolean rule shared by executor and engine modules
 ├── capabilities.py          # authorization capability identifiers per node type
 ├── executor.py              # shared execution dispatcher (see "Execution")
@@ -175,8 +176,9 @@ Two registered types are intentionally never executed and fall through the dispa
 no-op branch: `comment` (purely visual annotation) and `ai_logic` (placeholder). They are listed as
 `NON_EXECUTING_NODE_TYPES` in the guardrail test; every other registered type must have a branch.
 
-A block whose algorithm is too large for a `case` branch (`hems_surplus`) keeps the branch a thin
-call into a pure, I/O-free engine module next to the executor (`obs/logic/hems_surplus.py`): it
+A block whose algorithm is too large for a `case` branch (`hems_surplus`, `alarm_ack`) keeps the branch a
+thin call into a pure, I/O-free engine module next to the executor (`obs/logic/hems_surplus.py`,
+`obs/logic/alarm_ack.py`): it
 reads neither the clock nor the graph — `now` and the per-node state dict are passed in — so the
 dispatcher remains the only place that decides *when* a node runs.
 

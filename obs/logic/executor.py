@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
-from obs.logic import countdown, hems_surplus
+from obs.logic import alarm_ack, countdown, hems_surplus
 from obs.logic.booleans import to_bool
 from obs.logic.graph_analysis import TICK_BOUNDARY_NODE_TYPES, analyze_topology
 from obs.logic.models import FlowData, LogicNode
@@ -99,6 +99,34 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
         if len(text) <= _JSON_PREVIEW_MAX_CHARS:
             return text, False
         return text[:_JSON_PREVIEW_MAX_CHARS] + "…", True
+
+
+# Source blocks whose outputs are object levels: a cached value of theirs is
+# still the object's state. Any other source, e.g. a Trigger, supplies a
+# resting value between its pulses that says nothing about an alarm (#1588).
+_ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
+# Outputs that are true only in the run of their event: a Trigger's pulse, an
+# edge, a ``changed`` output, an alarm's report or acknowledgement, the end of a
+# countdown. On an ``alarm`` input each of their true values is
+# a new alarm, and their resting false between two events is no all-clear.
+_ALARM_PULSE_OUTPUTS = frozenset(
+    {
+        ("timer_cron", "trigger"),
+        ("timer_delay", "trigger"),
+        ("edge_detect", "rising"),
+        ("edge_detect", "falling"),
+        ("alarm_ack", "notify"),
+        ("alarm_ack", "acked"),
+        ("countdown", "finished"),
+        ("countdown", "aborted"),
+    }
+)
+# Blocks without state between an impulse and an alarm input: evaluating them
+# once more, with the impulse at rest, tells whether it reached the input.
+_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "clamp"})
+# Blocks whose only state is their hysteresis_state entry: evaluated once more
+# on a copy of that entry as it was before they ran, which stays untouched.
+_ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
 
 
 class NotWholeFloat(float):
@@ -332,6 +360,16 @@ class GraphExecutor:
         self.run_tag: object | None = None
         # Set by LogicManager per graph run: the timer_pulse blocks that are on.
         self.active_pulses: frozenset[str] = frozenset()
+        # Set by LogicManager per graph run: the input handles its real events
+        # reach, directly or through other blocks (the manager's
+        # _fresh_input_handles), as opposed to a Read Object it merely seeds
+        # with its cached value. None = unknown (a manual run, or a caller
+        # outside the manager): every alarm_ack input then counts as arrived (#1588).
+        self.event_input_handles: dict[str, set[str]] | None = None
+        # The outputs of the run in progress, for blocks that look upstream (alarm_ack).
+        self._run_outputs: dict[str, dict[str, Any]] = {}
+        # The hysteresis_state entry of each _ALARM_REPLAY_TYPES block before it ran in this run.
+        self._state_before_run: dict[str, dict[str, Any]] = {}
         # Set by LogicManager per graph run: what each countdown block shows
         # (obs.logic.countdown.view, plus the pulses of the run that sends them).
         self.countdowns: dict[str, dict[str, Any]] = {}
@@ -383,6 +421,142 @@ class GraphExecutor:
         issues.extend(resolved.errors)
         return resolved
 
+    def _alarm_input_is_level(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None) -> bool:
+        """Whether an alarm_ack's ``alarm`` input carries a known level, not an impulse (#1588).
+
+        It does when every source block upstream is a level source and no edge on
+        the way comes from a ``changed`` output: that one rests at ``false``
+        between telegrams, like a Trigger between its pulses. With *outputs* (of
+        the run in progress), every Read Object upstream must also have a value:
+        a comparison of a sensor without a value yet yields a ``false`` that is
+        no all-clear.
+        """
+        node_types = {node.id: node.type for node in self.flow.nodes}
+        incoming: dict[str, list[Any]] = {}
+        for edge in self.flow.edges:
+            incoming.setdefault(edge.target, []).append(edge)
+        pending = [edge for edge in self.flow.edges if edge.target == node_id and (edge.targetHandle or "in") == "alarm"]
+        seen: set[str] = set()
+        sources: set[str] = set()
+        while pending:
+            edge = pending.pop()
+            if edge.sourceHandle == "changed":
+                return False
+            if edge.source in seen:
+                continue
+            seen.add(edge.source)
+            if edge.source in incoming:
+                pending.extend(incoming[edge.source])
+            else:
+                sources.add(edge.source)
+        if not sources or not {node_types.get(source) for source in sources} <= _ALARM_LEVEL_SOURCE_TYPES:
+            return False
+        return outputs is None or all(
+            outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
+        )
+
+    def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None, input_handle: str = "alarm") -> tuple[bool, bool]:
+        """How impulses feed an alarm_ack's ``alarm`` (or *input_handle*) input (#1588): ``(only, fired)``.
+
+        An impulse is an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
+        output. *only*: every path to the input passes one, so the input holds
+        no level. *fired*: an impulse true in *outputs* (of the run in progress)
+        gets through to the input, so a true there is a new alarm even beside a
+        level. It gets through a block whose output is true when the impulse
+        makes that output true, or when one of its inputs carries the impulse
+        already (an OR beside an object that is true). Whether the impulse
+        makes an output true is found out by evaluating the blocks of
+        ``_ALARM_PURE_TYPES`` once more with every impulse at rest, and those of
+        ``_ALARM_REPLAY_TYPES`` on their state before the run (a closed Gate
+        holds its value either way); any other block counts as made true when
+        what comes in changes. So an AND that
+        is closed stops an impulse, and two NOTs or XORs in a row hand it on.
+        """
+        outputs = outputs or {}
+        nodes = {node.id: node for node in self.flow.nodes}
+        edge_map = self._build_edge_map()
+        alarm_source = edge_map.get(node_id, {}).get(input_handle)
+        if alarm_source is None:
+            return False, False
+
+        def is_pulse(source: str, handle: str) -> bool:
+            return handle == "changed" or (getattr(nodes.get(source), "type", None), handle) in _ALARM_PULSE_OUTPUTS
+
+        only, pending, seen = True, [alarm_source], set()
+        while pending:
+            source, handle = pending.pop()
+            if is_pulse(source, handle) or source in seen:
+                continue
+            seen.add(source)
+            wired = edge_map.get(source) if source in nodes else None
+            if wired:
+                pending.extend(wired.values())
+            else:
+                only = False  # a source reached past no impulse: a level
+
+        def feeding(source: str) -> dict[str, tuple[str, str]]:
+            """What comes into *source* within this run: nothing for a tick boundary
+            such as a Memory, whose output this run's inputs never change."""
+            if source not in nodes or nodes[source].type in TICK_BOUNDARY_NODE_TYPES:
+                return {}
+            return edge_map.get(source, {})
+
+        resting: dict[tuple[str, str], Any] = {}
+
+        def at_rest(source: str, handle: str) -> Any:
+            """The value of *source*'s *handle* with every impulse upstream at rest."""
+            key = (source, handle)
+            if key in resting:
+                return resting[key]
+            actual = outputs.get(source, {}).get(handle)
+            resting[key] = actual  # a loop back to here changes nothing
+            wired = feeding(source)
+            upstream = {port: at_rest(*origin) for port, origin in wired.items()}
+            if is_pulse(source, handle):
+                value = False if self._to_bool(actual) else actual
+            elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
+                value = actual  # no impulse changes what comes in
+            elif nodes[source].type in _ALARM_PURE_TYPES:
+                value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+            elif source in self._state_before_run:
+                value = self._replay_at_rest(nodes[source], upstream, handle)
+            else:
+                value = False if self._to_bool(actual) else actual
+            resting[key] = value
+            return value
+
+        handing_on: dict[tuple[str, str], bool] = {}
+
+        def hands_on(source: str, handle: str) -> bool:
+            """*source*'s *handle* is true and carries an impulse: the impulse makes
+            it true, or it stays true and one of its inputs carries one. A Gate
+            passes on only what comes in at its data input, and only while open."""
+            key = (source, handle)
+            if key not in handing_on:
+                handing_on[key] = False  # a loop back to here carries nothing
+                wired = feeding(source)
+                if source in nodes and nodes[source].type == "gate":
+                    enable = wired.get("enable")
+                    open_ = self._to_bool(outputs.get(enable[0], {}).get(enable[1]) if enable else None) != bool(
+                        nodes[source].data.get("negate_enable")
+                    )
+                    wired = {port: origin for port, origin in wired.items() if port == "in" and open_}
+                handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
+                    not self._to_bool(at_rest(source, handle)) or any(hands_on(*origin) for origin in wired.values())
+                )
+            return handing_on[key]
+
+        return only, hands_on(*alarm_source)
+
+    def _replay_at_rest(self, node: LogicNode, inputs: dict[str, Any], handle: str) -> Any:
+        """*node*'s *handle* on *inputs*, evaluated on a copy of its state before this run."""
+        state = self.hysteresis_state
+        self.hysteresis_state = copy.deepcopy(self._state_before_run[node.id])
+        try:
+            return self._eval_node(node, inputs).get(handle)
+        finally:
+            self.hysteresis_state = state
+
     def execute(
         self,
         input_overrides: dict[str, dict[str, Any]] | None = None,
@@ -413,6 +587,7 @@ class GraphExecutor:
         # Build adjacency: edge target_node.handle ← source_node.handle value
         # edge_map[target_node_id][target_handle] = (source_node_id, source_handle)
         edge_map = self._build_edge_map()
+        self._state_before_run = {}
         # memory: "out" is last tick's committed value, so its absence is a
         # defined boundary rather than a failed producer. edge_detect: "out"
         # is deliberately withheld on every tick without an edge ("send
@@ -420,6 +595,10 @@ class GraphExecutor:
         # must treat it as a normal missing input instead of reporting the
         # producer as broken on every single run.
         retained_boundary_handles = {node.id: {"out"} for node in self.flow.nodes if node.type in ("memory", "edge_detect")}
+        # alarm_ack: its event outputs exist only on the run that sent them (#1588).
+        for node in self.flow.nodes:
+            if node.type == "alarm_ack":
+                retained_boundary_handles[node.id] = set(alarm_ack.TRIGGER_HANDLES)
         # Which hems_surplus handles are levels: only an absent level counts as
         # a failed producer (see the unresolved filter below).
         hems_levels = {node.id: hems_surplus.level_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
@@ -446,6 +625,7 @@ class GraphExecutor:
 
         # Evaluate
         outputs: dict[str, dict[str, Any]] = {}
+        self._run_outputs = outputs
 
         for node in topo.order:
             if node.id in known_outputs:
@@ -605,6 +785,8 @@ class GraphExecutor:
                 # original reference only for that one value.
                 if node.type == "python_script":
                     inputs = {port: _replay_known_output_value(val) for port, val in inputs.items()}
+                if node.type in _ALARM_REPLAY_TYPES:
+                    self._state_before_run[node.id] = copy.deepcopy({key: value for key, value in self.hysteresis_state.items() if key == node.id})
                 result = self._eval_node(node, inputs)
                 if node.id in self.resting:
                     result = self._at_rest(node, result)
@@ -3031,6 +3213,30 @@ class GraphExecutor:
                     result["fault_text"] = f"Keine Daten von {fault_label}"
                     result["fault_trigger"] = True
                 return result
+
+            case "alarm_ack":
+                # State machine in obs/logic/alarm_ack.py (#1588). Repetitions go
+                # out only on the block's own scheduler run ("_tick", set by
+                # LogicManager._alarm_ack_loop), where its notification is fresh.
+                # Its edges count only on values that arrived in this run: a
+                # cached alarm level taken over in a run started by another
+                # object would use up the edge where no notification can go out.
+                state = self.hysteresis_state.setdefault(node.id, {})
+                arrived = self.event_input_handles.get(node.id, set()) if self.event_input_handles is not None else None
+                pulse_only, pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs)
+                ack_pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs, "ack")[1]
+                return alarm_ack.evaluate(
+                    d,
+                    inputs,
+                    state,
+                    _datetime.now(_UTC),
+                    tick=bool(inputs.get("_tick")),
+                    arrived=arrived,
+                    level_alarm=self._alarm_input_is_level(node.id, self._run_outputs),
+                    pulse_alarm=pulse_only,
+                    pulse_fired=pulse_fired,
+                    ack_pulse_fired=ack_pulse_fired,
+                )
 
             case "consumption_counter":
                 state = self.hysteresis_state.setdefault(
