@@ -73,6 +73,10 @@
               :schema="newSchema"
               v-model="newForm.config"
             />
+            <HttpApiConfigForm
+              v-else-if="newForm.adapter_type === 'HTTP_API'"
+              v-model="newForm.config"
+            />
             <template v-else>
               <SchemaForm
                 :schema="newSchema"
@@ -196,6 +200,10 @@
               <ModbusTcpConfigForm
                 v-else-if="a.adapter_type === 'MODBUS_TCP'"
                 :schema="schemas[a.adapter_type]"
+                v-model="drafts[a.id].config"
+              />
+              <HttpApiConfigForm
+                v-else-if="a.adapter_type === 'HTTP_API'"
                 v-model="drafts[a.id].config"
               />
               <template v-else>
@@ -455,6 +463,7 @@ import AnwesenheitConfigForm from '@/components/adapters/AnwesenheitConfigForm.v
 import KnxConfigForm        from '@/components/adapters/KnxConfigForm.vue'
 import MessageConfigForm    from '@/components/adapters/MessageConfigForm.vue'
 import ModbusTcpConfigForm  from '@/components/adapters/ModbusTcpConfigForm.vue'
+import HttpApiConfigForm    from '@/components/adapters/HttpApiConfigForm.vue'
 import ModbusUnitCheck      from '@/components/adapters/ModbusUnitCheck.vue'
 import HomeAssistantImport  from '@/components/adapters/HomeAssistantImport.vue'
 import Modal         from '@/components/ui/Modal.vue'

@@ -835,7 +835,14 @@
         "boolean": "Boolean (on/off)",
         "number": "Number",
         "string": "Text"
-      }
+      },
+      "httpApiSection": "HTTP API",
+      "httpApiNoProfile": "The instance has no valid profile.",
+      "httpApiCapability": "Capability",
+      "httpApiSelectCapability": "Select a capability…",
+      "httpApiPollHint": "Reads every {seconds} s; direction: read.",
+      "httpApiCommandHint": "Sends the written value; direction: write.",
+      "httpApiDefault": "Default ({value})"
     },
     "knx": {
       "scan": {
@@ -1414,7 +1421,11 @@
       "streamSourceNoHost": "No host configured",
       "streamSourceConnected": "Connected",
       "streamSourceDisconnected": "Disconnected",
-      "streamSourceUnreachable": "Unreachable: {error}"
+      "streamSourceUnreachable": "Unreachable: {error}",
+      "httpApiInvalidConfig": "Invalid profile or instance data",
+      "httpApiCapabilityErrors": "{count} capability(ies) failing: {capabilities} — {error}",
+      "httpApiBindingIssues": "{count} invalid binding(s): {examples}",
+      "httpApiReady": "Profile {profile} {version}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter type '{type}' not registered",
@@ -1641,6 +1652,21 @@
         "silent": "No answer from unit ID: {units}",
         "untested": "Not checked, unit ID: {units}"
       }
+    },
+    "httpApi": {
+      "baseUrl": "Base URL",
+      "baseUrlHint": "Target of every request, e.g. https://api.tibber.com. The profile only adds paths; a device on the local network needs an entry in the URL Target Allowlist.",
+      "verifyTls": "Verify TLS certificate",
+      "profile": "Profile",
+      "loadFile": "Load file",
+      "profilePlaceholder": "Paste the profile as JSON",
+      "profileInvalidJson": "Not valid JSON: {error}",
+      "profileHint": "The profile describes sign-in, requests and values. The server checks it on save.",
+      "author": "by {author}",
+      "kindPoll": "Read",
+      "kindCommand": "Command",
+      "instanceFields": "Instance data",
+      "secretHint": "Secret: stored only here, never put into the profile and hidden in logs."
     }
   },
   "history": {

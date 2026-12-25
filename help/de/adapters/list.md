@@ -446,6 +446,109 @@ Das Anlegen und Rotieren einer Verknüpfung bleibt dagegen eine normale Konfigur
 sie verlangt Schreibrechte (Rolle *operator*) auf der Adapter-Instanz und ist nur mit einem
 Benutzer-Login möglich, nicht mit einem API-Key.
 
+## HTTP-API: Geräte und Dienste über ein Profil anbinden {#adapters-http-api}
+
+Der Adapter-Typ **HTTP_API** bindet eine HTTP-API an, ohne dass dafür ein eigener Adapter
+nötig ist. Was die API kann, beschreibt ein **Profil**: wie sich OBS anmeldet, welche Anfragen
+es gibt und wo in der Antwort der Wert steht. Typische Beispiele sind Strompreise (Tibber),
+PV-Prognosen oder ein Gerät mit REST-Schnittstelle.
+
+Eine Instanz besteht aus **Profil und Instanzdaten**. Das Profil lässt sich teilen und enthält
+nie Zugangsdaten. Die Instanzdaten (Basis-URL, Token, Passwort) bleiben auf diesem Server.
+
+### Instanz einrichten
+
+| Feld | Bedeutung |
+|---|---|
+| **Basis-URL** | Ziel aller Anfragen, z. B. `https://api.tibber.com`. Darf einen Pfad-Präfix enthalten, aber keine Zugangsdaten, keine Query und kein Fragment. |
+| **TLS-Zertifikat prüfen** | Nur für Geräte mit selbstsigniertem Zertifikat ausschalten. |
+| **Profil** | Das Profil als JSON, eingefügt oder aus einer Datei geladen. Der Server prüft es beim Speichern. |
+| **Instanzdaten** | Die Felder, die das Profil verlangt. Geheime Felder erscheinen als Passwortfeld. |
+
+Jedes Ziel durchläuft dieselbe Prüfung wie der API-Client: Ein Gerät im lokalen Netz oder auf
+`localhost` braucht einen Eintrag in der **URL Target Allowlist** unter *Einstellungen →
+Sicherheit*.
+
+### Aufbau eines Profils
+
+```json
+{
+  "schema": 1,
+  "name": "Tibber",
+  "version": "1.0",
+  "author": "Beispiel",
+  "instance_fields": { "token": { "secret": true, "label": "API-Token" } },
+  "auth": { "type": "bearer", "token": "${instance.token}" },
+  "capabilities": {
+    "price": {
+      "kind": "poll",
+      "label": "Strompreis aktuell",
+      "request": {
+        "method": "POST",
+        "path": "/v1-beta/gql",
+        "body": { "query": "{ viewer { homes { currentSubscription { priceInfo { current { total } } } } } }" }
+      },
+      "value": "data.viewer.homes[0].currentSubscription.priceInfo.current.total",
+      "interval_s": 900,
+      "data_type": "FLOAT",
+      "unit": "CHF/kWh"
+    }
+  }
+}
+```
+
+- **`instance_fields`**: Felder der Instanz, mit `type` (`string`, `integer`, `number`,
+  `boolean`), `secret`, `required`, `default`, `label` und `description`. Ein geheimes Feld
+  hat keinen Standardwert.
+- **`auth`**: `none`, `basic` (Benutzer und Passwort), `bearer` (Token) oder `api_key` mit
+  `location` `header`, `query` oder `path`. Ein Zugangsdatum muss auf ein geheimes Instanzfeld
+  verweisen. Bei `path` trägt der Pfad den Schlüssel selbst, z. B.
+  `"/${instance.key}/estimate"`.
+- **`binding_fields`**: Parameter, die eine Verknüpfung setzt, z. B. eine Relaisnummer, auf
+  Wunsch mit `options`.
+- **`capabilities`**: Eine Fähigkeit ist entweder `poll` (lesen) oder `command` (schreiben).
+  `request` enthält `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`,
+  `headers` und für `POST`, `PUT` und `PATCH` einen festen JSON-`body`.
+- **Nur bei `poll`**:
+  - `value`: Pfad zum Wert, in derselben Schreibweise wie beim Baustein *JSON Extractor*, z. B.
+    `items[0].price`. Leer bedeutet: die ganze Antwort.
+  - `interval_s`: Abfrageintervall, mindestens 60 s.
+  - `response`: `json` oder `text`.
+  - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` oder `STRING`.
+  - `unit`: Einheit des Werts.
+
+**Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}` und, in einem
+Befehl, `${value}` (der geschriebene Wert). Platzhalter werden als Wert eingesetzt und nie
+ausgewertet. Steht ein Platzhalter allein in einem JSON-String des Bodys, behält der Wert
+seinen Typ: `{"on": "${value}"}` sendet `{"on": true}`.
+
+**Was ein Profil nicht darf.** Ein Pfad beginnt mit `/` und hat weder Host noch Query,
+`..`-Segmente oder `//`. Die Header `Host`, `Authorization` und die Transport-Header setzt
+OBS selbst. Code, Ausdrücke oder nachgeladene Dateien gibt es nicht.
+
+### Verknüpfung anlegen
+
+Am Objekt unter **Verknüpfungen** die HTTP-API-Instanz und eine **Fähigkeit** wählen. Die
+Richtung ergibt sich aus der Fähigkeit: `poll` liest, `command` schreibt. Formel und
+Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adaptern.
+
+### Abfragen, Zwischenspeicher und Fehler
+
+- Verknüpfungen auf dieselbe Fähigkeit mit denselben Parametern teilen sich **eine** Anfrage.
+- Die letzte Antwort jeder Fähigkeit wird gespeichert und **übersteht einen Neustart**. Nach
+  dem Start liefert OBS zuerst den gespeicherten Wert und fragt erst nach Ablauf des
+  Intervalls neu ab. So verbraucht ein Neustart kein Kontingent der API.
+- **Fehler**:
+  - Nach einem Fehler wartet OBS 60 s, dann jeweils doppelt so lange, höchstens ein
+    Intervall.
+  - Bei `429` gilt `Retry-After`, mindestens ein Intervall.
+  - Weiterleitungen werden nicht verfolgt.
+  - Eine Antwort darf höchstens 1 MB groß sein.
+- Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
+  nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet.
+- Der Status der Instanz nennt die betroffenen Fähigkeiten. Geheime Werte erscheinen weder
+  dort noch im Log oder im Support-Paket.
+
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}
 
 Ist in einer MESSAGE-Verknüpfung oder im Logikbaustein **Benachrichtigung** mindestens ein

@@ -1,0 +1,393 @@
+"""Profile schema of the HTTP_API adapter (#1615, RFC #1503).
+
+A profile describes an HTTP API declaratively: how to sign in, which requests
+exist and where the value sits in the answer. It is meant to be shared, so it
+is foreign content and holds no code and no secrets:
+
+* Placeholders are the only dynamic part: ``${instance.<field>}``,
+  ``${binding.<field>}`` and, in a command, ``${value}``. They are inserted as
+  values, never evaluated as expressions.
+* The target host comes from the instance (``base_url``). A profile only has
+  paths; a scheme, a host, ``..`` segments or a query in a path are rejected.
+* Credentials are instance fields marked ``secret``. A credential template in
+  ``auth`` must reference one, so a literal password cannot hide there, and a
+  secret field has no default.
+
+Everything is validated with ``extra="forbid"`` when an instance is saved and
+again when the adapter loads it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+PROFILE_SCHEMA_VERSION = 1
+
+#: Fixed lower bound of every poll interval, whatever a profile asks for.
+MIN_POLL_INTERVAL_S = 60
+MAX_POLL_INTERVAL_S = 7 * 86400
+#: A profile is a small declarative document; the JSON of one stays below this.
+MAX_PROFILE_BYTES = 256 * 1024
+MAX_BODY_BYTES = 16 * 1024
+MAX_TEMPLATE_LENGTH = 2048
+
+IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
+_IDENTIFIER = re.compile(IDENTIFIER_PATTERN)
+PLACEHOLDER = re.compile(r"\$\{([^{}]*)\}")
+_REFERENCE = re.compile(r"^(?:(instance|binding)\.([a-z][a-z0-9_]{0,31})|value)$")
+_HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
+_QUERY_NAME = re.compile(r"^[^\s&=#%]{1,64}$")
+_VERSION = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+#: Headers a profile cannot set: transport framing, the target host and the
+#: credentials, which only ``auth`` may place.
+FORBIDDEN_HEADERS = frozenset(
+    {
+        "authorization",
+        "connection",
+        "content-length",
+        "host",
+        "keep-alive",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+Scalar = str | int | float | bool
+FieldType = Literal["string", "integer", "number", "boolean"]
+
+_STRICT = ConfigDict(extra="forbid")
+
+
+class ProfileError(ValueError):
+    """A profile breaks a rule that the field types alone cannot express."""
+
+
+def placeholders(text: str) -> list[str]:
+    """The references of every ``${...}`` in *text*; raises on a malformed one."""
+    refs = PLACEHOLDER.findall(text)
+    if "${" in PLACEHOLDER.sub("", text):
+        raise ProfileError(f"Unclosed placeholder in {text!r}")
+    for ref in refs:
+        if not _REFERENCE.match(ref):
+            raise ProfileError(f"Unknown placeholder ${{{ref}}}: only instance.<field>, binding.<field> and value exist")
+    return refs
+
+
+def _strings_in(value: Any) -> list[str]:
+    """Every string of a JSON value, keys included."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for key, item in value.items() for s in (key, *_strings_in(item))]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings_in(item)]
+    return []
+
+
+def _check_scalar_type(field_type: FieldType, value: Any, where: str) -> None:
+    ok = {
+        "string": isinstance(value, str),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+    }[field_type]
+    if not ok:
+        raise ProfileError(f"{where}: expected {field_type}, got {type(value).__name__}")
+
+
+class _FieldBase(BaseModel):
+    model_config = _STRICT
+
+    type: FieldType = "string"
+    required: bool = True
+    default: Scalar | None = None
+    label: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _default_fits_type(self) -> _FieldBase:
+        if self.default is not None:
+            _check_scalar_type(self.type, self.default, "default")
+        return self
+
+
+class InstanceField(_FieldBase):
+    secret: bool = False
+
+    @model_validator(mode="after")
+    def _secret_has_no_default(self) -> InstanceField:
+        if self.secret and self.default is not None:
+            raise ProfileError("A secret field cannot have a default: secrets belong to the instance, never to the profile")
+        return self
+
+
+class BindingField(_FieldBase):
+    options: list[Scalar] | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _options_fit_type(self) -> BindingField:
+        for option in self.options or []:
+            _check_scalar_type(self.type, option, "option")
+        if self.default is not None and self.options is not None and self.default not in self.options:
+            raise ProfileError("default is not one of the options")
+        return self
+
+
+Template = Annotated[str, Field(max_length=MAX_TEMPLATE_LENGTH)]
+
+
+class AuthNone(BaseModel):
+    model_config = _STRICT
+    type: Literal["none"] = "none"
+
+
+class AuthBasic(BaseModel):
+    model_config = _STRICT
+    type: Literal["basic"]
+    username: Template
+    password: Template
+
+
+class AuthBearer(BaseModel):
+    model_config = _STRICT
+    type: Literal["bearer"]
+    token: Template
+
+
+class AuthApiKey(BaseModel):
+    """An API key in a header, a query parameter or the path.
+
+    ``path`` places nothing itself: the request paths carry the key as a
+    placeholder of a secret instance field, e.g. forecast.solar's ``/{key}/estimate``.
+    """
+
+    model_config = _STRICT
+    type: Literal["api_key"]
+    location: Literal["header", "query", "path"]
+    name: str | None = Field(default=None, max_length=64)
+    value: Template | None = None
+
+    @model_validator(mode="after")
+    def _placement(self) -> AuthApiKey:
+        if self.location == "path":
+            if self.name is not None or self.value is not None:
+                raise ProfileError("api_key in the path takes neither name nor value: the paths carry the key")
+            return self
+        if not self.name or self.value is None:
+            raise ProfileError(f"api_key in the {self.location} needs name and value")
+        pattern = _HEADER_NAME if self.location == "header" else _QUERY_NAME
+        if not pattern.match(self.name):
+            raise ProfileError(f"Invalid {self.location} name {self.name!r}")
+        if self.location == "header" and self.name.lower() in FORBIDDEN_HEADERS:
+            raise ProfileError(f"The header {self.name!r} cannot carry an API key")
+        return self
+
+
+Auth = Annotated[AuthNone | AuthBasic | AuthBearer | AuthApiKey, Field(discriminator="type")]
+
+
+class Request(BaseModel):
+    model_config = _STRICT
+
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
+    path: Template
+    query: dict[str, Template] = Field(default_factory=dict, max_length=32)
+    headers: dict[str, Template] = Field(default_factory=dict, max_length=16)
+    body: Any = None
+
+    @field_validator("path")
+    @classmethod
+    def _relative_path(cls, path: str) -> str:
+        """Only a path below the instance's base URL: no host, no query, no way up."""
+        if not path.startswith("/"):
+            raise ProfileError("A path starts with '/': the host comes from the instance, never from the profile")
+        if "//" in path or "\\" in path or "?" in path or "#" in path or _CONTROL.search(path) or " " in path:
+            raise ProfileError("A path has no '//', '\\', '?', '#', spaces or control characters; query parameters go into 'query'")
+        if any(segment in (".", "..") for segment in path.split("/")):
+            raise ProfileError("A path has no '.' or '..' segments")
+        return path
+
+    @field_validator("query")
+    @classmethod
+    def _query_names(cls, query: dict[str, str]) -> dict[str, str]:
+        for name in query:
+            if not _QUERY_NAME.match(name):
+                raise ProfileError(f"Invalid query parameter name {name!r}")
+        return query
+
+    @field_validator("headers")
+    @classmethod
+    def _header_names(cls, headers: dict[str, str]) -> dict[str, str]:
+        for name, value in headers.items():
+            if not _HEADER_NAME.match(name):
+                raise ProfileError(f"Invalid header name {name!r}")
+            if name.lower() in FORBIDDEN_HEADERS:
+                raise ProfileError(f"A profile cannot set the header {name!r}")
+            if _CONTROL.search(value):
+                raise ProfileError(f"The header {name!r} has control characters")
+        return headers
+
+    @model_validator(mode="after")
+    def _body_rules(self) -> Request:
+        if self.body is None:
+            return self
+        if self.method in ("GET", "DELETE"):
+            raise ProfileError(f"A {self.method} request has no body")
+        # parse_profile() already encoded the whole profile, so the body is JSON.
+        if len(json.dumps(self.body).encode()) > MAX_BODY_BYTES:
+            raise ProfileError(f"The body exceeds {MAX_BODY_BYTES} bytes")
+        return self
+
+    def templates(self) -> list[str]:
+        """Every string a placeholder may sit in."""
+        return [self.path, *self.query.values(), *self.headers.values(), *_strings_in(self.body)]
+
+
+class Capability(BaseModel):
+    """What a binding can do: read a value (``poll``) or send a command."""
+
+    model_config = _STRICT
+
+    kind: Literal["poll", "command"]
+    label: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    request: Request
+    # poll only
+    value: Template = ""
+    response: Literal["json", "text"] = "json"
+    interval_s: int | None = Field(default=None, ge=MIN_POLL_INTERVAL_S, le=MAX_POLL_INTERVAL_S)
+    data_type: Literal["auto", "BOOLEAN", "INTEGER", "FLOAT", "STRING"] = "auto"
+    unit: str | None = Field(default=None, max_length=32)
+
+    @model_validator(mode="after")
+    def _kind_rules(self) -> Capability:
+        poll_only = {"value", "response", "interval_s", "data_type", "unit"} & self.model_fields_set
+        if self.kind == "command":
+            if poll_only:
+                raise ProfileError(f"A command has no {', '.join(sorted(poll_only))}")
+            return self
+        if self.interval_s is None:
+            raise ProfileError(f"A poll needs interval_s (at least {MIN_POLL_INTERVAL_S} s)")
+        if self.response == "text" and self.value:
+            raise ProfileError("A text response is the value itself: leave 'value' empty")
+        return self
+
+
+class HttpApiProfile(BaseModel):
+    model_config = _STRICT
+
+    schema_: Literal[1] = Field(alias="schema")
+    name: str = Field(min_length=1, max_length=100)
+    version: str
+    author: str = Field(default="", max_length=100)
+    description: str = Field(default="", max_length=2000)
+    instance_fields: dict[str, InstanceField] = Field(default_factory=dict, max_length=32)
+    auth: Auth = Field(default_factory=AuthNone)
+    binding_fields: dict[str, BindingField] = Field(default_factory=dict, max_length=16)
+    capabilities: dict[str, Capability] = Field(min_length=1, max_length=64)
+
+    @field_validator("version")
+    @classmethod
+    def _version(cls, version: str) -> str:
+        if not _VERSION.match(version):
+            raise ProfileError("version has 1 to 32 letters, digits, '.', '_' or '-'")
+        return version
+
+    @field_validator("instance_fields", "binding_fields", "capabilities")
+    @classmethod
+    def _identifiers(cls, entries: dict[str, Any]) -> dict[str, Any]:
+        for name in entries:
+            if not _IDENTIFIER.match(name):
+                raise ProfileError(f"Invalid name {name!r}: lower-case letters, digits and '_', starting with a letter")
+        return entries
+
+    @model_validator(mode="after")
+    def _references(self) -> HttpApiProfile:
+        secrets = self.secret_fields()
+        for name, capability in self.capabilities.items():
+            refs = [ref for text in capability.request.templates() for ref in placeholders(text)]
+            refs += placeholders(capability.value)
+            if "value" in refs and capability.kind != "command":
+                raise ProfileError(f"{name}: only a command sends ${{value}}")
+            for ref in placeholders(capability.value):
+                if ref.startswith("instance.") and ref.removeprefix("instance.") in secrets:
+                    raise ProfileError(f"{name}: a secret has no place in the value path")
+            self._check_refs(name, refs)
+        auth_templates = [text for text in self._auth_templates().values() if text is not None]
+        self._check_refs("auth", [ref for text in auth_templates for ref in placeholders(text)])
+        for key, text in self._auth_templates(credentials_only=True).items():
+            if text is not None and not any(ref.removeprefix("instance.") in secrets for ref in placeholders(text) if ref.startswith("instance.")):
+                raise ProfileError(f"auth.{key} must reference a secret instance field: a profile holds no credentials")
+        if isinstance(self.auth, AuthApiKey) and self.auth.location == "path":
+            in_paths = {ref.removeprefix("instance.") for c in self.capabilities.values() for ref in placeholders(c.request.path)}
+            if not in_paths & secrets:
+                raise ProfileError("api_key in the path: no request path references a secret instance field")
+        return self
+
+    def _auth_templates(self, *, credentials_only: bool = False) -> dict[str, str | None]:
+        auth = self.auth
+        if isinstance(auth, AuthBasic):
+            return {"password": auth.password} if credentials_only else {"username": auth.username, "password": auth.password}
+        if isinstance(auth, AuthBearer):
+            return {"token": auth.token}
+        if isinstance(auth, AuthApiKey):
+            return {"value": auth.value}
+        return {}
+
+    def _check_refs(self, where: str, refs: list[str]) -> None:
+        for ref in refs:
+            scope, _, field = ref.partition(".")
+            if scope == "instance" and field not in self.instance_fields:
+                raise ProfileError(f"{where}: ${{{ref}}} is not an instance field of this profile")
+            if scope == "binding" and field not in self.binding_fields:
+                raise ProfileError(f"{where}: ${{{ref}}} is not a binding field of this profile")
+            if scope == "binding" and where == "auth":
+                raise ProfileError("auth: a binding field cannot sign in")
+
+    def secret_fields(self) -> set[str]:
+        return {name for name, field in self.instance_fields.items() if field.secret}
+
+
+def parse_profile(raw: Any) -> HttpApiProfile:
+    """Validate a profile document, also against the size limit."""
+    if not isinstance(raw, dict):
+        raise ProfileError("A profile is a JSON object")
+    try:
+        size = len(json.dumps(raw).encode())
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ProfileError(f"The profile is not JSON: {exc}") from None
+    if size > MAX_PROFILE_BYTES:
+        raise ProfileError(f"The profile exceeds {MAX_PROFILE_BYTES} bytes")
+    return HttpApiProfile.model_validate(raw)
+
+
+def check_values(fields: dict[str, _FieldBase], values: dict[str, Any], where: str) -> dict[str, Any]:
+    """Values for *fields*: known names, fitting types, required ones present; defaults filled in."""
+    unknown = set(values) - set(fields)
+    if unknown:
+        raise ProfileError(f"{where}: unknown field(s) {', '.join(sorted(unknown))}")
+    resolved: dict[str, Any] = {}
+    for name, field in fields.items():
+        value = values.get(name)
+        if value is None or value == "":
+            value = field.default
+        if value is None:
+            if field.required:
+                raise ProfileError(f"{where}: {name} is required")
+            continue
+        _check_scalar_type(field.type, value, f"{where}.{name}")
+        options = getattr(field, "options", None)
+        if options is not None and value not in options:
+            raise ProfileError(f"{where}.{name}: not one of the options")
+        resolved[name] = value
+    return resolved

@@ -4,7 +4,7 @@
 * none
 
 ### New features ✨
-* none
+* Adapter/HTTP API: New adapter type `HTTP_API` connects an HTTP API through a declarative **profile** instead of a dedicated adapter, e.g. electricity prices (Tibber), PV forecasts or a device with a REST interface. A profile describes how OBS signs in (`none`, `basic`, `bearer`, or `api_key` in a header, the query or the path), which requests exist and where the value sits in the answer, in the same path notation as the **JSON Extractor** block. Bindings name a **capability** of the profile: `poll` reads a value at an interval of at least 60 s, `command` sends the written value. An instance holds the base URL and the credentials; the profile holds no credentials, no hosts and no code: the only dynamic parts are the placeholders `${instance.<field>}`, `${binding.<field>}` and `${value}`, which are inserted as values and never evaluated. Every request passes the URL target check with a pinned address, redirects are not followed, an answer may be at most 1 MB, errors back off and `429` respects `Retry-After`. Bindings on the same capability share one request, and the last answer of every capability is stored, so a restart spends none of the API's quota. Secret instance values stay out of logs, the adapter status and the support package, and delegated readers see them redacted. Sharing profiles and creating objects from a profile follow in #1617, time series in #1616. https://github.com/abeggled/openbridgeserver/issues/1615
 
 ### Fixes 🐞
 * none

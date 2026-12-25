@@ -418,6 +418,106 @@ Creating and rotating a binding, on the other hand, stays an ordinary configurat
 it requires write permission (role *operator*) on the adapter instance and is only possible
 with a user login, never with an API key.
 
+## HTTP API: connect devices and services through a profile {#adapters-http-api}
+
+The **HTTP_API** adapter type connects an HTTP API without a dedicated adapter. A
+**profile** describes what the API offers: how OBS signs in, which requests exist and where
+the value sits in the answer. Typical examples are electricity prices (Tibber), PV forecasts
+or a device with a REST interface.
+
+An instance consists of a **profile and instance data**. The profile can be shared and never
+holds credentials. The instance data (base URL, token, password) stays on this server.
+
+### Set up an instance
+
+| Field | Meaning |
+|---|---|
+| **Base URL** | Target of every request, e.g. `https://api.tibber.com`. It may contain a path prefix, but no credentials, query or fragment. |
+| **Verify TLS certificate** | Turn off only for devices with a self-signed certificate. |
+| **Profile** | The profile as JSON, pasted or loaded from a file. The server checks it on save. |
+| **Instance data** | The fields the profile asks for. Secret fields appear as password fields. |
+
+Every target passes the same check as the API client: a device on the local network or on
+`localhost` needs an entry in the **URL Target Allowlist** under *Settings → Security*.
+
+### Structure of a profile
+
+```json
+{
+  "schema": 1,
+  "name": "Tibber",
+  "version": "1.0",
+  "author": "Example",
+  "instance_fields": { "token": { "secret": true, "label": "API token" } },
+  "auth": { "type": "bearer", "token": "${instance.token}" },
+  "capabilities": {
+    "price": {
+      "kind": "poll",
+      "label": "Current electricity price",
+      "request": {
+        "method": "POST",
+        "path": "/v1-beta/gql",
+        "body": { "query": "{ viewer { homes { currentSubscription { priceInfo { current { total } } } } } }" }
+      },
+      "value": "data.viewer.homes[0].currentSubscription.priceInfo.current.total",
+      "interval_s": 900,
+      "data_type": "FLOAT",
+      "unit": "CHF/kWh"
+    }
+  }
+}
+```
+
+- **`instance_fields`**: fields of the instance, with `type` (`string`, `integer`, `number`,
+  `boolean`), `secret`, `required`, `default`, `label` and `description`. A secret field has
+  no default.
+- **`auth`**: `none`, `basic` (user and password), `bearer` (token) or `api_key` with
+  `location` `header`, `query` or `path`. A credential must reference a secret instance field.
+  With `path` the path carries the key itself, e.g. `"/${instance.key}/estimate"`.
+- **`binding_fields`**: parameters a binding sets, e.g. a relay number, optionally with
+  `options`.
+- **`capabilities`**: a capability is either `poll` (read) or `command` (write). `request`
+  holds `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`, `headers` and, for
+  `POST`, `PUT` and `PATCH`, a fixed JSON `body`.
+- **For `poll` only**:
+  - `value`: path to the value, in the same notation as the *JSON Extractor* block, e.g.
+    `items[0].price`. Empty means the whole answer.
+  - `interval_s`: poll interval, at least 60 s.
+  - `response`: `json` or `text`.
+  - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` or `STRING`.
+  - `unit`: unit of the value.
+
+**Placeholders.** The only dynamic parts are `${instance.<field>}`, `${binding.<field>}` and,
+in a command, `${value}` (the written value). Placeholders are inserted as values and never
+evaluated. A placeholder that is the whole JSON string of a body value keeps its type:
+`{"on": "${value}"}` sends `{"on": true}`.
+
+**What a profile cannot do.** A path starts with `/` and has no host, query, `..` segments or
+`//`. OBS sets the `Host` and `Authorization` headers and the transport headers itself. There
+is no code, no expression and no file loaded from elsewhere.
+
+### Create a binding
+
+On the object under **Bindings**, choose the HTTP API instance and a **capability**. The
+capability decides the direction: `poll` reads, `command` writes. Formula and value mapping on
+the *Transformation* tab work as with other adapters.
+
+### Polling, cache and errors
+
+- Bindings on the same capability with the same parameters share **one** request.
+- The last answer of every capability is stored and **survives a restart**. After a start, OBS
+  first delivers the stored value and asks again only when the interval has passed. A restart
+  thus spends none of the API's quota.
+- **Errors**:
+  - After an error OBS waits 60 s, then twice as long each time, at most one interval.
+  - On `429`, `Retry-After` applies, at least one interval.
+  - Redirects are not followed.
+  - An answer may be at most 1 MB.
+- If a new fetch fails, the object keeps its last value. If an answer does not fit the value
+  path or the data type, the value is reported as *bad*.
+- The instance status names the affected capabilities. Secret values appear neither there nor
+  in the log or the support package.
+
 ## MESSAGE: Pushover options {#adapters-message-pushover}
 
 When a MESSAGE binding or the **Notification** logic block has at least one Pushover target

@@ -1555,6 +1555,18 @@ async def _migration_v57_knx_health(conn: aiosqlite.Connection) -> None:
     await _create_internal_ga_triggers(conn, _KNX_HEALTH_GA_COLUMNS)
 
 
+_MIGRATION_V59_HTTP_API_RESPONSE_CACHE = """
+CREATE TABLE IF NOT EXISTS http_api_response_cache (
+    instance_id TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    cache_key   TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    fetched_at  REAL NOT NULL,
+    body        BLOB NOT NULL,
+    PRIMARY KEY (instance_id, cache_key)
+);
+"""
+
+
 async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tuple[tuple[str, str], ...]) -> None:
     from obs.adapters.knx.group_address import sql_is_internal_ga
 
@@ -1630,6 +1642,8 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (56, _migration_v56_knx_internal_group_addresses),
     (57, _migration_v57_knx_health),
     (58, _migration_v58_cron_dialect),
+    # HTTP_API adapter (#1615): the last answer per capability survives a restart.
+    (59, _MIGRATION_V59_HTTP_API_RESPONSE_CACHE),
 ]
 
 
