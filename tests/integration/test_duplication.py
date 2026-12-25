@@ -223,7 +223,7 @@ async def test_export_graph_returns_json(client, auth_headers):
         assert resp.status_code == 200
         data = resp.json()
         assert data["obs_export"] == "logic_graph"
-        assert data["version"] == 1
+        assert data["version"] == 2  # cron dialect (#1567)
         assert data["name"] == g["name"]
         assert "flow_data" in data
         assert "nodes" in data["flow_data"]

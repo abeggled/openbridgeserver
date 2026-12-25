@@ -7,6 +7,7 @@ Includes a simple version-based migration system.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import uuid
@@ -1509,6 +1510,36 @@ _KNX_HEALTH_GA_COLUMNS = (
 )
 
 
+async def _migration_v58_cron_dialect(conn: aiosqlite.Connection) -> None:
+    """Rewrite Trigger block expressions into the OBS cron dialect (#1567).
+
+    Up to 2026.11.0 croniter 6.2 read the stored text; from now on OBS parses it
+    itself. Each expression whose croniter 6.2 schedule the dialect reads
+    differently gets a text with that same schedule, in enabled and disabled
+    logic sheets alike. An expression the dialect cannot express stays and is
+    logged. One croniter 6.2 rejected stays as well, and stays off until it is
+    corrected (``cron_rejected``).
+    """
+    from obs.logic.cron_migration import log_changes, migrate_flow
+
+    async with conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='logic_graphs'") as cur:
+        if await cur.fetchone() is None:
+            return  # a partial schema without logic sheets: nothing to migrate
+    async with conn.execute("SELECT id, name, flow_data FROM logic_graphs") as cur:
+        rows = await cur.fetchall()
+    for row in rows:
+        try:
+            flow = json.loads(row["flow_data"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(flow, dict):
+            continue
+        changes = migrate_flow(flow)
+        log_changes(f"{row['id'][:8]} ({row['name']})", changes)
+        if any(change.migration.migrated is not None or change.migration.rejected for change in changes):
+            await conn.execute("UPDATE logic_graphs SET flow_data=? WHERE id=?", (json.dumps(flow), row["id"]))
+
+
 async def _migration_v57_knx_health(conn: aiosqlite.Connection) -> None:
     """KNX device health and bus diagnostics (#1474).
 
@@ -1598,6 +1629,7 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (55, _migration_v55_knx_group_address_style),
     (56, _migration_v56_knx_internal_group_addresses),
     (57, _migration_v57_knx_health),
+    (58, _migration_v58_cron_dialect),
 ]
 
 
