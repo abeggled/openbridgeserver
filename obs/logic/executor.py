@@ -111,7 +111,10 @@ _ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
 _ALARM_PULSE_OUTPUTS = frozenset({("timer_cron", "trigger"), ("timer_delay", "trigger"), ("edge_detect", "rising"), ("edge_detect", "falling")})
 # Blocks without state between an impulse and an alarm input: evaluating them
 # once more, with the impulse at rest, tells whether it reached the input.
-_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare"})
+_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "clamp"})
+# Blocks whose only state is their hysteresis_state entry: evaluated once more
+# on a copy of that entry as it was before they ran, which stays untouched.
+_ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
 
 
 class NotWholeFloat(float):
@@ -353,6 +356,8 @@ class GraphExecutor:
         self.event_input_handles: dict[str, set[str]] | None = None
         # The outputs of the run in progress, for blocks that look upstream (alarm_ack).
         self._run_outputs: dict[str, dict[str, Any]] = {}
+        # The hysteresis_state entry of each _ALARM_REPLAY_TYPES block before it ran in this run.
+        self._state_before_run: dict[str, dict[str, Any]] = {}
         # Set by LogicManager per graph run: what each countdown block shows
         # (obs.logic.countdown.view, plus the pulses of the run that sends them).
         self.countdowns: dict[str, dict[str, Any]] = {}
@@ -449,8 +454,10 @@ class GraphExecutor:
         makes that output true, or when one of its inputs carries the impulse
         already (an OR beside an object that is true). Whether the impulse
         makes an output true is found out by evaluating the blocks of
-        ``_ALARM_PURE_TYPES`` once more with every impulse at rest; any other
-        block counts as made true when what comes in changes. So an AND that
+        ``_ALARM_PURE_TYPES`` once more with every impulse at rest, and those of
+        ``_ALARM_REPLAY_TYPES`` on their state before the run (a closed Gate
+        holds its value either way); any other block counts as made true when
+        what comes in changes. So an AND that
         is closed stops an impulse, and two NOTs or XORs in a row hand it on.
         """
         outputs = outputs or {}
@@ -492,6 +499,8 @@ class GraphExecutor:
                 value = actual  # no impulse changes what comes in
             elif nodes[source].type in _ALARM_PURE_TYPES:
                 value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+            elif source in self._state_before_run:
+                value = self._replay_at_rest(nodes[source], upstream, handle)
             else:
                 value = False if self._to_bool(actual) else actual
             resting[key] = value
@@ -512,6 +521,15 @@ class GraphExecutor:
             return handing_on[key]
 
         return only, hands_on(*alarm_source)
+
+    def _replay_at_rest(self, node: LogicNode, inputs: dict[str, Any], handle: str) -> Any:
+        """*node*'s *handle* on *inputs*, evaluated on a copy of its state before this run."""
+        state = self.hysteresis_state
+        self.hysteresis_state = copy.deepcopy(self._state_before_run[node.id])
+        try:
+            return self._eval_node(node, inputs).get(handle)
+        finally:
+            self.hysteresis_state = state
 
     def execute(
         self,
@@ -543,6 +561,7 @@ class GraphExecutor:
         # Build adjacency: edge target_node.handle ← source_node.handle value
         # edge_map[target_node_id][target_handle] = (source_node_id, source_handle)
         edge_map = self._build_edge_map()
+        self._state_before_run = {}
         # memory: "out" is last tick's committed value, so its absence is a
         # defined boundary rather than a failed producer. edge_detect: "out"
         # is deliberately withheld on every tick without an edge ("send
@@ -740,6 +759,8 @@ class GraphExecutor:
                 # original reference only for that one value.
                 if node.type == "python_script":
                     inputs = {port: _replay_known_output_value(val) for port, val in inputs.items()}
+                if node.type in _ALARM_REPLAY_TYPES:
+                    self._state_before_run[node.id] = copy.deepcopy({key: value for key, value in self.hysteresis_state.items() if key == node.id})
                 result = self._eval_node(node, inputs)
                 if node.id in self.resting:
                     result = self._at_rest(node, result)

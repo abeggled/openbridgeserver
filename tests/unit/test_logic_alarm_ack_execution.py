@@ -1341,6 +1341,57 @@ async def test_only_an_impulse_that_gets_through_reopens_an_acknowledged_alarm(r
     assert (result["aa"]["unacked"], len(sheet.sent)) == (reported, 2 if reported else 1)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_open", [False, True])
+async def test_a_gate_hands_on_an_impulse_only_while_it_is_open(gate_open):
+    """A closed Gate holds its value with and without the impulse (review round 12 of #1591)."""
+    if gate_open:
+        nodes = [
+            node("cron", "timer_cron", {"cron": "0 12 * * *"}),
+            node("on", "const_value", {"value": "true", "data_type": "bool"}),
+            node("gate", "gate", {"closed_behavior": "retain"}),
+            node("combine", "or"),
+        ]
+        edges = [
+            edge("cron", "gate", "trigger", "in"),
+            edge("on", "gate", "value", "enable"),
+            edge("gate", "combine", "out", "in1"),
+            edge("ra", "combine", "value", "in2"),
+        ]
+    else:
+        nodes = [
+            node("cron", "timer_cron", {"cron": "0 12 * * *"}),
+            node("invert", "not"),
+            node("gate", "gate", {"closed_behavior": "retain", "negate_enable": True}),
+            node("combine", "and"),
+        ]
+        edges = [
+            edge("cron", "invert", "trigger", "in1"),
+            edge("invert", "gate", "out", "in"),
+            edge("ra", "gate", "value", "enable"),
+            edge("gate", "combine", "out", "in1"),
+            edge("ra", "combine", "value", "in2"),
+        ]
+    flow = _flow(nodes, [*edges, edge("combine", "aa", "out", "alarm")])
+    flow.edges[:] = [e for e in flow.edges if (e.source, e.target) != ("ra", "aa")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, False)
+    await sheet.event(ALARM_DP, True)
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert (acknowledged["aa"]["acked"], len(sheet.sent)) == (True, 1)
+
+    result = await sheet.run(_cron_fire_overrides(["cron"]))
+    assert (result["gate"]["out"], result["combine"]["out"]) == (True, True)
+    assert result["aa"]["unacked"] is gate_open
+    if gate_open:
+        assert len(sheet.sent) == 2
+    else:
+        # Nor does the repetition that a reopened alarm would send.
+        sheet.backdate(6)
+        await sheet.run(TICK)
+        assert len(sheet.sent) == 1
+
+
 # ── Review round 8 of #1591 ────────────────────────────────────────────────
 
 
