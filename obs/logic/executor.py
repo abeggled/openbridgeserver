@@ -441,25 +441,30 @@ class GraphExecutor:
         An impulse is an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
         output. *only*: every path to the input passes one, so the input holds
         no level. *fired*: one of them is true in *outputs* (of the run in
-        progress), so a true at the input is a new alarm even beside a level.
+        progress) and gets through to the input, so a true at the input is a
+        new alarm even beside a level. It gets through when every block on
+        its way outputs true as well: an AND whose other input is false stops it.
         """
+        outputs = outputs or {}
         node_types = {node.id: node.type for node in self.flow.nodes}
         incoming: dict[str, list[Any]] = {}
         for edge in self.flow.edges:
             incoming.setdefault(edge.target, []).append(edge)
-        pending = [edge for edge in incoming.get(node_id, []) if (edge.targetHandle or "in") == "alarm"]
+        # (edge, open): open while every edge between it and the input carries true.
+        pending = [(edge, True) for edge in incoming.get(node_id, []) if (edge.targetHandle or "in") == "alarm"]
         only, fired = bool(pending), False
-        seen: set[str] = set()
+        seen: set[tuple[str, bool]] = set()
         while pending:
-            edge = pending.pop()
+            edge, open_ = pending.pop()
+            open_ = open_ and self._to_bool(outputs.get(edge.source, {}).get(edge.sourceHandle or "out"))
             if edge.sourceHandle == "changed" or (node_types.get(edge.source), edge.sourceHandle) in _ALARM_PULSE_OUTPUTS:
-                fired = fired or self._to_bool((outputs or {}).get(edge.source, {}).get(edge.sourceHandle))
+                fired = fired or open_
                 continue
-            if edge.source in seen:
+            if (edge.source, open_) in seen:
                 continue
-            seen.add(edge.source)
+            seen.add((edge.source, open_))
             if edge.source in incoming:
-                pending.extend(incoming[edge.source])
+                pending.extend((upstream, open_) for upstream in incoming[edge.source])
             else:
                 only = False  # a source reached past no impulse: a level
         return only, fired

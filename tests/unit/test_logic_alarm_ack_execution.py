@@ -24,7 +24,7 @@ from obs.adapters.message.providers.base import MessageSendResult
 from obs.core.event_bus import DataValueEvent
 from obs.logic import alarm_ack
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import LogicManager, _scoped, _ScopedState
+from obs.logic.manager import LogicManager, _cron_fire_overrides, _scoped, _ScopedState
 from obs.logic.models import FlowData
 from tests.unit.conftest import edge, node
 
@@ -1019,7 +1019,31 @@ async def test_a_pulse_while_the_alarm_is_open_starts_no_new_episode():
         (
             [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
             [edge("ra", "or", "value", "in1"), edge("cron", "or", "trigger", "in2"), edge("or", "aa", "out", "alarm")],
-            {"cron": {"trigger": True}},
+            {"cron": {"trigger": True}, "or": {"out": True}},
+            (False, True),
+        ),
+        # A fired Trigger that an AND stops on its way has not reached the input ...
+        (
+            [node("cron", "timer_cron", {}), node("and", "and", {}), node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("or", "or", {})],
+            [
+                edge("cron", "and", "trigger", "in1"),
+                edge("and", "or", "out", "in2"),
+                edge("ra", "or", "value", "in1"),
+                edge("or", "aa", "out", "alarm"),
+            ],
+            {"cron": {"trigger": True}, "and": {"out": False}, "or": {"out": True}},
+            (False, False),
+        ),
+        # ... one that gets through has.
+        (
+            [node("cron", "timer_cron", {}), node("and", "and", {}), node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("or", "or", {})],
+            [
+                edge("cron", "and", "trigger", "in1"),
+                edge("and", "or", "out", "in2"),
+                edge("ra", "or", "value", "in1"),
+                edge("or", "aa", "out", "alarm"),
+            ],
+            {"cron": {"trigger": True}, "and": {"out": True}, "or": {"out": True}},
             (False, True),
         ),
         # ... and an idle Trigger has not fired.
@@ -1088,6 +1112,37 @@ async def test_a_trigger_beside_an_object_level_reports_after_each_acknowledgeme
     await sheet.event(ACK_DP, False)
     await sheet.run({"cron": {"trigger": True}})
     assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_cron", [False, True])
+async def test_a_trigger_pulse_stopped_by_an_and_does_not_reopen_an_acknowledged_alarm(allow_cron):
+    """Only a pulse that gets through to the alarm input starts a new alarm (review round 9 of #1591)."""
+    flow = _flow(
+        [
+            node("cron", "timer_cron", {"cron": "0 12 * * *"}),
+            node("enabled", "const_value", {"value": str(allow_cron).lower(), "data_type": "boolean"}),
+            node("and", "and"),
+            node("or", "or"),
+        ],
+        [
+            edge("cron", "and", "trigger", "in1"),
+            edge("enabled", "and", "value", "in2"),
+            edge("and", "or", "out", "in2"),
+            edge("ra", "or", "value", "in1"),
+            edge("or", "aa", "out", "alarm"),
+        ],
+    )
+    flow.edges[:] = [e for e in flow.edges if not (e.source == "ra" and e.target == "aa")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ALARM_DP, False)
+    await sheet.event(ALARM_DP, True)
+    done = await sheet.event(ACK_DP, True)
+    assert (done["aa"]["acked"], done["aa"]["unacked"], sheet.sent) == (True, False, ["Leckage Keller"])
+
+    out = await sheet.run(_cron_fire_overrides(["cron"]))
+    assert (out["and"]["out"], out["or"]["out"]) == (allow_cron, True)
+    assert (out["aa"]["unacked"], sheet.sent) == (allow_cron, ["Leckage Keller"] * (2 if allow_cron else 1))
 
 
 # ── Review round 8 of #1591 ────────────────────────────────────────────────
