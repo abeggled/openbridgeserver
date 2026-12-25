@@ -4,6 +4,7 @@ import json
 import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -364,6 +365,38 @@ def test_create_backup_treats_new_trailing_slash_output_as_directory(tmp_path: P
     assert backup.parent == backup_dir
     assert backup.exists()
     assert backup.name.startswith("obs-")
+
+
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+def test_create_backup_leaves_the_telemetry_state_out(tmp_path: Path, journal_mode: str):
+    db_path = tmp_path / "obs.db"
+    _make_db(db_path)
+    installation_id = str(uuid.uuid4())
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)",
+            [("telemetry.basic_consent", "true"), ("telemetry.installation_id", installation_id), ("timezone", "UTC")],
+        )
+        conn.commit()
+
+    backup = create_backup(db_path)
+
+    assert installation_id.encode() not in backup.read_bytes()
+    with closing(sqlite3.connect(backup)) as conn:
+        settings = dict(conn.execute("SELECT key, value FROM app_settings").fetchall())
+    assert settings["timezone"] == "UTC"
+    assert not [key for key in settings if key.startswith("telemetry.")]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT value FROM app_settings WHERE key='telemetry.installation_id'").fetchone() == (installation_id,)
+
+
+def test_create_backup_without_a_settings_table(tmp_path: Path):
+    db_path = tmp_path / "empty.db"
+    sqlite3.connect(db_path).close()
+
+    assert create_backup(db_path).exists()
 
 
 def test_create_backup_rejects_database_as_output(tmp_path: Path):
@@ -912,6 +945,25 @@ def test_support_package_sanitizes_adapter_secret_fields(tmp_path: Path):
     assert adapter["config"]["password"] == "[REDACTED]"
     assert adapter["config"]["client_id"] == "client-a"
     assert "/" not in package["installation"]["database"]["path"]
+
+
+def test_support_package_leaves_the_telemetry_state_out(tmp_path: Path):
+    db_path = tmp_path / "obs.db"
+    _make_db(db_path)
+    installation_id = str(uuid.uuid4())
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)",
+            [("telemetry.installation_id", installation_id), ("timezone", "UTC")],
+        )
+        conn.commit()
+
+    dumped = json.dumps(create_support_package(db_path))
+
+    assert "timezone" in dumped
+    assert "telemetry." not in dumped
+    assert installation_id not in dumped
 
 
 def test_support_package_reports_main_and_ringbuffer_file_sizes(tmp_path: Path):

@@ -64,8 +64,10 @@ Verantwortlich ist der Betreiber des Projekts; Kontakt und Rechte stehen in der
 ### Abschalten und löschen
 
 - **Zustimmung zurückziehen** — „Basis“ ausschalten. OBS löscht die Installations-ID und weist
-  den Server an, den Datensatz zu löschen. Ist der Server dabei nicht erreichbar, verschwindet der
-  Datensatz nach spätestens 90 Tagen. Eine spätere Zustimmung erzeugt eine neue ID.
+  den Server an, den Datensatz zu löschen. Ist der Server dabei nicht erreichbar, merkt sich OBS
+  die alte ID nur für diese Löschung und versucht es nach jedem Neustart und etwa einmal täglich
+  erneut, höchstens 90 Tage lang; dann ist der Datensatz auch von selbst verschwunden. Eine spätere
+  Zustimmung erzeugt eine neue ID.
 - **ID zurücksetzen** — ersetzt die ID durch eine neue und löscht den Datensatz der alten.
 - **Dauerhaft per Konfiguration** — für Flotten und Server ohne Oberfläche. OBS sendet dann
   nichts, auch keine Löschanfrage, und stellt die Frage nicht:
@@ -79,5 +81,6 @@ Als Umgebungsvariable: `OBS_TELEMETRY__ENABLED=false`, in der `.env` der mitgeli
 `docker-compose.yml`: `OBS_TELEMETRY_ENABLED=false`. Mit `true` schaltet sich die Statistik nicht
 ein; dafür braucht es immer die Zustimmung im Admin-GUI.
 
-Zustimmung und ID gehören zu dieser Installation: Konfigurations-Export, -Import und eine
-wiederhergestellte Datenbank übertragen sie nicht.
+Zustimmung und ID gehören zu dieser Installation: Konfigurations-Export und -Import,
+Datenbank-Sicherungen (auch mit `obs-admin db backup`) und eine wiederhergestellte Datenbank
+übertragen sie nicht.

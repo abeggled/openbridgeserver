@@ -17,6 +17,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -47,6 +48,7 @@ from obs.core.formula import validate_formula
 from obs.core.registry import get_registry
 from obs.core.system_datapoints import SYSTEM_DATAPOINT_IDS, is_system_datapoint
 from obs.datetime_format import DATETIME_SETTING_KEYS, validate_datetime_setting
+from obs.db.backup import copy_for_backup
 from obs.db.database import Database, get_db
 from obs.logic.capabilities import LOGIC_CAPABILITIES, LOGIC_CREATE_CAPABILITY
 from obs.logic.models import FlowData
@@ -662,7 +664,7 @@ async def export_db(
     background_tasks: BackgroundTasks,
     _user: str = Depends(get_admin_user),
 ) -> FileResponse:
-    """Erstellt eine konsistente SQLite-Sicherung via sqlite3.backup() und gibt sie als Datei zurück."""
+    """Erstellt eine konsistente SQLite-Sicherung (ohne Telemetrie-Zustand, #1235) und gibt sie als Datei zurück."""
     from obs.config import get_settings
 
     src_path = get_settings().database.path
@@ -673,11 +675,8 @@ async def export_db(
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
         pass
     try:
-        src = sqlite3.connect(src_path)
-        dst = sqlite3.connect(tmp.name)
-        src.backup(dst)
-        dst.close()
-        src.close()
+        with closing(sqlite3.connect(src_path)) as src, closing(sqlite3.connect(tmp.name)) as dst:
+            copy_for_backup(src, dst)
     except Exception as exc:
         os.unlink(tmp.name)
         raise HTTPException(status_code=500, detail=f"Backup fehlgeschlagen: {exc}") from exc

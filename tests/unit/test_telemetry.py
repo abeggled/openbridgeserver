@@ -19,6 +19,9 @@ from pydantic import ValidationError
 from obs.config import Settings, TelemetrySettings
 from obs.db.database import Database
 from obs.history import factory
+from obs.history.influxdb_plugin import InfluxDBHistoryPlugin
+from obs.history.sqlite_plugin import SQLiteHistoryPlugin
+from obs.history.timescaledb_plugin import TimescaleDBHistoryPlugin
 from obs.telemetry import payload, scheduler
 from obs.telemetry.identity import is_installation_id, new_installation_id
 from obs.telemetry.scheduler import PING_INTERVAL_SECONDS, PING_JITTER_SECONDS, TelemetryService
@@ -142,6 +145,7 @@ def test_features_hold_the_allowed_keys_only():
 
 async def test_features_are_collected_from_the_installation(db, monkeypatch):
     monkeypatch.setattr("obs.adapters.registry.all_types", lambda: ["KNX", "MQTT", "SNMP"])
+    monkeypatch.setattr(factory, "_plugin", None)
     for number, (adapter_type, enabled) in enumerate([("MQTT", 1), ("MQTT", 1), ("KNX", 1), ("SNMP", 0), ("Müllers Keller", 1)]):
         await db.execute_and_commit(
             "INSERT INTO adapter_instances (id, adapter_type, name, config, enabled, created_at, updated_at) VALUES (?,?,'secret','{}',?,'','')",
@@ -154,14 +158,19 @@ async def test_features_are_collected_from_the_installation(db, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("stored", "expected"),
-    [(None, "sqlite"), ("sqlite", "sqlite"), ("influxdb", "influxdb"), ("timescaledb", "timescaledb"), ("typo", "sqlite")],
+    ("plugin", "expected"),
+    [
+        (None, "none"),
+        (SQLiteHistoryPlugin(None), "sqlite"),
+        (InfluxDBHistoryPlugin(url="http://influx", version=2, token="", org="", bucket="", database="", username="", password=""), "influxdb"),
+        (TimescaleDBHistoryPlugin(dsn=""), "timescaledb"),
+    ],
 )
-async def test_history_backend(db, monkeypatch, stored, expected):
-    monkeypatch.setattr(factory, "_plugin", object())
-    if stored is not None:
-        await db.execute_and_commit("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('history.plugin', ?)", (stored,))
-    assert await factory.get_history_backend(db) == expected
+async def test_history_backend_is_the_running_one(db, monkeypatch, plugin, expected):
+    monkeypatch.setattr(factory, "_plugin", plugin)
+    # A setting that was imported but not loaded must not be reported.
+    await db.execute_and_commit("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('history.plugin', 'imported')")
+    assert (await payload.collect_features_payload(db))["history_backend"] == expected
 
 
 def test_installation_id_is_a_random_uuid4():
@@ -235,6 +244,7 @@ async def test_damaged_rows_are_ignored(make, db):
         "installation_id": "not-a-uuid",
         "last_sent_at": "yesterday",
         "consent_prompt_shown_at": "2026-12-01T00:00:00",
+        "pending_deletions": f"not-a-uuid@{NOW.isoformat()},{new_installation_id()}@yesterday,{new_installation_id()}",
     }.items():
         await db.execute_and_commit("INSERT INTO app_settings (key, value) VALUES (?,?)", (f"telemetry.{key}", value))
     service = await make()
@@ -497,6 +507,98 @@ async def test_reset_id(make, server):
     assert service.state.installation_id != old_id
     await _until(lambda: len(server.requests) == 3)
     assert server.calls[1:] == [("DELETE", f"/v1/installations/{old_id}"), ("POST", "/v1/ping")]
+
+
+async def _withdraw_unconfirmed(service, server) -> str:
+    """Withdraw a consent whose DELETE fails; returns the ID left on the server."""
+    await service.set_consent(basic=True, features=False)
+    await _until(lambda: service.state.last_sent_at)
+    old_id = service.state.installation_id
+    server.answer = lambda _request: httpx.Response(503)
+    await service.set_consent(basic=False, features=False)
+    await _until(lambda: len(server.requests) == 2)
+    await _settle()
+    assert service.state.pending_deletions == ((old_id, NOW),)
+    return old_id
+
+
+async def test_deletion_interrupted_by_a_shutdown_is_sent_after_the_restart(make, server):
+    service = await make()
+    await service.set_consent(basic=True, features=False)
+    await _until(lambda: service.state.last_sent_at)
+    old_id = service.state.installation_id
+    delete = ("DELETE", f"/v1/installations/{old_id}")
+    server.answer = lambda _request: asyncio.Event().wait()
+    await service.set_consent(basic=False, features=False)
+    await _until(lambda: server.calls[1:] == [delete])
+    await service.stop()
+
+    server.answer = lambda _request: httpx.Response(204)
+    restarted = await make()
+    await _until(lambda: not restarted.state.pending_deletions)
+    assert server.calls[1:] == [delete, delete]
+    assert restarted.state.basic_consent is False
+    # Confirmed and stored: the next start sends nothing.
+    await restarted.stop()
+    await make()
+    await _settle()
+    assert len(server.requests) == 3
+
+
+async def test_a_failed_deletion_is_repeated_at_the_interval(make, server, monkeypatch):
+    service = await make()
+    old_id = await _withdraw_unconfirmed(service, server)
+    await service.stop()
+    monkeypatch.setattr(TelemetryService, "_interval_seconds", lambda _self: 0.01)
+    restarted = await make()
+    await _until(lambda: len(server.requests) >= 5)
+    server.answer = lambda _request: httpx.Response(204)
+    await _until(lambda: not restarted.state.pending_deletions)
+    sent = len(server.requests)
+    await _settle()
+    assert len(server.requests) == sent
+    assert set(server.calls[1:]) == {("DELETE", f"/v1/installations/{old_id}")}
+
+
+async def test_id_reset_keeps_an_unconfirmed_deletion(make, server):
+    service = await make()
+    first = await _withdraw_unconfirmed(service, server)
+    await service.set_consent(basic=True, features=False)
+    second = service.state.installation_id
+    await service.reset_id()
+    await service.stop()
+    restarted = await make(start=False)
+    assert restarted.state.pending_deletions == ((first, NOW), (second, NOW))
+    assert restarted.state.installation_id not in (None, first, second)
+
+
+async def test_a_deletion_the_server_has_done_by_itself_is_dropped(make, server):
+    service = await make()
+    await _withdraw_unconfirmed(service, server)
+    await service.stop()
+    restarted = await make(clock=lambda: NOW + scheduler.SERVER_RETENTION)
+    await _until(lambda: not restarted.state.pending_deletions)
+    assert len(server.requests) == 2
+
+
+async def test_hard_off_keeps_a_pending_deletion_unsent(make, server):
+    service = await make()
+    await _withdraw_unconfirmed(service, server)
+    await service.stop()
+    locked = await make(locked=True)
+    await _settle()
+    assert len(server.requests) == 2
+    assert locked.state.pending_deletions
+
+
+async def test_a_completed_deletion_that_cannot_be_stored_stays_pending(make, server, monkeypatch, caplog):
+    service = await make()
+    await _withdraw_unconfirmed(service, server)
+    server.answer = lambda _request: httpx.Response(204)
+    monkeypatch.setattr(service, "_save", AsyncMock(side_effect=RuntimeError("disk full")))
+    await service._send_deletions()
+    assert "could not store a completed deletion" in caplog.text
+    assert service.state.pending_deletions
 
 
 async def test_prompt_is_marked_once(make, monkeypatch):

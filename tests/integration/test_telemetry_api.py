@@ -107,6 +107,47 @@ async def test_consent_round_trip(client, auth_headers, telemetry):
     assert await _audit("system.telemetry.prompt_seen")
 
 
+async def test_an_exported_database_brings_no_consent(client, auth_headers, telemetry, tmp_path):
+    from obs.db.database import Database
+
+    on = (await client.put(BASE, json={"basic_consent": True}, headers=auth_headers)).json()
+    exported = await client.get("/api/v1/config/export/db", headers=auth_headers)
+    assert exported.status_code == 200
+    assert on["installation_id"].encode() not in exported.content
+    path = tmp_path / "exported.sqlite"
+    path.write_bytes(exported.content)
+    db = Database(str(path))
+    await db.connect()
+    try:
+        started = TelemetryService(db, endpoint="https://telemetry.example", config_locked=False, version="2026.12.0")
+        await started.load()
+        assert started.state == scheduler.TelemetryState()
+    finally:
+        await db.disconnect()
+    assert telemetry.state.basic_consent is True
+
+
+async def test_preview_names_the_running_history_backend(client, auth_headers, telemetry):
+    from obs.db.database import get_db
+
+    before = await get_db().fetchone("SELECT value FROM app_settings WHERE key = 'history.plugin'")
+    document = {
+        "obs_version": "test",
+        "exported_at": "2026-12-16T00:00:00Z",
+        "datapoints": [],
+        "bindings": [],
+        "app_settings": [{"key": "history.plugin", "value": "influxdb"}],
+    }
+    try:
+        assert (await client.post("/api/v1/config/import", json=document, headers=auth_headers)).status_code == 200
+        preview = await client.get(f"{BASE}/preview", params={"features": True}, headers=auth_headers)
+        assert preview.json()["features"]["history_backend"] == "sqlite"
+    finally:
+        await get_db().execute_and_commit("DELETE FROM app_settings WHERE key = 'history.plugin'")
+        if before is not None:
+            await get_db().execute_and_commit("INSERT INTO app_settings (key, value) VALUES ('history.plugin', ?)", (before["value"],))
+
+
 async def test_hard_off_refuses_changes(client, auth_headers, telemetry, monkeypatch):
     monkeypatch.setattr(telemetry, "config_locked", True)
     status = (await client.get(BASE, headers=auth_headers)).json()

@@ -92,6 +92,6 @@ async def collect_features_payload(db: Any) -> dict[str, Any]:
         # Only types this version knows: a leftover row must not put free text into the payload.
         adapter_types={row["adapter_type"] for row in rows} & set(adapter_registry.all_types()),
         datapoints=max(0, datapoints["c"] - len(SYSTEM_DATAPOINTS)),
-        history_backend=await get_history_backend(db),
+        history_backend=get_history_backend(),
         logic_graphs=graphs["c"],
     )

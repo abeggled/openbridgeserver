@@ -8,6 +8,10 @@ which would store the installation again.
 
 A ping goes out right after activation and then every 24 h ± 2 h. A failed one
 is logged on DEBUG and not repeated before the next regular one.
+
+A deletion the server has not confirmed yet is stored together with the
+withdrawal or ID reset that caused it. It is tried again after a restart and at
+the ping interval, until it succeeds or the server has dropped the record itself.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ SETTING_PREFIX = "telemetry."
 PING_INTERVAL_SECONDS = 24 * 60 * 60
 PING_JITTER_SECONDS = 2 * 60 * 60
 REQUEST_TIMEOUT_SECONDS = 5.0
+# The server drops a record by itself after this time without a ping.
+SERVER_RETENTION = timedelta(days=90)
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,8 @@ class TelemetryState:
     installation_id: str | None = None
     last_sent_at: datetime | None = None
     consent_prompt_shown_at: datetime | None = None
+    # IDs the server still has to forget, each with the time that was asked for.
+    pending_deletions: tuple[tuple[str, datetime], ...] = ()
 
 
 _BOOLS = {"true": True, "false": False}
@@ -57,6 +65,17 @@ def _parse_datetime(raw: str) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
+def _parse_deletions(raw: str) -> tuple[tuple[str, datetime], ...]:
+    """``<id>@<time>`` entries separated by commas; damaged ones are skipped."""
+    deletions = []
+    for entry in raw.split(","):
+        installation_id, _, since = entry.partition("@")
+        requested_at = _parse_datetime(since)
+        if is_installation_id(installation_id) and requested_at is not None:
+            deletions.append((installation_id, requested_at))
+    return tuple(deletions)
+
+
 def _state_to_rows(state: TelemetryState) -> list[str]:
     """Alternating key and value; an unset field is stored as an empty string."""
     rows: list[str] = []
@@ -67,6 +86,8 @@ def _state_to_rows(state: TelemetryState) -> list[str]:
             text = str(value).lower()
         elif isinstance(value, datetime):
             text = value.isoformat()
+        elif isinstance(value, tuple):
+            text = ",".join(f"{installation_id}@{since.isoformat()}" for installation_id, since in value)
         else:
             text = value
         rows += [SETTING_PREFIX + name, text]
@@ -81,6 +102,7 @@ def _state_from_rows(rows: dict[str, str]) -> TelemetryState:
         installation_id=installation_id if is_installation_id(installation_id) else None,
         last_sent_at=_parse_datetime(rows.get(SETTING_PREFIX + "last_sent_at", "")),
         consent_prompt_shown_at=_parse_datetime(rows.get(SETTING_PREFIX + "consent_prompt_shown_at", "")),
+        pending_deletions=_parse_deletions(rows.get(SETTING_PREFIX + "pending_deletions", "")),
     )
 
 
@@ -106,8 +128,6 @@ class TelemetryService:
         self._state = TelemetryState()
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
-        # IDs the server still has to forget.
-        self._to_forget: list[str] = []
         self._task: asyncio.Task | None = None
 
     @property
@@ -188,15 +208,19 @@ class TelemetryService:
                 consent_prompt_shown_at=before.consent_prompt_shown_at or self._clock(),
             )
             if not basic:
-                after = replace(after, installation_id=None, last_sent_at=None)
+                after = replace(after, installation_id=None, last_sent_at=None, pending_deletions=self._deletions_with_current_id())
             elif after.installation_id is None:
                 after = replace(after, installation_id=new_installation_id())
             await self._save(after)
-            if before.installation_id is not None and after.installation_id is None:
-                self._to_forget.append(before.installation_id)
             if (before.installation_id, before.features_consent) != (after.installation_id, after.features_consent):
                 self._wake.set()
             return after
+
+    def _deletions_with_current_id(self) -> tuple[tuple[str, datetime], ...]:
+        state = self._state
+        if state.installation_id is None:
+            return state.pending_deletions
+        return (*state.pending_deletions, (state.installation_id, self._clock()))
 
     async def reset_id(self) -> TelemetryState:
         """Replace the ID; the server forgets the old one. Without consent there is none to replace."""
@@ -204,8 +228,9 @@ class TelemetryService:
             before = self._state
             if before.installation_id is None:
                 return before
-            await self._save(replace(before, installation_id=new_installation_id(), last_sent_at=None))
-            self._to_forget.append(before.installation_id)
+            await self._save(
+                replace(before, installation_id=new_installation_id(), last_sent_at=None, pending_deletions=self._deletions_with_current_id())
+            )
             self._wake.set()
             return self._state
 
@@ -241,18 +266,33 @@ class TelemetryService:
         return min(max(0.0, (due - self._clock()).total_seconds()), PING_INTERVAL_SECONDS)
 
     async def _run(self) -> None:
-        delay = self._initial_delay_seconds()
+        await self._send_deletions()  # left over from before the restart
+        delay = self._initial_delay_seconds() if self.active else self._interval_seconds()
         while True:
+            waiting = self.active or self._state.pending_deletions
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=delay if self.active else None)
+                await asyncio.wait_for(self._wake.wait(), timeout=delay if waiting else None)
             except TimeoutError:
                 pass
             self._wake.clear()
-            while self._to_forget:
-                await self._request("DELETE", f"/v1/installations/{self._to_forget.pop(0)}")
+            await self._send_deletions()
             if self.active:
                 await self._ping()
             delay = self._interval_seconds()
+
+    async def _send_deletions(self) -> None:
+        for deletion in self._state.pending_deletions:
+            installation_id, since = deletion
+            expired = self._clock() - since >= SERVER_RETENTION
+            if not expired and not await self._request("DELETE", f"/v1/installations/{installation_id}"):
+                continue
+            async with self._lock:
+                remaining = tuple(d for d in self._state.pending_deletions if d != deletion)
+                try:
+                    await self._save(replace(self._state, pending_deletions=remaining))
+                except Exception:
+                    # Still pending, so it is sent again: deleting twice does no harm.
+                    logger.exception("Telemetry: could not store a completed deletion")
 
     async def _ping(self) -> None:
         try:

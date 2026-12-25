@@ -62,8 +62,9 @@ The operator of the project is responsible; contact and your rights are in the
 ### Switching off and deleting
 
 - **Withdraw consent** — switch "Basic" off. OBS deletes the installation ID and tells the server
-  to delete the record. If the server cannot be reached at that moment, the record disappears after
-  90 days at the latest. Agreeing again later creates a new ID.
+  to delete the record. If the server cannot be reached at that moment, OBS remembers the old ID
+  for this deletion only and tries again after every restart and about once a day, for 90 days at
+  most; by then the record has disappeared on its own. Agreeing again later creates a new ID.
 - **Reset ID** — replaces the ID with a new one and deletes the record of the old one.
 - **For good, by configuration** — for fleets and hosts without a user interface. OBS then sends
   nothing, not even a deletion request, and does not ask:
@@ -77,5 +78,5 @@ As an environment variable: `OBS_TELEMETRY__ENABLED=false`, in the `.env` of the
 `docker-compose.yml`: `OBS_TELEMETRY_ENABLED=false`. `true` does not turn the statistics on; that
 always takes the consent in the Admin GUI.
 
-Consent and ID belong to this installation: configuration export, import and a restored database
-do not carry them over.
+Consent and ID belong to this installation: configuration export and import, database backups
+(including `obs-admin db backup`) and a restored database do not carry them over.
