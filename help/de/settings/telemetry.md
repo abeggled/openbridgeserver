@@ -54,7 +54,7 @@ genau das JSON, das übertragen wird.
 Empfänger ist ausschließlich `telemetry.open-bridge.io`, ein Server des Projekts in der Schweiz
 (Infomaniak). Gesendet wird verschlüsselt, direkt nach der Zustimmung und danach alle 24 Stunden
 (± 2 Stunden). Die IP-Adresse wird dort nicht gespeichert. Pro Installation gibt es nur den
-jeweils letzten Stand, keinen Verlauf; nach 90 Tagen ohne Meldung wird er gelöscht. Veröffentlicht
+jeweils letzten Stand, keinen Verlauf; nach 90 Tagen ohne Meldung löscht ihn der nächste tägliche Löschlauf. Veröffentlicht
 werden nur zusammengefasste Zahlen, in denen Gruppen mit weniger als fünf Installationen nicht
 einzeln erscheinen.
 
@@ -66,8 +66,9 @@ Verantwortlich ist der Betreiber des Projekts; Kontakt und Rechte stehen in der
 - **Zustimmung zurückziehen** — „Basis“ ausschalten. OBS löscht die Installations-ID und weist
   den Server an, den Datensatz zu löschen. Ist der Server dabei nicht erreichbar, merkt sich OBS
   die alte ID nur für diese Löschung und versucht es nach jedem Neustart und etwa einmal täglich
-  erneut, höchstens 90 Tage lang; dann ist der Datensatz auch von selbst verschwunden. Eine spätere
-  Zustimmung erzeugt eine neue ID.
+  erneut. Nach 97 Tagen ohne Erfolg gibt OBS auf: Der Server löscht den Datensatz nach 90 Tagen ohne
+  Meldung beim nächsten täglichen Löschlauf selbst, die Woche mehr überbrückt ausgefallene Läufe.
+  Eine spätere Zustimmung erzeugt eine neue ID.
 - **ID zurücksetzen** — ersetzt die ID durch eine neue und löscht den Datensatz der alten.
 - **Dauerhaft per Konfiguration** — für Flotten und Server ohne Oberfläche. OBS sendet dann
   nichts, auch keine Löschanfrage, und stellt die Frage nicht:

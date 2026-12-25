@@ -574,13 +574,28 @@ async def test_id_reset_keeps_an_unconfirmed_deletion(make, server):
     assert restarted.state.installation_id not in (None, first, second)
 
 
-async def test_a_deletion_the_server_has_done_by_itself_is_dropped(make, server):
+@pytest.mark.parametrize(
+    ("age", "status", "still_pending"),
+    [
+        # The server's daily run may not have dropped the record yet.
+        (timedelta(days=90, minutes=10), 204, False),
+        (timedelta(days=90, minutes=10), 503, True),
+        (scheduler.DELETION_GIVE_UP_AFTER - timedelta(seconds=1), 503, True),
+        (scheduler.DELETION_GIVE_UP_AFTER, 503, False),
+        # However old: never given up without an attempt.
+        (timedelta(days=400), 204, False),
+    ],
+)
+async def test_an_old_deletion_is_tried_before_it_is_given_up(make, server, age, status, still_pending):
     service = await make()
-    await _withdraw_unconfirmed(service, server)
+    old_id = await _withdraw_unconfirmed(service, server)
     await service.stop()
-    restarted = await make(clock=lambda: NOW + scheduler.SERVER_RETENTION)
-    await _until(lambda: not restarted.state.pending_deletions)
-    assert len(server.requests) == 2
+    server.answer = lambda _request: httpx.Response(status)
+    restarted = await make(clock=lambda: NOW + age)
+    await _until(lambda: len(server.requests) == 3)
+    await _settle()
+    assert server.calls[2:] == [("DELETE", f"/v1/installations/{old_id}")]
+    assert bool(restarted.state.pending_deletions) is still_pending
 
 
 async def test_hard_off_keeps_a_pending_deletion_unsent(make, server):
@@ -599,7 +614,7 @@ async def test_a_completed_deletion_that_cannot_be_stored_stays_pending(make, se
     server.answer = lambda _request: httpx.Response(204)
     monkeypatch.setattr(service, "_save", AsyncMock(side_effect=RuntimeError("disk full")))
     await service._send_deletions()
-    assert "could not store a completed deletion" in caplog.text
+    assert "could not store a finished deletion" in caplog.text
     assert service.state.pending_deletions
 
 

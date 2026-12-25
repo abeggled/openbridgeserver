@@ -11,7 +11,8 @@ is logged on DEBUG and not repeated before the next regular one.
 
 A deletion the server has not confirmed yet is stored together with the
 withdrawal or ID reset that caused it. It is tried again after a restart and at
-the ping interval, until it succeeds or the server has dropped the record itself.
+the ping interval until it succeeds. It is given up only after a failed attempt at
+a time when the server has dropped the record itself.
 """
 
 from __future__ import annotations
@@ -37,8 +38,9 @@ SETTING_PREFIX = "telemetry."
 PING_INTERVAL_SECONDS = 24 * 60 * 60
 PING_JITTER_SECONDS = 2 * 60 * 60
 REQUEST_TIMEOUT_SECONDS = 5.0
-# The server drops a record by itself after this time without a ping.
-SERVER_RETENTION = timedelta(days=90)
+# The server drops a record by itself in the first daily run after 90 days without
+# a ping. The extra week covers runs that failed.
+DELETION_GIVE_UP_AFTER = timedelta(days=90 + 7)
 
 
 @dataclass(frozen=True)
@@ -283,8 +285,8 @@ class TelemetryService:
     async def _send_deletions(self) -> None:
         for deletion in self._state.pending_deletions:
             installation_id, since = deletion
-            expired = self._clock() - since >= SERVER_RETENTION
-            if not expired and not await self._request("DELETE", f"/v1/installations/{installation_id}"):
+            deleted = await self._request("DELETE", f"/v1/installations/{installation_id}")
+            if not deleted and self._clock() - since < DELETION_GIVE_UP_AFTER:
                 continue
             async with self._lock:
                 remaining = tuple(d for d in self._state.pending_deletions if d != deletion)
@@ -292,7 +294,7 @@ class TelemetryService:
                     await self._save(replace(self._state, pending_deletions=remaining))
                 except Exception:
                     # Still pending, so it is sent again: deleting twice does no harm.
-                    logger.exception("Telemetry: could not store a completed deletion")
+                    logger.exception("Telemetry: could not store a finished deletion")
 
     async def _ping(self) -> None:
         try:

@@ -53,7 +53,7 @@ transmitted.
 The only recipient is `telemetry.open-bridge.io`, a server of the project in Switzerland
 (Infomaniak). Data is sent encrypted, right after you agree and then every 24 hours (± 2 hours).
 The IP address is not stored there. Each installation has only its latest state and no history; it
-is deleted after 90 days without a report. Only aggregated numbers are published, and groups of
+is deleted by the next daily clean-up after 90 days without a report. Only aggregated numbers are published, and groups of
 fewer than five installations do not appear on their own.
 
 The operator of the project is responsible; contact and your rights are in the
@@ -63,8 +63,10 @@ The operator of the project is responsible; contact and your rights are in the
 
 - **Withdraw consent** — switch "Basic" off. OBS deletes the installation ID and tells the server
   to delete the record. If the server cannot be reached at that moment, OBS remembers the old ID
-  for this deletion only and tries again after every restart and about once a day, for 90 days at
-  most; by then the record has disappeared on its own. Agreeing again later creates a new ID.
+  for this deletion only and tries again after every restart and about once a day. After 97 days
+  without success OBS gives up: the server itself deletes the record in the next daily clean-up after
+  90 days without a report, and the extra week covers clean-ups that failed. Agreeing again later
+  creates a new ID.
 - **Reset ID** — replaces the ID with a new one and deletes the record of the old one.
 - **For good, by configuration** — for fleets and hosts without a user interface. OBS then sends
   nothing, not even a deletion request, and does not ask:
