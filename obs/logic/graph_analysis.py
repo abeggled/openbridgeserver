@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from obs.logic.cron_dialect import CronSyntaxError
+from obs.logic.cron_dialect import parse as parse_cron
+from obs.logic.cron_migration import is_rejected as cron_is_rejected
 from obs.logic.models import FlowData, LogicNode
 from obs.logic.registry import get_node_type
 
@@ -37,6 +40,8 @@ _TYPE_EXTRA_CONFIG_KEYS: dict[str, frozenset[str]] = {
     "datapoint_write": frozenset({"value_map"}),
     # Legacy thresholds GraphExecutor still falls back to; checked by `_heating_legacy_warnings`.
     "heating_circuit": frozenset({"temp_winter", "temp_summer"}),
+    # The expression croniter 6.2 rejected, kept by the cron migration (#1567).
+    "timer_cron": frozenset({"cron_rejected"}),
 }
 _HEATING_LEGACY_KEYS = ("temp_winter", "temp_summer")
 # Numbered keys, bounded by the runtime's own slot range rather than the node's current count: the
@@ -215,6 +220,18 @@ def config_schema_warnings(flow: FlowData) -> list[dict[str, str]]:
                 warnings.append(_unknown_config_field_warning(node.id, node.type, key, node_type.config_schema))
         if node.type == "heating_circuit":
             warnings.extend(_heating_legacy_warnings(node))
+        if node.type == "timer_cron" and isinstance(node.data.get("cron"), str):
+            try:
+                parse_cron(node.data["cron"])
+            except CronSyntaxError as exc:
+                warnings.append(_schema_warning(node.id, "cron_expression_invalid", f"Invalid cron expression: {exc}"))
+            else:
+                if cron_is_rejected(node.data):
+                    warnings.append(
+                        _schema_warning(
+                            node.id, "cron_expression_rejected", "croniter 6.2 rejected this expression: not scheduled until it is corrected."
+                        )
+                    )
         for key, field_schema in node_type.config_schema.items():
             if key not in node.data:
                 continue

@@ -1,4 +1,12 @@
-"""Contract tests for croniter — verifies the API surface used by obs.logic.manager."""
+"""Contract tests for croniter — the API surface and the input form OBS relies on.
+
+Since #1567 OBS parses Trigger expressions itself (``obs.logic.cron_dialect``) and
+hands croniter only a canonical form: six fields ``minute hour day month weekday
+second``, each ``*`` or an ascending list of plain numbers, never a list covering a
+whole field. These tests pin how croniter reads exactly that form, and how it
+steps across the transitions to and from daylight saving time, which stays with
+croniter (decision in #1567). A croniter bump that changes either fails here.
+"""
 
 from __future__ import annotations
 
@@ -11,122 +19,73 @@ croniter = pytest.importorskip("croniter", reason="croniter not installed")
 
 from croniter import croniter as Croniter
 
-
-class TestCroniterConstruction:
-    def test_basic_construction(self):
-        now = datetime.now(UTC)
-        it = Croniter("0 7 * * *", now)
-        assert it is not None
-
-    def test_every_minute_expression(self):
-        now = datetime.now(UTC)
-        it = Croniter("* * * * *", now)
-        assert it is not None
-
-    def test_complex_expression(self):
-        now = datetime.now(UTC)
-        it = Croniter("*/5 8-18 * * 1-5", now)
-        assert it is not None
-
-
-class TestCroniterScheduling:
-    def test_get_next_returns_datetime(self):
-        now = datetime(2024, 1, 1, 6, 0, 0, tzinfo=UTC)
-        it = Croniter("0 7 * * *", now)
-        next_dt = it.get_next(datetime)
-        assert isinstance(next_dt, datetime)
-
-    def test_get_next_is_in_future(self):
-        now = datetime(2024, 1, 1, 6, 0, 0, tzinfo=UTC)
-        it = Croniter("0 7 * * *", now)
-        next_dt = it.get_next(datetime)
-        assert next_dt > now
-
-    def test_get_next_matches_cron_expression(self):
-        # "0 7 * * *" → next fire is 07:00
-        now = datetime(2024, 1, 1, 6, 0, 0, tzinfo=UTC)
-        it = Croniter("0 7 * * *", now)
-        next_dt = it.get_next(datetime)
-        assert next_dt.hour == 7
-        assert next_dt.minute == 0
-
-    def test_get_next_called_twice_advances(self):
-        now = datetime(2024, 1, 1, 6, 0, 0, tzinfo=UTC)
-        it = Croniter("0 7 * * *", now)
-        first = it.get_next(datetime)
-        second = it.get_next(datetime)
-        assert second > first
-
-    def test_manager_pattern_wait_seconds_non_negative(self):
-        # Reproduces the exact usage in obs/logic/manager.py _cron_loop:
-        #   it = croniter(cron_expr, now)
-        #   next_dt = it.get_next(datetime)
-        #   wait_s = max(0.0, (next_dt - now).total_seconds())
-        now = datetime.now(UTC)
-        it = Croniter("*/5 * * * *", now)
-        next_dt = it.get_next(datetime)
-        wait_s = max(0.0, (next_dt - now).total_seconds())
-        assert wait_s >= 0.0
-        assert wait_s <= 300.0  # at most 5 minutes for */5 * * * *
-
+from obs.logic.cron_dialect import croniter_expression
 
 _ZURICH = ZoneInfo("Europe/Zurich")
+_CHATHAM = ZoneInfo("Pacific/Chatham")  # UTC+13:45 / +12:45: the repeated span starts at 02:45
 
 
 def _next(expr: str, start: datetime, count: int = 1) -> list[datetime]:
-    it = Croniter(expr, start)
+    """Fire times of the OBS expression *expr*, through its canonical form."""
+    it = Croniter(croniter_expression(expr), start)
     return [it.get_next(datetime) for _ in range(count)]
 
 
-class TestCroniter7Semantics:
-    """Meanings that changed in croniter 7 (#1444).
-
-    obs.logic.manager warns about the max-step form and refuses to schedule an
-    expression that cannot fire; these pin the library behaviour it relies on,
-    so the next major bump fails here instead of silently moving schedules.
-    """
-
+class TestCroniterApi:
     def test_exception_classes_are_exported(self):
         from croniter import CroniterBadCronError, CroniterBadDateError, CroniterError
 
         assert issubclass(CroniterBadCronError, CroniterError)
         assert issubclass(CroniterBadDateError, CroniterError)
 
-    def test_step_from_the_minute_maximum_means_that_minute_only(self):
-        start = datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH)
-        assert [dt.minute for dt in _next("59/15 * * * *", start, 3)] == [59, 59, 59]
+    def test_get_next_returns_an_aware_datetime_after_the_start(self):
+        start = datetime(2024, 1, 1, 6, 0, 0, tzinfo=UTC)
+        it = Croniter("0 7 * * * 0", start)
+        first = it.get_next(datetime)
+        assert isinstance(first, datetime)
+        assert first == datetime(2024, 1, 1, 7, 0, 0, tzinfo=UTC)
+        assert it.get_next(datetime) == datetime(2024, 1, 2, 7, 0, 0, tzinfo=UTC)
 
-    def test_step_from_the_weekday_maximum_means_that_weekday_only(self):
-        start = datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH)  # a Sunday
-        assert {dt.weekday() for dt in _next("0 0 * * 6/1", start, 3)} == {5}  # Saturday
-
-    def test_leading_zeros_do_not_change_the_max_step_meaning(self):
-        start = datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH)
-        assert [dt.minute for dt in _next("059/15 * * * *", start, 2)] == [59, 59]
-
-    def test_step_from_weekday_seven_still_covers_the_week(self):
-        # 7 (Sunday) is no maximum to croniter: 7/2 keeps meaning Sun, Tue, Thu, Sat,
-        # which is why obs.logic.manager does not warn about it.
-        start = datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH)  # a Sunday
-        assert [dt.weekday() for dt in _next("0 0 * * 7/2", start, 4)] == [1, 3, 5, 6]
-
-    def test_step_below_the_maximum_still_covers_the_field(self):
-        start = datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH)
-        assert [dt.minute for dt in _next("0/15 * * * *", start, 4)] == [15, 30, 45, 0]
-
-    def test_unsatisfiable_max_step_raises_bad_date(self):
+    def test_unsatisfiable_schedule_raises_bad_date(self):
         from croniter import CroniterBadDateError
 
         with pytest.raises(CroniterBadDateError):
-            _next("0 0 31/5 2 *", datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH))
+            Croniter("0 0 31 2 * 0", datetime(2026, 11, 15, 12, 3, tzinfo=_ZURICH)).get_next(datetime)
 
-    @pytest.mark.parametrize("expr", ["0 0 0 * * *", "٥ * * * *", "0 0 * * 1#0", "0 0 * * 1#7", ""])
-    def test_rejected_expressions_are_invalid(self, expr):
-        assert Croniter.is_valid(expr) is False
 
-    @pytest.mark.parametrize("expr", ["0 7 * * *", "*/15 * * * *", "0 8-17 * * 1-5", "0 0 * * 7", "0 0 1 1 *"])
-    def test_ordinary_expressions_stay_valid(self, expr):
-        assert Croniter.is_valid(expr) is True
+class TestCanonicalForm:
+    """croniter reads the canonical form as plain lists, the sixth field as the second."""
+
+    START = datetime(2026, 11, 15, 12, 3, 20, tzinfo=_ZURICH)  # a Sunday
+
+    def test_sixth_field_is_the_second(self):
+        assert [dt.strftime("%H:%M:%S") for dt in _next("*/20 * * * * *", self.START, 3)] == ["12:03:40", "12:04:00", "12:04:20"]
+
+    def test_five_fields_fire_at_second_zero(self):
+        assert [dt.strftime("%H:%M:%S") for dt in _next("*/5 * * * *", self.START, 2)] == ["12:05:00", "12:10:00"]
+
+    def test_list_from_a_wrapping_range(self):
+        # 50-10/15 is 50 and 05 in the dialect: croniter only sees "5,50".
+        assert croniter_expression("50-10/15 * * * *") == "5,50 * * * * 0"
+        assert [dt.minute for dt in _next("50-10/15 * * * *", self.START, 3)] == [5, 50, 5]
+
+    def test_single_value_of_a_step_from_the_field_maximum(self):
+        assert [dt.minute for dt in _next("59/15 * * * *", self.START, 2)] == [59, 59]
+
+    def test_day_and_weekday_lists_fire_on_either(self):
+        # The 13th or a Friday: 2026-11-20 (Fri), 2026-11-27 (Fri), 2026-12-04 (Fri), 2026-12-11 (Fri), 2026-12-13 (Sun)
+        fires = _next("0 0 13 * 5", self.START, 5)
+        assert [dt.date().isoformat() for dt in fires] == ["2026-11-20", "2026-11-27", "2026-12-04", "2026-12-11", "2026-12-13"]
+
+    def test_a_restricted_day_with_any_weekday_fires_on_that_day_only(self):
+        # 1, 11, 21, 31: November has no 31st.
+        assert [dt.day for dt in _next("0 0 */10 * *", self.START, 4)] == [21, 1, 11, 21]
+
+    def test_a_restricted_weekday_with_any_day_fires_on_that_weekday_only(self):
+        assert {dt.weekday() for dt in _next("0 0 * * 1-5", self.START, 10)} == {0, 1, 2, 3, 4}
+
+    def test_a_full_weekday_range_next_to_a_day_list_fires_daily(self):
+        assert croniter_expression("0 0 */5 * 0-6") == "0 0 * * * 0"
 
 
 class TestCroniterDstEuropeZurich:
@@ -150,3 +109,44 @@ class TestCroniterDstEuropeZurich:
         assert [first.hour, second.hour] == [2, 2]
         assert [first.utcoffset().total_seconds(), second.utcoffset().total_seconds()] == [7200, 3600]
         assert third.date().isoformat() == "2027-11-01"
+
+    def test_seconds_schedule_steps_through_the_repeated_hour(self):
+        start = datetime(2027, 10, 31, 0, 59, 50, tzinfo=UTC)  # 02:59:50 CEST, just before the change
+        first, second = _next("0 0 * * * *", start.astimezone(_ZURICH), 2)
+        # Compared as timestamps: PEP 495 never lets an ambiguous time equal one of another zone.
+        assert first.timestamp() == datetime(2027, 10, 31, 1, 0, tzinfo=UTC).timestamp()  # 02:00 CET, second pass
+        assert second.timestamp() == datetime(2027, 10, 31, 2, 0, tzinfo=UTC).timestamp()  # 03:00 CET
+
+
+class TestCroniterDstPacificChatham:
+    """A repeated span that starts within an hour: in Chatham 02:45-03:44 occurs twice (#1599).
+
+    Decision in #1599: OBS follows the rule above, a slot in the repeated span fires
+    in both offsets, also its first slot 02:45. croniter 6.2 and 7 skip the second
+    02:45 (but repeat 03:00-03:30), croniter 8 fires it. Strict on purpose: under
+    croniter 8 the test passes and so fails as XPASS until the upgrade (#1552)
+    removes the marker.
+    """
+
+    @pytest.mark.xfail(reason="croniter < 8 skips the second 02:45 in Chatham; remove with #1552", strict=True)
+    def test_first_slot_of_the_repeated_span_fires_in_both_offsets(self):
+        start = datetime(2026, 4, 5, 2, 20, tzinfo=_CHATHAM)
+        fires = [dt.isoformat() for dt in _next("*/15 2 * * *", start, 4)]
+        assert fires == [
+            "2026-04-05T02:30:00+13:45",
+            "2026-04-05T02:45:00+13:45",
+            "2026-04-05T02:45:00+12:45",
+            "2026-04-06T02:00:00+12:45",
+        ]
+
+    def test_later_slots_of_the_repeated_span_fire_in_both_offsets(self):
+        start = datetime(2026, 4, 5, 2, 50, tzinfo=_CHATHAM)
+        fires = [dt.isoformat() for dt in _next("*/15 3 * * *", start, 6)]
+        assert fires == [
+            "2026-04-05T03:00:00+13:45",
+            "2026-04-05T03:15:00+13:45",
+            "2026-04-05T03:30:00+13:45",
+            "2026-04-05T03:00:00+12:45",
+            "2026-04-05T03:15:00+12:45",
+            "2026-04-05T03:30:00+12:45",
+        ]

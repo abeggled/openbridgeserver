@@ -790,7 +790,7 @@ Decision and Mapping share the same condition operators: equals, not equal, grea
 | **Delay** | Trigger | Trigger | Delays a trigger by N seconds: when the delay has elapsed the sheet runs again and the output fires once. The output is a pulse, so a connected **Write Object** writes only then. Starts on a rising edge, on every single pulse (e.g. from a Change Filter or the Trigger block) and on every repeated true telegram of a directly connected Read Object; a new trigger while it is pending starts it over. The delay counts from the run that saw the trigger, so a slow block elsewhere on the sheet (e.g. API Client) does not lengthen it. A pending delay survives a save and a restart (and fires at once if its time has passed); disabling or deleting the sheet discards it. Its output may lead back to its own input without a Memory; a delay of at least one second begins a new logic cascade when it fires, so a blinker or keep-alive through data points keeps running. |
 | **Pulse** | Trigger | Out | Outputs "True" for N seconds, then "False"; the sheet runs again on both changes. Connect Out directly to the Value of a **Write Object**. Triggers like Delay; a new trigger during the pulse extends it (retriggerable, e.g. staircase lighting). The duration counts from the run that writes the start of the pulse: that run publishes it together with its other writes, after any slow block in it (e.g. API Client), and the data point still stays true for the full duration. A running pulse survives a save and a restart; deleting the sheet or the block ends it. |
 | **Countdown** | Start, Hours, Minutes, Seconds, Stop, Pause, Idle text | Hours, Minutes, Seconds, Text, Remaining (s), Progress (%), Running, Finished, Aborted | Counts a remaining time down and outputs it as numbers, as formatted text (`hh:mm:ss`, `mm:ss` or automatic) and as progress, at a configurable output interval. A start while it is running restarts it, is ignored, adds the time or restarts only if the new time is longer. Pause holds the remaining time. Finished fires once at 0, Aborted on a stop before that; both are pulses, so a connected **Write Object** writes only then. A running countdown survives a save and, by default, a restart (one that ended meanwhile fires Finished once afterwards); disabling or deleting the sheet discards it. |
-| **Trigger** | — | Trigger | Fires the graph on a schedule (cron format). Configurable via templates, a visual editor (min/hour/day/month/weekday), or direct expression entry. |
+| **Trigger** | — | Trigger | Fires the graph on a schedule (OBS cron dialect, optionally with seconds). Configurable via templates, a visual editor (sec/min/hour/day/month/weekday), or direct expression entry. |
 | **Operating hours** | Active, Reset | Hours | Counts operating hours while "Active" is true. Saved counter survives restarts. |
 | **Sensor Watchdog** | IN 1…N (1–10, configurable) | OUT 1…N, Fault text, Fault trigger | Monitors up to 10 inputs for missing new values. Each input has its own timeout and fault value; once an input has gone longer than its timeout without a new value, its output switches to the fault value and a one-shot Fault text/Fault trigger fires. Runs its own internal scheduler, so a timeout is detected autonomously even if nothing else happens elsewhere in the graph. |
 
@@ -887,18 +887,24 @@ The **Trigger** block fires graphs on a schedule. Three input methods that synch
 
 **1. Templates** — over 30 predefined schedules in 4 groups (minute intervals, hour intervals, daily, weekly/monthly)
 
-**2. Visual editor** — five fields: minute / hour / day / month / weekday
+**2. Visual editor** — six fields: second (optional) / minute / hour / day / month / weekday
 
-**3. Direct entry** — standard cron expression
+**3. Direct entry** — an expression in the OBS cron dialect: 5 fields, or 6 with the **second first**
 
 ```
 0 7 * * *         → daily at 07:00
 */15 * * * *      → every 15 minutes
 0 8 * * 1-5       → weekdays at 08:00
 0 6,18 * * *      → daily at 06:00 and 18:00
+0 22-2 * * *      → hourly from 22:00 to 02:00 (a range may wrap)
+30 0 7 * * *      → daily at 07:00:30
 ```
 
-For reference: [crontab.guru](https://crontab.guru) (link directly in the configuration panel)
+The editor checks the expression while it is typed and lists the next runs. OBS reads the
+expression itself, so its meaning does not depend on the croniter version: day and weekday both
+restricted fire on either, `59/15` is minute 59 only, `L`, `W`, `#`, `?`, a year field and `@daily`
+style aliases are not supported. For 5-field expressions [crontab.guru](https://crontab.guru)
+(linked in the configuration panel) explains the same meaning.
 
 ---
 

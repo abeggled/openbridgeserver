@@ -2406,14 +2406,15 @@
         "legendRange": "range",
         "legendList": "list",
         "exprLabel": "Expression (edit directly)",
-        "exprHint": "Fields: Minute · Hour · Day · Month · Weekday",
+        "exprHint": "Fields: [second] · minute · hour · day · month · weekday",
         "fields": {
           "min": "Min",
           "hour": "Hrs",
           "day": "Day",
           "month": "Mon",
           "weekday": "DoW",
-          "weekdayHint": "0-6 (0=Sun)"
+          "weekdayHint": "0-6 (0=Sun)",
+          "sec": "Sec"
         },
         "presets": {
           "everyMinute": "Every minute",
@@ -2449,6 +2450,28 @@
           "yearlyJan": "Once yearly (Jan 1st)",
           "yearlyApr": "Once yearly (Apr 1st)",
           "yearlyOct": "Once yearly (Oct 1st)"
+        },
+        "legendWrap": "across the field boundary (22–2 h)",
+        "secondsHint": "Leave Sec empty = second 0. With a second the expression has six fields, the second first.",
+        "nextRuns": "Next runs (system time zone):",
+        "rejected": "The earlier version rejected this expression; the Trigger never fired. It stays off until you change the expression.",
+        "fieldNames": {
+          "second": "Second",
+          "minute": "Minute",
+          "hour": "Hour",
+          "day": "Day",
+          "month": "Month",
+          "weekday": "Weekday"
+        },
+        "errors": {
+          "notText": "The expression must be text.",
+          "fieldCount": "5 fields (no second) or 6 fields (second first) expected.",
+          "unsupported": "{field}: “{token}” is not supported (L, W, #, ? and H do not exist in OBS cron).",
+          "invalidValue": "{field}: “{token}” is not a valid value.",
+          "outOfRange": "{field}: “{token}” is out of the allowed range.",
+          "invalidStep": "{field}: in “{token}” the step must be a whole number of at least 1.",
+          "emptyItem": "{field}: the list “{token}” has an empty item.",
+          "noFutureMatch": "This schedule never matches again (e.g. February 31)."
         }
       },
       "mathFormula": {
