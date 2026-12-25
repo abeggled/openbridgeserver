@@ -510,11 +510,18 @@ class GraphExecutor:
 
         def hands_on(source: str, handle: str) -> bool:
             """*source*'s *handle* is true and carries an impulse: the impulse makes
-            it true, or it stays true and one of its inputs carries one."""
+            it true, or it stays true and one of its inputs carries one. A Gate
+            passes on only what comes in at its data input, and only while open."""
             key = (source, handle)
             if key not in handing_on:
                 handing_on[key] = False  # a loop back to here carries nothing
                 wired = edge_map.get(source, {}) if source in nodes else {}
+                if source in nodes and nodes[source].type == "gate":
+                    enable = wired.get("enable")
+                    open_ = self._to_bool(outputs.get(enable[0], {}).get(enable[1]) if enable else None) != bool(
+                        nodes[source].data.get("negate_enable")
+                    )
+                    wired = {port: origin for port, origin in wired.items() if port == "in" and open_}
                 handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
                     not self._to_bool(at_rest(source, handle)) or any(hands_on(*origin) for origin in wired.values())
                 )

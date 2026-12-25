@@ -1392,6 +1392,76 @@ async def test_a_gate_hands_on_an_impulse_only_while_it_is_open(gate_open):
         assert len(sheet.sent) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_open", [False, True])
+async def test_a_gate_passes_on_what_its_data_input_carries_only_while_open(gate_open):
+    """Closed, a Gate keeps an impulse at its data input from the alarm; open, it passes on one
+    that an OR beside a true object carries (review round 13 of #1591)."""
+    flow = _flow(
+        [
+            node("cron", "timer_cron", {"cron": "0 12 * * *"}),
+            node("either", "or"),
+            node("enabled", "const_value", {"value": str(gate_open).lower(), "data_type": "bool"}),
+            node("gate", "gate", {"closed_behavior": "retain"}),
+        ],
+        [
+            edge("cron", "either", "trigger", "in1"),
+            edge("ra", "either", "value", "in2"),
+            edge("either", "gate", "out", "in"),
+            edge("enabled", "gate", "value", "enable"),
+            edge("gate", "aa", "out", "alarm"),
+        ],
+    )
+    flow.edges[:] = [e for e in flow.edges if (e.source, e.target) != ("ra", "aa")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    if not gate_open:
+        # Let the Gate hold a true while it is still open, then close it.
+        flow.nodes[[n.id for n in flow.nodes].index("enabled")].data["value"] = "true"
+    await sheet.event(ALARM_DP, False)
+    await sheet.event(ALARM_DP, True)
+    flow.nodes[[n.id for n in flow.nodes].index("enabled")].data["value"] = str(gate_open).lower()
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert (acknowledged["gate"]["out"], acknowledged["aa"]["acked"], len(sheet.sent)) == (True, True, 1)
+
+    result = await sheet.run(_cron_fire_overrides(["cron"]))
+    assert (result["either"]["out"], result["gate"]["out"]) == (True, True)
+    assert (result["aa"]["unacked"], len(sheet.sent)) == (gate_open, 2 if gate_open else 1)
+
+
+@pytest.mark.asyncio
+async def test_a_closed_gate_stops_a_direct_impulse_at_its_data_input():
+    """Review round 13 of #1591: Cron straight into a closed Gate that holds a true."""
+    flow = _flow(
+        [
+            node("cron", "timer_cron", {"cron": "0 12 * * *"}),
+            node("gate", "gate", {"closed_behavior": "retain", "negate_enable": True}),
+            node("combine", "and"),
+        ],
+        [
+            edge("cron", "gate", "trigger", "in"),
+            edge("ra", "gate", "value", "enable"),
+            edge("gate", "combine", "out", "in1"),
+            edge("ra", "combine", "value", "in2"),
+            edge("combine", "aa", "out", "alarm"),
+        ],
+    )
+    flow.edges[:] = [e for e in flow.edges if (e.source, e.target) != ("ra", "aa")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    pulse = _cron_fire_overrides(["cron"])
+    warm = await sheet.run(pulse)
+    assert (warm["gate"]["out"], warm["combine"]["out"], sheet.sent) == (True, False, [])
+    alarm = await sheet.event(ALARM_DP, True)
+    assert (alarm["gate"]["out"], alarm["aa"]["unacked"], len(sheet.sent)) == (True, True, 1)
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert (acknowledged["aa"]["acked"], acknowledged["aa"]["unacked"]) == (True, False)
+
+    result = await sheet.run(pulse)
+    assert (result["gate"]["out"], result["combine"]["out"], result["aa"]["unacked"]) == (True, True, False)
+    sheet.backdate(6)
+    await sheet.run(TICK)
+    assert len(sheet.sent) == 1
+
+
 # ── Review round 8 of #1591 ────────────────────────────────────────────────
 
 
