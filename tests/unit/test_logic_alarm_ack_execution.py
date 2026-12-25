@@ -1157,6 +1157,20 @@ async def test_a_pulse_while_the_alarm_is_open_starts_no_new_episode():
         ),
         # ... and an edge from a block that no longer exists carries nothing.
         ([], [edge("ghost", "aa", "out", "alarm")], {"ghost": {"out": True}}, (False, False)),
+        # An alarm's acknowledgement and a countdown's end are impulses as well (review round 15).
+        ([node("up", "alarm_ack", {})], [edge("up", "aa", "acked", "alarm")], {"up": {"acked": True}}, (True, True)),
+        (
+            [node("cd", "countdown", {}), node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("or", "or", {})],
+            [edge("cd", "or", "finished", "in1"), edge("ra", "or", "value", "in2"), edge("or", "aa", "out", "alarm")],
+            {"cd": {"finished": True}, "ra": {"value": True}, "or": {"out": True}},
+            (False, True),
+        ),
+        (
+            [node("cd", "countdown", {})],
+            [edge("cd", "aa", "aborted", "alarm")],
+            {"cd": {"aborted": True}},
+            (True, True),
+        ),
         # ... and an idle Trigger has not fired.
         (
             [node("ra", "datapoint_read", {"datapoint_id": ALARM_DP}), node("cron", "timer_cron", {}), node("or", "or", {})],
@@ -1599,6 +1613,37 @@ async def test_an_independent_calendar_cannot_block_the_alarm_scheduler(with_cal
             await asyncio.gather(run, waiting, return_exceptions=True)
     assert len(sheet.sent) == 2
     assert (requests, before_release) == ([], 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked", [False, True])
+async def test_acked_output_acknowledges_a_second_alarm(linked):
+    """An alarm's "Quittiert" acknowledges the alarm after it (review round 15 of #1591)."""
+    acknowledgement = edge("aa", "relay", "acked", "ack") if linked else edge("rq", "relay", "value", "ack")
+    flow = _flow(
+        [node("relay", "alarm_ack", {"message": "Eskalation", "interval_min": 5})],
+        [
+            edge("ra", "relay", "value", "alarm"),
+            acknowledgement,
+            edge("relay", "notify", "notify", "trigger"),
+            edge("relay", "notify", "text", "message"),
+        ],
+    )
+    flow.edges[:] = [e for e in flow.edges if (e.source, e.target) != ("aa", "notify")]
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    await sheet.event(ACK_DP, False)
+    start = await sheet.event(ALARM_DP, True)
+    assert (start["aa"]["unacked"], start["relay"]["unacked"], sheet.sent) == (True, True, ["Eskalation"])
+
+    result = await sheet.event(ACK_DP, True)
+    assert (result["aa"]["acked"], result["aa"]["unacked"]) == (True, False)
+    relay = result["relay"]
+    if relay["unacked"]:
+        state = sheet.manager._hysteresis[GRAPH]["relay"]
+        last = datetime.fromisoformat(state["last_notify"]) - timedelta(minutes=6)
+        state.update(last_notify=last.isoformat(), next_due=(last + timedelta(minutes=5)).isoformat())
+        await sheet.run({"relay": {"_tick": True}})
+    assert (relay.get("acked"), relay["unacked"], sheet.sent) == (True, False, ["Eskalation"])
 
 
 # ── Review round 8 of #1591 ────────────────────────────────────────────────

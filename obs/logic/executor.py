@@ -106,10 +106,20 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
 # resting value between its pulses that says nothing about an alarm (#1588).
 _ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
 # Outputs that are true only in the run of their event: a Trigger's pulse, an
-# edge, a ``changed`` output, an alarm's report. On an ``alarm`` input each of their true values is
+# edge, a ``changed`` output, an alarm's report or acknowledgement, the end of a
+# countdown. On an ``alarm`` input each of their true values is
 # a new alarm, and their resting false between two events is no all-clear.
 _ALARM_PULSE_OUTPUTS = frozenset(
-    {("timer_cron", "trigger"), ("timer_delay", "trigger"), ("edge_detect", "rising"), ("edge_detect", "falling"), ("alarm_ack", "notify")}
+    {
+        ("timer_cron", "trigger"),
+        ("timer_delay", "trigger"),
+        ("edge_detect", "rising"),
+        ("edge_detect", "falling"),
+        ("alarm_ack", "notify"),
+        ("alarm_ack", "acked"),
+        ("countdown", "finished"),
+        ("countdown", "aborted"),
+    }
 )
 # Blocks without state between an impulse and an alarm input: evaluating them
 # once more, with the impulse at rest, tells whether it reached the input.
