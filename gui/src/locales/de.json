@@ -2152,6 +2152,7 @@
       "api_client": "API Client",
       "mcp_tool": "MCP Tool",
       "hems_surplus": "Überschussregelung",
+      "alarm_ack": "Alarm mit Quittierung",
       "countdown": "Countdown"
     },
     "selectGraph": "— Logikblatt wählen —",
@@ -3062,6 +3063,18 @@
         },
         "releaseStateHint": "Zustand der Freigabe im letzten Lauf (nur im Debug-Modus, live aktualisiert)"
       },
+      "alarm_ack": {
+        "message": "Meldungstext",
+        "interval_min": "Wiederholintervall (Minuten)",
+        "max_repeats": "Maximale Wiederholungen (0 = unbegrenzt)",
+        "clear_mode": "Wenn der Alarm vor der Quittierung endet",
+        "clear_modeOptions": {
+          "latching": "Alarm bleibt bis zur Quittierung bestehen",
+          "auto": "Alarm erlischt von selbst"
+        },
+        "ack_message": "Meldung bei Quittierung (leer = keine)",
+        "end_message": "Meldung bei Alarmende (leer = keine)"
+      },
       "countdown": {
         "restart_policy": "Bei erneutem Start",
         "restart_policyOptions": {
@@ -3162,6 +3175,15 @@
         "warning": "Warnung",
         "release": "Freigabe"
       },
+      "alarmAck": {
+        "alarm": "Alarm",
+        "ack": "Quittierung",
+        "interval": "Intervall (min)",
+        "notify": "Melden",
+        "unacked": "Unquittiert",
+        "count": "Anzahl",
+        "acked": "Quittiert"
+      },
       "countdown": {
         "start": "Start",
         "hours": "Stunden",
@@ -3229,6 +3251,7 @@
       "ical": "Lädt ein iCal-/ICS-File von einer URL und wertet Termine aus. RAW-Ausgang liefert den rohen Kalendertext. Pro Filter gibt es 4 Ausgänge: Array (alle Termine), Nächstes Datum, Morgen (Bool), Heute (Bool). Filter können auf Summary, Location und/oder Description angewendet werden.",
       "api_client": "Sendet HTTP-Anfragen (GET/POST/PUT…) an externe APIs. Trigger-Eingang steuert die Ausführung.",
       "hems_surplus": "HEMS Lite: verteilt den am Netzanschlusspunkt gemessenen Überschuss nach Priorität auf mehrere Verbraucher — stufenlos (0–100 %), Ein/Aus oder als einmaliger Trigger. Die Reihenfolge der Liste ist die Priorität; sinkt das Budget, wird von unten nach oben reduziert. Bei ungültigem oder veraltetem Zählerwert gehen alle Ausgänge in den sicheren Zustand (0 %, aus, kein Trigger). Jeder Verbraucher hat einen eigenen Eingang „Freigabe“; ein gesperrter Verbraucher wird bei der Verteilung übersprungen und behält seine Position.",
+      "alarm_ack": "Meldet einen aktiven Alarm im eingestellten Intervall wiederholt, bis er quittiert wird. Ein Alarm beginnt, wenn der Eingang Alarm wahr wird. Die Quittierung zählt, wenn der Eingang Quittierung von falsch auf wahr wechselt. Ein neuer Alarm nach der Quittierung meldet wieder von vorn. Der Baustein arbeitet mit einem eigenen Scheduler, unabhängig von anderen Ereignissen im Graphen. Ein offener Alarm übersteht einen Neustart und ein erneutes Speichern, ohne neu gemeldet zu werden.",
       "countdown": "Zählt eine Restzeit herunter und gibt sie als Zahl und als Text aus; löst bei Ablauf aus."
     },
     "graphPicker": {

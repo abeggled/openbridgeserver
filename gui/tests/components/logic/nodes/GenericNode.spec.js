@@ -110,6 +110,19 @@ describe('GenericNode — handles', () => {
     expect(sources.length).toBe(2)
   })
 
+  it('shows "Alarm mit Quittierung" with its four inputs and six outputs (#1588)', async () => {
+    const w = await mountGN('alarm_ack')
+    await flushPromises()
+    expect(w.find('.gn-title').text()).toBe('Alarm mit Quittierung')
+    const targets = w.findAll('.handle').filter(h => h.attributes('data-type') === 'target')
+    const sources = w.findAll('.handle').filter(h => h.attributes('data-type') === 'source')
+    expect(targets.map(h => h.attributes('data-id'))).toEqual(['alarm', 'ack', 'message', 'interval'])
+    expect(sources.map(h => h.attributes('data-id'))).toEqual(['notify', 'text', 'active', 'unacked', 'count', 'acked'])
+    for (const label of ['Quittierung', 'Intervall (min)', 'Melden', 'Unquittiert', 'Anzahl', 'Quittiert']) {
+      expect(w.text()).toContain(label)
+    }
+  })
+
   it('shows "Flankenerkennung" label and renders 2 target + 3 source handles for edge_detect', async () => {
     const w = await mountGN('edge_detect')
     await flushPromises()

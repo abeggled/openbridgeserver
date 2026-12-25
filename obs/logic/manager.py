@@ -42,8 +42,8 @@ import httpx
 
 from obs.core.json import jsonable
 from obs.core.url_values import encode_url_value
+from obs.logic import alarm_ack, hems_surplus
 from obs.logic import countdown as countdown_engine
-from obs.logic import hems_surplus
 from obs.logic.cron_dialect import croniter_expression as cron_croniter_expression
 from obs.logic.cron_dialect import schedule_problem as cron_schedule_problem
 from obs.logic.cron_migration import is_rejected as cron_is_rejected
@@ -292,6 +292,7 @@ _INIT_EXCLUDED_NODE_TYPES = frozenset(
         "statistics",
         "avg_multi",
         "sensor_watchdog",
+        "alarm_ack",
         "min_max_tracker",
         "consumption_counter",
         "heating_circuit",
@@ -875,6 +876,50 @@ def _contains_opaque_tag(v: Any) -> bool:
         elif isinstance(current, list):
             pending.extend(current)
     return False
+
+
+def _host_check_config_sig(host: str, timeout_s: float, count: int) -> str:
+    """The settings a stored host_check result belongs to."""
+    return f"{host}\0{timeout_s:g}\0{count}"
+
+
+def _outside_writes_scope(flow: FlowData, writes_from: str | None) -> frozenset[str]:
+    """The blocks a run of *writes_from*'s own clock leaves alone: all not downstream of it."""
+    if writes_from is None:
+        return frozenset()
+    edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
+    return frozenset(node.id for node in flow.nodes) - _downstream_closure({writes_from}, edges)
+
+
+class _ScopedState:
+    """A run's view of a per-node state dict that keeps the blocks outside its scope unchanged.
+
+    Those blocks run on a copy of their state, which the run drops; the others
+    share the live entries. ``commit`` brings over only the entries the run
+    itself replaced or removed, so a run of the same sheet that overlapped
+    with it keeps what it wrote.
+    """
+
+    def __init__(self, live: dict[str, Any], outside: frozenset[str]) -> None:
+        self.live = live
+        self.outside = outside
+        self.view = dict(live)
+        self.view.update(_safe_deepcopy_state({key: value for key, value in live.items() if key in outside}))
+        self._initial = {key: value for key, value in self.view.items() if key not in outside}
+
+    def commit(self) -> None:
+        for key, value in self.view.items():
+            if key not in self.outside and self._initial.get(key, _NO_STATE) is not value:
+                self.live[key] = value
+        for key in self._initial.keys() - self.view.keys():
+            self.live.pop(key, None)
+
+
+_NO_STATE = object()
+
+
+def _scoped(live: dict[str, Any], outside: frozenset[str]) -> _ScopedState | None:
+    return _ScopedState(live, outside) if outside else None
 
 
 def _safe_deepcopy_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -1994,6 +2039,8 @@ class LogicManager:
         self._hems_waking: set[tuple[str, str]] = set()
         # The sheet run currently executing for each (graph id, node id).
         self._hems_runs: dict[tuple[str, str], asyncio.Future] = {}  # type: ignore[type-arg]
+        # alarm_ack repetition runs in flight; never cut short (see _alarm_ack_run).
+        self._alarm_runs: dict[tuple[str, str], asyncio.Future] = {}  # type: ignore[type-arg]
         # Runs (by run tag) that acted outside the graph; see _undo_hems_run.
         self._hems_acted_runs: set[object] = set()
         self._hems_run_ids = itertools.count(1)
@@ -2210,10 +2257,12 @@ class LogicManager:
         # Let them handle the cancellation (a pulse end still due is marked so)
         # before their state is persisted below.
         await asyncio.gather(*timer_tasks, return_exceptions=True)
-        # A HEMS, timer or countdown run in flight is never cut short (see
+        # A HEMS, timer, alarm or countdown run in flight is never cut short (see
         # _hems_run): let it finish before the bus goes away, within a bound.
         countdown_runs = itertools.chain.from_iterable(self._countdown_runs.values())
-        if runs := [run for run in (*self._hems_runs.values(), *self._timer_runs.values(), *countdown_runs) if not run.done()]:
+        if runs := [
+            run for run in (*self._hems_runs.values(), *self._timer_runs.values(), *self._alarm_runs.values(), *countdown_runs) if not run.done()
+        ]:
             _done, pending = await asyncio.wait(runs, timeout=_HEMS_STOP_TIMEOUT_S)
             for run in pending:
                 run.cancel()  # past the bound: it must not publish once the bus is gone
@@ -4152,6 +4201,21 @@ class LogicManager:
                         name,
                         node.id[:8],
                     )
+                elif node.type == "alarm_ack":
+                    key = (graph_id, node.id)
+                    if key in self._cron_tasks and not self._cron_tasks[key].done():
+                        continue  # already running
+                    task = asyncio.create_task(
+                        self._alarm_ack_loop(graph_id, node.id),
+                        name=f"alarm-ack-{graph_id[:8]}-{node.id[:8]}",
+                    )
+                    self._cron_tasks[key] = task
+                    logger.info(
+                        "Alarm acknowledgement scheduled: graph=%s (%s) node=%s",
+                        graph_id[:8],
+                        name,
+                        node.id[:8],
+                    )
                 elif node.type == "hems_surplus":
                     key = (graph_id, node.id)
                     if key in self._cron_tasks and not self._cron_tasks[key].done():
@@ -4281,6 +4345,114 @@ class LogicManager:
             except Exception:
                 logger.exception("Sensor watchdog loop error graph=%s node=%s", graph_id[:8], node_id[:8])
                 await asyncio.sleep(60)  # back-off on unexpected errors
+
+    async def _alarm_ack_loop(self, graph_id: str, node_id: str) -> None:
+        """Sends the repetitions of an alarm_ack node until its alarm is acknowledged (#1588).
+
+        The block plans its next repetition in its node state (``next_due``,
+        see ``obs.logic.alarm_ack``); this loop sleeps until then and runs the
+        sheet with the block's ``_tick`` override, the only run in which a
+        repetition is sent. Without an open alarm it only looks again every
+        ``_IDLE_S`` seconds: an alarm starts with an event of its own. The plan
+        is read anew on every wake, so an acknowledgement or a changed interval
+        applies without a reload, and a plan restored after a restart that lies
+        in the past fires once at once, without catching up. An alarm restored as
+        open is compared with its input once at the start, whether a repetition
+        is planned or not, so one that cleared by itself while the server was
+        down ends (with its end message) instead of staying active. A
+        repetition still to come is not brought forward by it. The loop's runs
+        act only downstream of the block (see ``writes_from``).
+        """
+        _IDLE_S = 30.0
+        reconcile = True
+        while True:
+            try:
+                state = self._hysteresis.get(graph_id, {}).get(node_id, {})
+                due = alarm_ack.next_due(state) if isinstance(state, dict) else None
+                wait_s = _IDLE_S if due is None else min(_IDLE_S, (due - datetime.now(UTC)).total_seconds())
+                reconciling = reconcile and isinstance(state, dict) and bool(state.get("active"))
+                reconcile = False
+                if reconciling:
+                    # Whatever the plan says: a repetition still to come is not
+                    # brought forward, the block repeats only once it is due.
+                    wait_s = 0
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                    continue
+                entry = self._graphs.get(graph_id)
+                if entry and entry[1]:  # still exists and enabled
+                    g_name, _, flow = entry
+                    await self._alarm_ack_run(graph_id, node_id, g_name, flow)
+                    logger.debug("Alarm acknowledgement graph %s (%s) node %s repeated", graph_id[:8], g_name, node_id[:8])
+                    after = self._hysteresis.get(graph_id, {}).get(node_id, {})
+                    if not reconciling and alarm_ack.next_due(after) == due:
+                        # The run did not take the repetition (failed or held back): no busy loop.
+                        await asyncio.sleep(_IDLE_S)
+                else:
+                    await asyncio.sleep(_IDLE_S)
+
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Alarm acknowledgement loop error graph=%s node=%s", graph_id[:8], node_id[:8])
+                await asyncio.sleep(60)  # back-off on unexpected errors
+
+    async def _alarm_ack_run(self, graph_id: str, node_id: str, name: str, flow: FlowData) -> None:
+        """Run the sheet for an alarm_ack repetition — one run per node at a time, never cut short.
+
+        The block counts the repetition and plans the next one before the
+        notification goes out, so a reload that cancelled the run between the
+        two would lose that repetition: the last one of ``max_repeats`` would
+        never be sent. See ``_exclusive_node_run``.
+        """
+        await self._exclusive_node_run(
+            self._alarm_runs, (graph_id, node_id), name, flow, {"_tick": True}, "Alarm acknowledgement", writes_from=node_id
+        )
+
+    async def _exclusive_node_run(
+        self,
+        runs: dict[tuple[str, str], asyncio.Future],  # type: ignore[type-arg]
+        key: tuple[str, str],
+        name: str,
+        flow: FlowData,
+        node_overrides: dict[str, Any],
+        label: str,
+        *,
+        on_start: Callable[[], None] | None = None,
+        on_finish: Callable[[], None] | None = None,
+        writes_from: str | None = None,
+    ) -> None:
+        """Run a sheet for one node's own clock (hems_surplus, alarm_ack): one run per node at a time, never cut short.
+
+        The run is its own task: cancelling the loop or wake that started it
+        leaves the run going to the end, and a loop restarted meanwhile waits
+        for it instead of running the sheet a second time in parallel.
+        """
+        # Re-checked after every wait: another waiter may have started a run meanwhile.
+        while (previous := runs.get(key)) is not None and not previous.done():
+            await asyncio.wait({previous})  # its outcome is logged by its own callback
+        if on_start is not None:
+            on_start()
+        scope = {} if writes_from is None else {"writes_from": writes_from}
+        run = asyncio.ensure_future(self._execute_graph(key[0], name, flow, {key[1]: node_overrides}, **scope))
+        runs[key] = run
+        run.add_done_callback(lambda done: self._exclusive_node_run_finished(runs, key, done, label, on_finish))
+        await asyncio.wait({run})  # never cancels the run; a failure is logged once, by the callback
+
+    @staticmethod
+    def _exclusive_node_run_finished(
+        runs: dict[tuple[str, str], asyncio.Future],  # type: ignore[type-arg]
+        key: tuple[str, str],
+        run: asyncio.Future,  # type: ignore[type-arg]
+        label: str,
+        on_finish: Callable[[], None] | None = None,
+    ) -> None:
+        if on_finish is not None:
+            on_finish()
+        if runs.get(key) is run:
+            del runs[key]
+        if not run.cancelled() and (exc := run.exception()) is not None:
+            logger.error("%s run error graph=%s node=%s", label, key[0][:8], key[1][:8], exc_info=exc)
 
     async def _hems_loop(self, graph_id: str, node_id: str) -> None:
         """Periodically re-evaluates a hems_surplus node so it regulates without any event.
@@ -5365,9 +5537,15 @@ class LogicManager:
         debug_input_capture: dict[str, dict[str, dict[str, Any]]] | None = None,
         *,
         obsolete_report: dict[str, Any] | None = None,
+        writes_from: str | None = None,
         countdown_order: int | None = None,
     ) -> dict[str, Any]:
         """Run a sheet; {} when a save made the run obsolete (or it failed).
+
+        *writes_from* limits the run's actions (Write Objects, value sequences,
+        delay and pulse timers) to those downstream of that node: the run of a
+        block's own clock (alarm_ack) must not repeat what the sheet's other
+        branches do.
 
         *obsolete_report* learns whether the run was obsolete ("obsolete") and
         whether it had acted outside the graph before that or before it was
@@ -5397,6 +5575,7 @@ class LogicManager:
                 debug_overrides,
                 debug_input_capture,
                 run_tag=run_tag,
+                writes_from=writes_from,
                 countdown_run=countdown_run,
             )
         except _ObsoleteGraphExecution:
@@ -5497,31 +5676,23 @@ class LogicManager:
     async def _hems_run(self, graph_id: str, node_id: str, name: str, flow: FlowData, *, waking: bool) -> None:
         """Run the sheet for a hems_surplus node — one run per node at a time, never cut short.
 
-        Shielded: a save (reload/invalidate) cancels the loop or wake that
-        started it, but the run itself must finish — the block records its
-        outputs as sent before the Write Objects publish them. A loop restarted
-        meanwhile waits for it instead of running the sheet a second time in
-        parallel. An early-wake run stays marked (``_hems_waking``) until it
-        has finished, so it schedules its own follow-up wake.
+        Shielded (see ``_exclusive_node_run``): a save cancels the loop or wake
+        that started it, but the run itself must finish — the block records its
+        outputs as sent before the Write Objects publish them. An early-wake run
+        stays marked (``_hems_waking``) until it has finished, so it schedules
+        its own follow-up wake.
         """
         key = (graph_id, node_id)
-        # Re-checked after every wait: another waiter may have started a run meanwhile.
-        while (previous := self._hems_runs.get(key)) is not None and not previous.done():
-            await asyncio.wait({previous})  # its outcome is logged by _hems_run_finished
-        if waking:
-            self._hems_waking.add(key)
-        run = asyncio.ensure_future(self._execute_graph(graph_id, name, flow, {node_id: {}}))
-        self._hems_runs[key] = run
-        run.add_done_callback(lambda done: self._hems_run_finished(key, done, waking))
-        await asyncio.wait({run})  # never cancels the run; a failure is logged once, by the callback
-
-    def _hems_run_finished(self, key: tuple[str, str], run: asyncio.Future, waking: bool) -> None:  # type: ignore[type-arg]
-        if waking:
-            self._hems_waking.discard(key)
-        if self._hems_runs.get(key) is run:
-            del self._hems_runs[key]
-        if not run.cancelled() and (exc := run.exception()) is not None:
-            logger.error("HEMS surplus run error graph=%s node=%s", key[0][:8], key[1][:8], exc_info=exc)
+        await self._exclusive_node_run(
+            self._hems_runs,
+            key,
+            name,
+            flow,
+            {},
+            "HEMS surplus",
+            on_start=(lambda: self._hems_waking.add(key)) if waking else None,
+            on_finish=(lambda: self._hems_waking.discard(key)) if waking else None,
+        )
 
     async def _execute_graph_impl(
         self,
@@ -5535,6 +5706,7 @@ class LogicManager:
         *,
         run_tag: int,
         countdown_run: int,
+        writes_from: str | None = None,
     ) -> dict[str, Any]:
         execute_now = datetime.now(UTC)
         execution_started = perf_counter()
@@ -5548,7 +5720,13 @@ class LogicManager:
         ical_app_config = dict(self._app_config)
         # One instant for every ###VAR### of this logic run (#1301).
         api_time_snapshot = make_time_snapshot(ical_app_config, execute_now)
-        graph_state = self._node_state.setdefault(graph_id, {})
+        # The run of a block's own clock (writes_from, alarm_ack) acts only on
+        # that block's branch: the other branches send no request, packet or
+        # message, start no value sequence or timer and write nothing, and
+        # their state stays as it was, for the next run of their own events.
+        outside_scope = _outside_writes_scope(flow, writes_from)
+        scoped_node_state = _scoped(self._node_state.setdefault(graph_id, {}), outside_scope)
+        graph_state = self._node_state[graph_id] if scoped_node_state is None else scoped_node_state.view
         # One level per pulse for every pass of this run.
         active_pulses = self._active_pulses(graph_id)
         # What every countdown shows in all passes of this run, read right before the first
@@ -5731,6 +5909,16 @@ class LogicManager:
 
             executor.run_tag = run_tag
             executor.active_pulses = active_pulses
+            # The inputs the real events of this run reach; Read Objects seeded
+            # from the registry are context. None for a manual run.
+            executor.event_input_handles = (
+                _fresh_input_handles(
+                    {node_id: {**overrides.get(node_id, {}), **debug_overrides.get(node_id, {})} for node_id in {*overrides, *debug_overrides}},
+                    flow.edges,
+                )
+                if overrides or debug_overrides
+                else None
+            )
             executor.countdowns = countdown_views
             executor.resting = resting
             if own_countdown_run:
@@ -5934,7 +6122,14 @@ class LogicManager:
                 }
 
         # ── Pre-fetch iCal URLs (refresh only when cache is stale) ───────────
-        hyst = self._hysteresis.setdefault(graph_id, {})
+        scoped_hyst = _scoped(self._hysteresis.setdefault(graph_id, {}), outside_scope)
+        hyst = self._hysteresis[graph_id] if scoped_hyst is None else scoped_hyst.view
+
+        def _commit_scoped_state() -> None:
+            for scoped in (scoped_hyst, scoped_node_state):
+                if scoped is not None:
+                    scoped.commit()
+
         refreshed_ical_nodes: set[str] = set()
         ical_variable_errors: dict[str, str] = {}
 
@@ -5944,7 +6139,9 @@ class LogicManager:
                     cached.pop(key, None)
 
         for node in flow.nodes:
-            if node.type != "ical":
+            if node.type != "ical" or node.id in outside_scope:
+                # A block outside the run's scope keeps its calendar as it is: the
+                # run of an alarm's clock must not wait for an unrelated download.
                 continue
             url = (node.data.get("url") or "").strip()
             if not url:
@@ -6238,6 +6435,7 @@ class LogicManager:
                 "datapoint_write",
                 "edge_detect",
                 "hems_surplus",
+                "alarm_ack",
             }
         }
         # Keyed on every pulse origin, not just change_filter: the correction
@@ -6308,6 +6506,7 @@ class LogicManager:
         except Exception:
             logger.exception("Graph %s (%s) execution error", graph_id, name)
             self._undo_hems_run(graph_id, flow, run_tag)  # nothing was published
+            _commit_scoped_state()
             return {}
 
         for ical_error_id, ical_error in ical_variable_errors.items():
@@ -7206,6 +7405,7 @@ class LogicManager:
                         ("statistics", "value"),
                         ("memory", "in"),
                         ("edge_detect", "in"),
+                        ("alarm_ack", "alarm"),
                         ("min_max_tracker", "value"),
                         ("consumption_counter", "value"),
                         ("heating_circuit", "value"),
@@ -7238,7 +7438,10 @@ class LogicManager:
                         if (
                             target_type
                             and trigger_ports
-                            and target_type_name != "memory"
+                            # alarm_ack sends its own reports (first one, repetitions
+                            # on its scheduler run): they are no relay of the pulse
+                            # that started the alarm (#1588).
+                            and target_type_name not in ("memory", "alarm_ack")
                             and not _has_independent_fresh_trigger(pulse_edge.target, trigger_ports, source_origins)
                         ):
                             target_origins = relay_origins.setdefault(pulse_edge.target, set())
@@ -7685,7 +7888,38 @@ class LogicManager:
 
         executed_host_check_nodes: set[str] = set()
 
+        def _settle_outside_scope(node: Any) -> bool:
+            # An action of another branch does not run in this run: its output
+            # is final as it stands, so nothing waits on it (see outside_scope).
+            if node.id not in outside_scope:
+                return False
+            _add_resolved_outputs({node.id})
+            _freshness_settled_async_ids.add(node.id)
+            return True
+
+        def _host_check_outside_scope(node: Any, target_set: set[str]) -> bool:
+            # No ping outside the run's scope, but the last result for the
+            # current settings, as a run without a new ping would pass on.
+            out = outputs.get(node.id, {})
+            last = hyst.get(node.id, {})
+            timeout_s, count = _normalise_host_check_ping_config(node.data.get("timeout_s"), node.data.get("count"))
+            config_sig = _host_check_config_sig((node.data.get("host") or "").strip(), timeout_s, count)
+            if (
+                GraphExecutor._to_bool(out.get("_trigger"))
+                and last.get("hc_prev_trigger")
+                and last.get("hc_config_sig") == config_sig
+                and last.get("hc_runtime_token") == _HOST_CHECK_RUNTIME_TOKEN
+            ):
+                outputs[node.id]["reachable"] = last.get("hc_last_reachable", False)
+                outputs[node.id]["latency_ms"] = last.get("hc_last_latency_ms")
+                target_set.add(node.id)
+                return True
+            _settle_outside_scope(node)
+            return False
+
         async def _run_host_check_node(node: Any, target_set: set[str], log_suffix: str = "") -> bool:
+            if node.id in outside_scope:
+                return _host_check_outside_scope(node, target_set)
             out = outputs.get(node.id, {})
             hyst_hc = hyst.setdefault(node.id, {})
             is_triggered = GraphExecutor._to_bool(out.get("_trigger"))
@@ -7704,7 +7938,7 @@ class LogicManager:
                 return False
             try:
                 timeout_s, count = _normalise_host_check_ping_config(node.data.get("timeout_s"), node.data.get("count"))
-                config_sig = f"{host}\0{timeout_s:g}\0{count}"
+                config_sig = _host_check_config_sig(host, timeout_s, count)
             except Exception:
                 logger.exception("Graph %s: host_check %s failed", graph_id[:8], host)
                 target_set.add(node.id)
@@ -7954,6 +8188,8 @@ class LogicManager:
         async def _run_wake_on_lan_node(node: Any, target_set: set[str]) -> bool:
             if node.id in resting:
                 return False  # keeps its trigger level: the next event is no new edge if it was high before
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             hyst_wol = hyst.setdefault(node.id, {})
             is_triggered = GraphExecutor._to_bool(out.get("_trigger"))
@@ -8220,6 +8456,8 @@ class LogicManager:
         api_request_orders: dict[str, int] = {}
 
         async def _run_api_client_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
@@ -9111,6 +9349,8 @@ class LogicManager:
         replayed_message_archive_nodes: set[str] = set()
 
         async def _run_message_archive_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
@@ -9321,6 +9561,8 @@ class LogicManager:
             return fresh_message or fresh_trigger
 
         async def _run_notify_node(node: Any, target_set: set[str]) -> bool:
+            if _settle_outside_scope(node):
+                return False
             out = outputs.get(node.id, {})
             if not GraphExecutor._to_bool(out.get("_trigger")):
                 return False
@@ -9961,7 +10203,7 @@ class LogicManager:
         wired_inputs: set[tuple[str, str]] = {(e.target, e.targetHandle or "in") for e in flow.edges}
         pending_sequence_starts: list[tuple[Any, bool]] = []
         for node in flow.nodes:
-            if node.type != "value_sequence" or node.id in resting:
+            if node.type != "value_sequence" or node.id in outside_scope or node.id in resting:
                 continue
             if _trigger_follows_stale_pulse(node.id):
                 continue  # its trigger follows a pulse level that changed meanwhile: the run that changed it acts
@@ -10017,7 +10259,13 @@ class LogicManager:
         for node in flow.nodes:
             # A timer behind a pulse whose level changed since this run began
             # saw the old level: the run that changed it records the new one.
-            if node.type not in TIMER_NODE_TYPES or not timers_live or node.id in resting or _trigger_follows_stale_pulse(node.id):
+            if (
+                node.type not in TIMER_NODE_TYPES
+                or node.id in outside_scope
+                or not timers_live
+                or node.id in resting
+                or _trigger_follows_stale_pulse(node.id)
+            ):
                 continue
             if self._current_timer_node(graph_id, node) is None:
                 continue  # a save removed the block meanwhile: a level kept for it would greet its re-adding
@@ -10167,7 +10415,7 @@ class LogicManager:
                 wired_inputs,
                 execute_now,
                 logic_depth,
-                skip_node_ids=resting,
+                skip_node_ids=outside_scope | resting,
                 skip_if=_stale_pulse_write if pulse_ids or _countdown_ids else None,
             )
         except BaseException:
@@ -10213,6 +10461,7 @@ class LogicManager:
                 )
 
         # ── Persist node state (statistics / hysteresis) to DB ───────────
+        _commit_scoped_state()
         # A countdown runs the sheet every second: no write if that changed nothing.
         if run_tag > self._runs_since:
             await self._persist_node_state(graph_id, skip_unchanged=bool(overrides) and overrides.keys() <= _countdown_ids)
