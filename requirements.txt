@@ -16,8 +16,8 @@ aiosqlite>=0.22.1
 aiomqtt>=2.5.1,<3         # 1.x→2.x renamed Client(host=) to Client(hostname=)
 
 # Protocols
-xknx>=4,<5           # major versions have restructured telegram/apci imports
-pymodbus[serial]>=3.16.1,<3.17.0
+xknx>=4.1,<5         # 4.1: Management.connectionless() for the PA check; majors restructure telegram/apci imports
+pymodbus[serial]>=3.17.0,<3.18.0
 pyownet>=0.10.0,<1         # OWFS/owserver TCP client; last released 2019, small stable protocol surface
 pysnmp>=7.1.26,<8          # SNMPv1/v2c/v3 adapter; 6.x restructured hlapi paths
 
@@ -38,7 +38,7 @@ pyzipper>=0.3.6
 xknxproject>=3.8.2,<4     # tracks xknx major version
 
 # Logic Engine — cron scheduling
-croniter>=7,<8
+croniter>=8,<9
 astral>=3.2,<4             # 2.x→3.x changed LocationInfo constructor signature
 
 # Zeitschaltuhr — holiday calendar

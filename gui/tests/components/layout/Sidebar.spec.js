@@ -28,6 +28,7 @@ async function mountSidebar({
   routePath       = '/',
   wsConnected     = true,
   isLoggedIn      = true,
+  isAdmin         = false,
   adapterInstances = [],
   navLinks        = [],
 } = {}) {
@@ -44,7 +45,7 @@ async function mountSidebar({
     useNavLinksStore: () => ({ links: navLinks, load: navLoadMock }),
   }))
   vi.doMock('@/stores/auth', () => ({
-    useAuthStore: () => ({ isLoggedIn, username: 'admin' }),
+    useAuthStore: () => ({ isLoggedIn, isAdmin, username: 'admin' }),
   }))
   vi.doMock('@/stores/adapters', () => ({
     useAdapterStore: () => ({
@@ -84,6 +85,16 @@ describe('Sidebar — nav links', () => {
   it('renders the adapters nav link', async () => {
     const { wrapper } = await mountSidebar()
     expect(wrapper.find('[data-testid="nav-adapters"]').exists()).toBe(true)
+  })
+
+  it('hides the KNX diagnostics nav link from non-admins (#1474)', async () => {
+    const { wrapper } = await mountSidebar()
+    expect(wrapper.find('[data-testid="nav-knx-diagnostics"]').exists()).toBe(false)
+  })
+
+  it('shows the KNX diagnostics nav link to admins (#1474)', async () => {
+    const { wrapper } = await mountSidebar({ isAdmin: true })
+    expect(wrapper.find('[data-testid="nav-knx-diagnostics"]').exists()).toBe(true)
   })
 
   it('renders the KNX devices nav link', async () => {

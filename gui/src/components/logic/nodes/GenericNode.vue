@@ -132,6 +132,25 @@ const NODE_DEFS = computed(() => ({
   math_map:     { label: 'Skalieren',   color: '#7c3aed', inputs: [{id:'value',label:t('logic.ports.value')}],                                                         outputs: [{id:'result',     label:t('logic.portLabels.resultShort')}] },
   timer_delay:  { label: 'Verzögerung', color: '#b45309', inputs: [{id:'trigger',label:t('logic.ports.trigger')}],                                                     outputs: [{id:'trigger',    label:t('logic.ports.trigger')}]     },
   timer_pulse:  { label: 'Impuls',      color: '#b45309', inputs: [{id:'trigger',label:t('logic.ports.trigger')}],                                                     outputs: [{id:'out',        label:t('logic.ports.out')}]         },
+  countdown: { label: t('logic.nodeTypes.countdown'), color: '#b45309', inputs: [
+    {id:'start',label:t('logic.portLabels.countdown.start')},
+    {id:'hours',label:t('logic.portLabels.countdown.hours')},
+    {id:'minutes',label:t('logic.portLabels.countdown.minutes')},
+    {id:'seconds',label:t('logic.portLabels.countdown.seconds')},
+    {id:'stop',label:t('logic.portLabels.countdown.stop')},
+    {id:'pause',label:t('logic.portLabels.countdown.pause')},
+    {id:'default_text',label:t('logic.portLabels.countdown.default_text')},
+  ], outputs: [
+    {id:'hours',label:t('logic.portLabels.countdown.hours')},
+    {id:'minutes',label:t('logic.portLabels.countdown.minutes')},
+    {id:'seconds',label:t('logic.portLabels.countdown.seconds')},
+    {id:'text',label:t('logic.portLabels.countdown.text')},
+    {id:'remaining_s',label:t('logic.portLabels.countdown.remaining_s')},
+    {id:'percent',label:t('logic.portLabels.countdown.percent')},
+    {id:'running',label:t('logic.portLabels.countdown.running')},
+    {id:'finished',label:t('logic.portLabels.countdown.finished')},
+    {id:'aborted',label:t('logic.portLabels.countdown.aborted')},
+  ] },
   value_sequence: { label: t('logic.nodeTypes.value_sequence'), color: '#b45309', inputs: [{id:'trigger',label:t('logic.ports.trigger')},{id:'condition',label:t('logic.ports.condition')}], outputs: [] },
   timer_cron:   { label: 'Trigger',     color: '#b45309', inputs: [],                                                                                                  outputs: [{id:'trigger',    label:t('logic.ports.trigger')}]     },
   datetime:     { label: t('logic.nodeTypes.datetime'), color: '#b45309', inputs: [], outputs: [{id:'date',label:t('logic.ports.date')},{id:'time',label:t('logic.ports.time')},{id:'custom',label:t('logic.ports.custom')}] },
@@ -423,6 +442,11 @@ const summary = computed(() => {
   if (props.type === 'math_map')     return `[${d.in_min ?? 0}‒${d.in_max ?? 100}] → [${d.out_min ?? 0}‒${d.out_max ?? 1}]`
   if (props.type === 'timer_delay')  return `${d.delay_s ?? 1} s`
   if (props.type === 'timer_pulse')  return `${d.duration_s ?? 1} s`
+  if (props.type === 'countdown') {
+    const policy = d.restart_policy ?? 'restart'
+    const key = `logic.nodeConfig.countdown.restart_policyOptions.${policy}`
+    return te(key) ? t(key) : policy
+  }
   if (props.type === 'value_sequence') {
     const mode = d.run_mode || 'once'
     const key = `logic.nodeConfig.value_sequence.modes.${mode}`

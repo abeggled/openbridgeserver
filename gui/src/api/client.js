@@ -123,7 +123,11 @@ export const adapterApi = {
   getInstance:     (id)         => api.get(`/adapters/instances/${id}`),
   updateInstance:  (id, data)   => api.patch(`/adapters/instances/${id}`, data),
   deleteInstance:  (id)         => api.delete(`/adapters/instances/${id}`),
-  testInstance:       (id, config)      => api.post(`/adapters/instances/${id}/test`, { config }),
+  // Modbus TCP asks every unit ID of the bindings; the server spends up to 30 s on that.
+  testInstance:       (id, config, unitId = null) =>
+    api.post(`/adapters/instances/${id}/test`, { config, unit_id: unitId }, { timeout: 60000 }),
+  scanModbusUnits:    (id, config, first, last, signal) =>
+    api.post(`/adapters/instances/${id}/test`, { config, unit_scan: { first, last } }, { timeout: 60000, signal }),
   restartInstance:    (id)              => api.post(`/adapters/instances/${id}/restart`),
   migrateBindings:    (sourceId, targetInstanceId) =>
     api.post(`/adapters/instances/${sourceId}/bindings/migrate`, { target_instance_id: targetInstanceId }),
@@ -160,6 +164,23 @@ export const knxKeyfileApi = {
   scan:   (params = {}) => api.get('/knx/scan', { params, timeout: ((params.timeout ?? 4) + 3) * 1000 }),
   upload: (formData)    => api.post('/knx/keyfile', formData, { headers: { 'Content-Type': 'multipart/form-data' } }),
   delete: (fileId)      => api.delete(`/knx/keyfile/${fileId}`),
+}
+
+// ── KNX health and bus diagnostics (#1474) ──────────────────────────────────
+export const knxHealthApi = {
+  listDevices:     ()               => api.get('/knx/health/devices'),
+  getDevice:       (pa)             => api.get(`/knx/health/devices/${encodeURIComponent(pa)}`),
+  setMonitoring:   (pa, data)       => api.put(`/knx/health/devices/${encodeURIComponent(pa)}/monitoring`, data),
+  check:           (pa)             => api.post(`/knx/health/devices/${encodeURIComponent(pa)}/check`, {}, { timeout: 60_000 }),
+  // Group addresses travel as `ga=…&ga=…` (FastAPI list query), never in the path: they contain slashes.
+  groupAddresses:  (gas = [])       => api.get('/knx/health/group-addresses', { params: { ga: gas }, paramsSerializer: { indexes: null } }),
+  setGaMonitoring: (data)           => api.put('/knx/health/group-addresses/monitoring', data),
+  checkGa:         (ga)             => api.post('/knx/health/group-addresses/check', { group_address: ga }, { timeout: 60_000 }),
+  unknownSources:  ()               => api.get('/knx/health/unknown-sources'),
+  instances:       ()               => api.get('/knx/health/instances'),
+  history:         (id, minutes)    => api.get(`/knx/health/instances/${encodeURIComponent(id)}/history`, { params: { minutes } }),
+  setSettings:     (id, data)       => api.put(`/knx/health/instances/${encodeURIComponent(id)}/settings`, data),
+  events:          (params = {})    => api.get('/knx/health/events', { params }),
 }
 
 // ── KNX Project Import ────────────────────────────────────────────────────
@@ -405,6 +426,7 @@ export const logicApi = {
   duplicateGraph:   (id, name)   => api.post(`/logic/graphs/${id}/duplicate`, name ? { name } : {}),
   exportGraph:      (id)         => api.get(`/logic/graphs/${id}/export`),
   datapointUsages:  (dpId)       => api.get(`/logic/datapoint/${dpId}/usages`),
+  validateCron:     (expression) => api.post('/logic/cron/validate', { expression }),
 }
 
 // ── Help site (#896) ─────────────────────────────────────────────────────

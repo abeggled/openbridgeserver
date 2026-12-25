@@ -39,7 +39,7 @@ Objekte, sondern ein durchsuchbarer, filterbarer Live-Strom **über alle Objekte
 
 Über die Topleiste unterhalb der Werkzeugleiste lassen sich **Filter-Sets** anlegen,
 bearbeiten und als Chips anheften — jedes Set kombiniert Hierarchie-Knoten, einzelne
-Objekte, KNX-Geräte, Tags, Adapter, Volltextsuche und optional einen Wertfilter (z. B.
+Objekte, KNX-Geräte, Tags, Adapter, Quellen, Volltextsuche und optional einen Wertfilter (z. B.
 „Temperatur > 25"). Mehrere angeheftete Sets werden mit ODER verknüpft; innerhalb eines
 Sets mit UND (außer Hierarchie/Objekt, die sich mit ODER ergänzen). Sets lassen sich als
 „geteilt" markieren, damit andere Benutzer sie ebenfalls anheften können. Der
@@ -50,7 +50,50 @@ Formatoptionen (Trennzeichen, Zeichenkodierung, Zusatzspalten) herunterladen.
 ## Live-Tabelle {#ringbuffer-table}
 
 Jede Zeile ist eine einzelne Wertänderung: Zeitstempel, Objekt (verlinkt zur
-Detailseite), neuer und vorheriger Wert, Qualität und der auslösende Adapter. Passt eine
+Detailseite), neuer und vorheriger Wert, Qualität und die **Quelle**. Passt eine
 Zeile zu mindestens einem angehefteten Filter-Set, wird sie farblich hervorgehoben
 (passend zur Set-Farbe); ein Titel-Tooltip nennt die treffenden Sets. Ohne gesetzten
 Filter zeigt die Tabelle alle Wertänderungen im System.
+
+Die Spalte **Quelle** nennt den Adapter und, wo bekannt, die konkrete Herkunft dieses
+einen Werts. Bei KNX ist das die physikalische Adresse des Geräts, das das Telegramm
+tatsächlich gesendet hat, ergänzt um den Gerätenamen aus dem importierten ETS-Projekt,
+z. B. `KNX · 1.1.42 · Taster Küche`. Die Adresse bleibt immer sichtbar, auch wenn ein
+Name gefunden wurde. Hat OBS den Wert selbst gesendet, folgt auf den Adapter `lokal`,
+z. B. `KNX · lokal`. Das ist nicht zwingend das Gerät aus dem Gerätefilter: Mehrere Geräte können dieselbe Gruppenadresse
+senden, die Quelle zeigt den tatsächlichen Absender.
+
+Die anderen Adapter nennen als Quelle:
+
+| Adapter | Quelle | Beispiel |
+|---|---|---|
+| Modbus TCP | Host:Port und Unit-ID | `192.168.1.20:502#1` |
+| Modbus RTU | Schnittstelle und Unit-ID | `/dev/ttyUSB0#3` |
+| SNMP | Host:Port und OID | `192.168.1.30:161#1.3.6.1.2.1.1.3.0` |
+| 1-Wire | ROM-ID, dazu der gepflegte Alias | `28.4B057F0A1C10 · Vorlauf` |
+| Home Assistant | Entity-ID | `sensor.wohnzimmer_temperatur` |
+| ioBroker | State-ID | `hm-rpc.0.ABC123.1.STATE` |
+| MQTT | Topic, auf dem die Nachricht ankam | `haus/eg/temperatur` |
+| Webhook | Slug; der automatische Reset ist `lokal` | `haustuer-klingel` |
+| Logik | ID des Logikblatts, dazu sein Name | `3f2a… · Beschattung Süd` |
+
+Bei abfragenden Adaptern (Modbus, SNMP, 1-Wire) ist die Quelle der abgefragte Endpunkt,
+nicht zwingend ein aktiv sendendes Gerät. Bei MQTT ist der veröffentlichende Client einem
+Abonnenten nicht bekannt, deshalb steht dort das Topic. Einträge ohne bekannte Herkunft –
+ältere Einträge, Schreibzugriffe über die API und die Zeitschaltuhr – zeigen nur den
+Adapter. Der CSV/TSV-Export enthält die Herkunft in den Spalten `source_kind`,
+`source_address` und `source_label`.
+
+Im Filter-Set filtert das Feld **Quelle (Adresse/ID)** nach genau diesen Adressen, z. B.
+`1.1.42` für die Werte, die das Gerät 1.1.42 gesendet hat. Ohne Zeitfilter durchsucht der
+Monitor nur die neuesten Einträge (bis zu 10.000 je Speichersegment); für ein Gerät, das
+selten sendet, setzt du deshalb zusätzlich einen Zeitfilter mit Startzeit. Jede Adresse steht in einem
+eigenen Feld (**+ Quelle** fügt eines hinzu); mehrere Adressen werden mit ODER verknüpft.
+Verglichen wird die ganze Adresse ohne
+Gross-/Kleinschreibung, auch bei Umlauten. Für ein KNX-Gerät darf die physikalische Adresse
+führende Nullen haben (`01.01.042`); bei allen anderen Quellen, etwa einem MQTT-Topic, gilt
+die Eingabe so, wie sie dasteht, auch mit Komma oder Leerzeichen am Rand.
+
+Bei einem 1-Wire-Sensor, den OWFS unter einem Alias anbietet (z. B. `/boiler/`), ist die
+Quelle trotzdem die ROM-ID des Sensors; der OWFS-Alias erscheint als Name, solange in OBS
+kein Alias gepflegt ist.

@@ -30,6 +30,7 @@ PURE_LOGIC_NODE_TYPES = frozenset(
         "comment",
         "consumption_counter",
         "const_value",
+        "countdown",
         "datapoint_read",
         "datapoint_write",
         "datetime",

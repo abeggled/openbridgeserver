@@ -15,6 +15,10 @@ interface EntityConfig {
   unit: string
   decimals: number
   invert: boolean
+  secondary_dp_id: string
+  secondary_label: string
+  secondary_unit: string
+  secondary_decimals: number
 }
 
 const props = defineProps<{
@@ -47,7 +51,21 @@ function makeEntity(src?: Partial<EntityConfig>): EntityConfig {
     unit: src?.unit ?? '',
     decimals: src?.decimals ?? 1,
     invert: src?.invert ?? false,
+    secondary_dp_id: src?.secondary_dp_id ?? '',
+    secondary_label: src?.secondary_label ?? '',
+    secondary_unit: src?.secondary_unit ?? '',
+    secondary_decimals: src?.secondary_decimals ?? 0,
   }
+}
+
+/**
+ * Ohne Zweitobjekt (#1565) bleiben dessen Felder aus der gespeicherten
+ * Konfiguration, damit bestehende Knoten unverändert gespeichert werden.
+ */
+function serializeEntity(e: EntityConfig): Partial<EntityConfig> {
+  if (e.secondary_dp_id) return { ...e }
+  const { secondary_dp_id: _id, secondary_label: _label, secondary_unit: _unit, secondary_decimals: _dec, ...rest } = e
+  return rest
 }
 
 const existingEntities = (props.modelValue.entities as EntityConfig[] | undefined) ?? []
@@ -70,7 +88,7 @@ watch(
       house_dp:       cfg.house_dp       || undefined,
       house_unit:     cfg.house_unit     || undefined,
       house_decimals: cfg.house_decimals,
-      entities: cfg.entities.filter((e) => !!e.id),
+      entities: cfg.entities.filter((e) => !!e.id).map(serializeEntity),
     })
   },
   { deep: true },
@@ -85,7 +103,7 @@ watch(
       <input
         v-model="cfg.label"
         type="text"
-        placeholder="z.B. Energiefluss"
+        :placeholder="$t('widgets.energiefluss.titlePlaceholder')"
         class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
       />
     </div>
@@ -102,7 +120,7 @@ watch(
       </p>
       <!-- Haus-Icon -->
       <div>
-        <label class="block text-xs text-gray-400 mb-1">Icon</label>
+        <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.energiefluss.icon') }}</label>
         <IconPicker v-model="cfg.house_icon" :dark="true" />
       </div>
       <DataPointPicker
@@ -197,7 +215,7 @@ watch(
 
           <!-- Icon-Auswahl -->
           <div>
-            <label class="block text-xs text-gray-400 mb-1">Icon</label>
+            <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.energiefluss.icon') }}</label>
             <IconPicker v-model="entity.icon" :dark="true" />
           </div>
 
@@ -205,7 +223,7 @@ watch(
           <input
             v-model="entity.label"
             type="text"
-            placeholder="Bezeichnung (z.B. PV-Anlage)"
+            :placeholder="$t('widgets.energiefluss.labelPlaceholder')"
             class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
           />
 
@@ -241,6 +259,48 @@ watch(
             />
             <span class="text-xs text-gray-300">{{ $t('widgets.energiefluss.invertSign') }}</span>
           </label>
+
+          <!-- Zweite Wertzeile (#1565): unabhängiges Objekt, z.B. SoC der Batterie -->
+          <div class="border-t border-gray-700 pt-2 space-y-2" :data-testid="`ef-cfg-secondary-${i}`">
+            <p class="text-xs text-gray-400">{{ $t('widgets.energiefluss.secondary') }}</p>
+            <DataPointPicker
+              :model-value="entity.secondary_dp_id || null"
+              :compatible-types="['FLOAT', 'INTEGER']"
+              @update:model-value="(id) => (entity.secondary_dp_id = id ?? '')"
+            />
+            <template v-if="entity.secondary_dp_id">
+              <input
+                v-model="entity.secondary_label"
+                type="text"
+                :placeholder="$t('widgets.energiefluss.secondaryLabelPlaceholder')"
+                class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
+                :data-testid="`ef-cfg-secondary-label-${i}`"
+              />
+              <div class="flex gap-2">
+                <div class="flex-1">
+                  <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.energiefluss.unitFromObject') }}</label>
+                  <input
+                    v-model="entity.secondary_unit"
+                    type="text"
+                    placeholder="%"
+                    class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
+                    :data-testid="`ef-cfg-secondary-unit-${i}`"
+                  />
+                </div>
+                <div class="w-20">
+                  <label class="block text-xs text-gray-400 mb-1">{{ $t('widgets.energiefluss.decimalsShort') }}</label>
+                  <input
+                    v-model.number="entity.secondary_decimals"
+                    type="number"
+                    min="0"
+                    max="4"
+                    class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm text-gray-100 focus:outline-none focus:border-blue-500"
+                    :data-testid="`ef-cfg-secondary-decimals-${i}`"
+                  />
+                </div>
+              </div>
+            </template>
+          </div>
         </template>
       </div>
     </div>

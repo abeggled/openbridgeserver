@@ -9,6 +9,7 @@ client required.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -221,7 +222,7 @@ async def test_export_config_empty_db(monkeypatch):
         mock_icons_dir.return_value = icons_path
         result = await config_api.export_config(_user="testuser", db=db)
 
-    assert result.obs_version == "5"
+    assert result.obs_version == "6"
     assert result.datapoints == []
     assert result.bindings == []
     assert result.adapter_instances == []
@@ -1494,8 +1495,15 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
     monkeypatch.setattr(config_api, "get_registry", lambda: reg)
 
     logic_manager = MagicMock()
+    restarted: list[str] = []
+
+    def _fail(what: str) -> None:
+        restarted.append(what)
+        raise RuntimeError(f"{what} restart failed")
+
     logic_manager.stop = AsyncMock(side_effect=RuntimeError("logic engine stop failed"))
-    logic_manager.start = AsyncMock(side_effect=RuntimeError("logic engine restart failed"))
+    logic_manager.start = AsyncMock(side_effect=lambda **_kwargs: _fail("logic engine"))
+    logic_manager.release_countdowns = AsyncMock(side_effect=lambda: _fail("countdowns"))
 
     db = _DbStub()
 
@@ -1504,17 +1512,111 @@ async def test_import_db_records_stop_and_restart_failures_but_completes(monkeyp
 
     with (
         patch("obs.adapters.registry.stop_all", AsyncMock(side_effect=RuntimeError("adapter stop failed"))),
-        patch("obs.adapters.registry.start_all", AsyncMock(side_effect=RuntimeError("adapter restart failed"))),
+        patch("obs.adapters.registry.start_all", AsyncMock(side_effect=lambda *_args: _fail("adapter"))),
         patch("obs.adapters.registry.get_all_instances", return_value={}),
         patch("obs.core.event_bus.get_event_bus", return_value=MagicMock()),
         patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
+        patch("obs.knx_health.service.suspend_knx_health", AsyncMock(side_effect=RuntimeError("knx stop failed"))) as suspend,
+        patch("obs.knx_health.service.resume_knx_health", AsyncMock(side_effect=RuntimeError("knx reload failed"))) as resume,
     ):
         result = await config_api.import_db(file=fake_file, _admin="admin", db=db)
 
     assert result["ok"] is True
     assert result["adapters_restarted"] == 0
     logic_manager.stop.assert_awaited_once()
-    logic_manager.start.assert_awaited_once()
+    # The logic sees the first values of the adapters, and what a resumed countdown
+    # writes at once reaches the devices (#1165).
+    assert restarted == ["logic engine", "adapter", "countdowns"]
+    logic_manager.start.assert_awaited_once_with(hold_countdowns=True)
+    suspend.assert_awaited_once()
+    resume.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suspend_fails", [False, True])
+async def test_import_db_failed_restore_restarts_knx_diagnostics(monkeypatch, tmp_path, suspend_fails):
+    """A restore that fails after the KNX diagnostics were suspended starts them
+    again on the reconnected database; a failing restart is logged, the 500 stays."""
+    from fastapi import HTTPException
+
+    settings = MagicMock()
+    settings.database.path = str(tmp_path / "target.sqlite")
+    monkeypatch.setattr("obs.config.get_settings", lambda: settings)
+    db = _DbStub()
+    fake_file = MagicMock()
+    fake_file.read = AsyncMock(return_value=b"SQLite format 3\x00" + b"x" * 1024)
+    suspend = AsyncMock(side_effect=RuntimeError("knx stop failed") if suspend_fails else None)
+    logic_manager = MagicMock(stop=AsyncMock())
+    logic_manager.restore_failed.side_effect = RuntimeError("logic engine failed") if suspend_fails else None
+
+    with (
+        patch("obs.adapters.registry.stop_all", new_callable=AsyncMock),
+        patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
+        patch("obs.knx_health.service.suspend_knx_health", suspend),
+        patch("obs.knx_health.service.resume_knx_health", AsyncMock(side_effect=RuntimeError("knx restart failed"))) as resume,
+        patch.object(config_api, "AuditLogWriter", MagicMock(return_value=MagicMock(write_contract=AsyncMock()))),
+        pytest.raises(HTTPException) as raised,
+    ):
+        await config_api.import_db(file=fake_file, _admin="admin", db=db)
+
+    assert raised.value.status_code == 500
+    suspend.assert_awaited_once()
+    # Not suspended: nothing to restart.
+    assert resume.await_count == (0 if suspend_fails else 1)
+    logic_manager.stop.assert_awaited_once_with(restoring=True)
+    logic_manager.restore_failed.assert_called_once_with(replaced=False)  # the logic saves its state again
+
+
+@pytest.mark.asyncio
+async def test_import_db_failing_after_the_copy_keeps_the_logic_from_saving_over_the_backup(monkeypatch, tmp_path):
+    """The file is the backup's by then: what the logic still holds belongs to the old one (#1165)."""
+    import sqlite3
+
+    src_path = tmp_path / "upload.sqlite"
+    conn = sqlite3.connect(str(src_path))
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    conn.close()
+    settings = MagicMock()
+    settings.database.path = str(tmp_path / "target.sqlite")
+    monkeypatch.setattr("obs.config.get_settings", lambda: settings)
+    reg = MagicMock()
+    reg.load_from_db = AsyncMock(side_effect=RuntimeError("bad row"))
+    monkeypatch.setattr(config_api, "get_registry", lambda: reg)
+    fake_file = MagicMock()
+    fake_file.read = AsyncMock(return_value=src_path.read_bytes())
+    logic_manager = MagicMock(stop=AsyncMock())
+
+    with (
+        patch("obs.adapters.registry.stop_all", new_callable=AsyncMock),
+        patch("obs.logic.manager.get_logic_manager", return_value=logic_manager),
+        patch("obs.knx_health.service.suspend_knx_health", new_callable=AsyncMock),
+        patch("obs.knx_health.service.resume_knx_health", new_callable=AsyncMock),
+        patch.object(config_api, "AuditLogWriter", MagicMock(return_value=MagicMock(write_contract=AsyncMock()))),
+        pytest.raises(RuntimeError, match="bad row"),
+    ):
+        await config_api.import_db(file=fake_file, _admin="admin", db=_DbStub())
+
+    logic_manager.restore_failed.assert_called_once_with(replaced=True)
+
+
+@pytest.mark.asyncio
+async def test_a_second_db_restore_waits_for_the_first():
+    """Failing meanwhile, it would release what the first one has stopped (#1165)."""
+    order: list[str] = []
+
+    async def restore(name: str) -> None:
+        turn = config_api._one_db_restore_at_a_time()
+        await anext(turn)
+        order.append(f"{name} begins")
+        await asyncio.sleep(0)
+        order.append(f"{name} ends")
+        await turn.aclose()
+
+    await asyncio.gather(restore("first"), restore("second"))
+    assert order == ["first begins", "first ends", "second begins", "second ends"]
+    turn = next(parameter for parameter in inspect.signature(config_api.import_db).parameters.values() if parameter.name == "_turn")
+    assert turn.default.dependency is config_api._one_db_restore_at_a_time
 
 
 # ===========================================================================

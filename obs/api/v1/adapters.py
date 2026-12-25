@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from obs.adapters import registry as adapter_registry
 from obs.adapters.base import AdapterDelegationCapability
@@ -142,8 +142,24 @@ class AdapterConfigOut(BaseModel):
     updated_at: str | None
 
 
+class UnitScanRange(BaseModel):
+    """Unit IDs one request scans. Kept short, so that a client can stop between two requests."""
+
+    first: int = Field(ge=1, le=247)
+    last: int = Field(ge=1, le=247)
+
+    @model_validator(mode="after")
+    def _check_range(self) -> UnitScanRange:
+        if not self.first <= self.last < self.first + 16:
+            raise ValueError("A scan covers 1 to 16 unit IDs in ascending order")
+        return self
+
+
 class TestRequest(BaseModel):
     config: dict
+    # MODBUS_TCP only, read-only requests (#1448); other adapter types ignore both.
+    unit_id: int | None = Field(default=None, ge=1, le=247, description="Unit ID to ask instead of those of the bindings")
+    unit_scan: UnitScanRange | None = Field(default=None, description="Scan these unit IDs instead of testing the connection")
 
 
 class TestResult(BaseModel):
@@ -151,12 +167,61 @@ class TestResult(BaseModel):
     detail: str  # non-localized fallback (issue #779)
     detail_code: str | None = None  # key suffix under adapters.testResult.*
     detail_params: dict = {}
+    # MODBUS_TCP: unit IDs by outcome — answered, gateway (device unreachable), silent, untested.
+    units: dict[str, list[int]] | None = None
 
 
 def _failed_test_result(request: Request | None, result: TestResult) -> TestResult:
     if request is not None:
         set_contract_audit_outcome(request, AuditOutcome.FAILED)
     return result
+
+
+def _connect_failed_result(test_instance: Any) -> TestResult:
+    """TestResult for a test connection that did not connect, read before disconnect().
+
+    An adapter class may list status codes in ``test_failure_status_codes`` that name
+    the cause precisely enough to replace the generic connectFailed (issue #1448).
+    """
+    code = getattr(test_instance, "last_detail_code", None)
+    if code and code in getattr(type(test_instance), "test_failure_status_codes", ()):
+        return TestResult(
+            success=False,
+            detail=test_instance.last_detail,
+            detail_code=code,
+            detail_params=dict(test_instance.last_detail_params),
+        )
+    return TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed")
+
+
+async def _test_connection_result(
+    test_instance: Any, adapter_type: str, body: TestRequest | None = None, bindings: list[tuple[str, dict]] | None = None
+) -> TestResult:
+    """Result of a test connection, read before disconnect().
+
+    ``connected`` alone can be too optimistic: an adapter may define
+    ``verify_test_connection()`` to prove the session, e.g. Modbus over TLS 1.3, where a
+    server rejects the client certificate only after the handshake (issue #1448).
+    """
+    if not test_instance.connected:
+        return _connect_failed_result(test_instance)
+    verify = getattr(test_instance, "verify_test_connection", None)
+    check = None
+    if verify is not None:
+        scan = body.unit_scan if body else None
+        check = await verify(
+            bindings=bindings or [],
+            unit_id=body.unit_id if body else None,
+            unit_scan=(scan.first, scan.last) if scan else None,
+        )
+    if check is None:
+        return TestResult(
+            success=True,
+            detail=f"Verbindung zu {adapter_type} erfolgreich",
+            detail_code="connectOk",
+            detail_params={"type": adapter_type},
+        )
+    return TestResult(success=check.success, detail=check.detail, detail_code=check.code, detail_params=check.params, units=check.units)
 
 
 def _bulk_summary(request: Request | None, *, count: int, payload: Any, error_count: int | None = None) -> None:
@@ -776,6 +841,10 @@ async def delete_instance(
         )
         await db.execute("DELETE FROM adapter_instances WHERE id=?", (str(instance_id),))
     _HA_IMPORT_LOCKS.pop(str(instance_id), None)
+    # Its KNX diagnostics went with the row (ON DELETE CASCADE, #1474); drop the in-memory copy.
+    from obs.knx_health.service import forget_knx_health_instance
+
+    forget_knx_health_instance(str(instance_id))
 
 
 @router.post(
@@ -831,6 +900,11 @@ async def test_instance(
             TestResult(success=False, detail=f"Config-Fehler: {exc}", detail_code="configError", detail_params={"error": str(exc)}),
         )
 
+    rows = await db.fetchall(
+        "SELECT direction, config FROM adapter_bindings WHERE adapter_instance_id=? AND enabled=1 ORDER BY created_at", (str(instance_id),)
+    )
+    bindings = [(binding["direction"], json.loads(binding["config"])) for binding in rows]
+
     from obs.core.event_bus import EventBus
 
     dummy_bus = EventBus()
@@ -841,17 +915,14 @@ async def test_instance(
         # started by connect(). Poll briefly so that task gets a chance to run.
         deadline = asyncio.get_event_loop().time() + 5.0
         while not test_instance.connected and asyncio.get_event_loop().time() < deadline:
+            if _connect_failed_result(test_instance).detail_code != "connectFailed":
+                break  # the adapter already reported a definitive cause (e.g. TLS config)
             await asyncio.sleep(0.1)
-        connected = test_instance.connected
-        await test_instance.disconnect()
-        if connected:
-            return TestResult(
-                success=True,
-                detail=f"Verbindung zu {row['adapter_type']} erfolgreich",
-                detail_code="connectOk",
-                detail_params={"type": row["adapter_type"]},
-            )
-        return _failed_test_result(request, TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed"))
+        try:
+            result = await _test_connection_result(test_instance, row["adapter_type"], body, bindings)
+        finally:
+            await test_instance.disconnect()
+        return result if result.success else _failed_test_result(request, result)
     except Exception as exc:
         logger.exception("Verbindungstest für Instanz %s fehlgeschlagen", instance_id)
         return _failed_test_result(request, TestResult(success=False, detail=str(exc)))
@@ -2523,17 +2594,14 @@ async def test_adapter(
         # started by connect(). Poll briefly so that task gets a chance to run.
         deadline = asyncio.get_event_loop().time() + 5.0
         while not test_instance.connected and asyncio.get_event_loop().time() < deadline:
+            if _connect_failed_result(test_instance).detail_code != "connectFailed":
+                break  # the adapter already reported a definitive cause (e.g. TLS config)
             await asyncio.sleep(0.1)
-        connected = test_instance.connected
-        await test_instance.disconnect()
-        if connected:
-            return TestResult(
-                success=True,
-                detail=f"Verbindung zu {adapter_type} erfolgreich",
-                detail_code="connectOk",
-                detail_params={"type": adapter_type},
-            )
-        return _failed_test_result(request, TestResult(success=False, detail="Verbindungsversuch fehlgeschlagen", detail_code="connectFailed"))
+        try:
+            result = await _test_connection_result(test_instance, adapter_type, body)
+        finally:
+            await test_instance.disconnect()
+        return result if result.success else _failed_test_result(request, result)
     except Exception as exc:
         logger.exception("Verbindungstest für Adapter-Typ %s fehlgeschlagen", adapter_type)
         return _failed_test_result(request, TestResult(success=False, detail=str(exc)))

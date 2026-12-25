@@ -161,6 +161,22 @@ class TestTelegramConstruction:
         )
         assert isinstance(t.payload, GroupValueResponse)
 
+    def test_source_address_is_individual_address(self):
+        """The KNX adapter reads the sender PA from ``source_address`` (#1472)."""
+        t = Telegram(
+            destination_address=GroupAddress("1/2/3"),
+            source_address=IndividualAddress("1.1.42"),
+            payload=GroupValueWrite(DPTArray([0x0C, 0x7A])),
+        )
+        assert isinstance(t.source_address, IndividualAddress)
+        assert str(t.source_address) == "1.1.42"
+
+    def test_own_address_is_exposed_as_current_address(self):
+        """The adapter compares a sender PA with ``XKNX.current_address`` (#1472)."""
+        from xknx import XKNX
+
+        assert isinstance(XKNX().current_address, IndividualAddress)
+
     def test_payload_value_access_dpt_binary(self):
         w = GroupValueWrite(DPTBinary(1))
         assert isinstance(w.value, DPTBinary)
@@ -212,3 +228,93 @@ class TestKeyringSurface:
         backbone_bytes = bytes(range(16))
         sc = SecureConfig(backbone_key=backbone_bytes.hex())
         assert sc is not None
+
+
+class TestHealthDiagnosticsSurface:
+    """API surface of the KNX health diagnostics (#1474): cEMI observer and management checks."""
+
+    def test_cemi_handler_methods_the_observer_overrides(self):
+        import inspect
+
+        from xknx.cemi.cemi_handler import CEMIHandler
+
+        assert list(inspect.signature(CEMIHandler.handle_raw_cemi).parameters) == ["self", "raw_cemi"]
+        assert list(inspect.signature(CEMIHandler.handle_data_secure_key_issue).parameters) == ["self", "cemi_data", "received_data_secure"]
+        assert inspect.iscoroutinefunction(CEMIHandler.send_telegram)
+        assert list(inspect.signature(CEMIHandler.__init__).parameters) == ["self", "xknx"]
+
+    def test_the_handler_of_an_instance_is_replaceable(self):
+        from xknx import XKNX
+
+        instance = XKNX()
+        assert "cemi_handler" in XKNX.__slots__
+        handler = instance.cemi_handler
+        instance.cemi_handler = handler
+        assert instance.cemi_handler is handler
+
+    def test_cemi_frame_fields(self):
+        from xknx.cemi.cemi_frame import CEMIFrame, CEMILData
+        from xknx.cemi.const import CEMIMessageCode
+        from xknx.cemi.flags import CEMIFlags, CEMIPriority
+        from xknx.secure.data_secure import is_data_secure
+        from xknx.telegram.tpci import TDataBroadcast, TDataGroup
+
+        data = CEMILData(
+            flags=CEMIFlags(repeat_on_error=True, hop_count=4, priority=CEMIPriority.URGENT),
+            src_addr=IndividualAddress("1.1.5"),
+            dst_addr=GroupAddress("1/2/3"),
+            tpci=TDataGroup(),
+            payload=GroupValueWrite(DPTBinary(1)),
+        )
+        parsed = CEMIFrame.from_knx(CEMIFrame(code=CEMIMessageCode.L_DATA_IND, data=data).to_knx())
+        assert parsed.code is CEMIMessageCode.L_DATA_IND
+        assert parsed.data.flags.repeat_on_error is True
+        assert parsed.data.flags.hop_count == 4
+        assert parsed.data.flags.priority.name == "URGENT"
+        assert parsed.data.flags.confirm_error is False
+        assert parsed.data.src_addr == IndividualAddress("1.1.5") and parsed.data.dst_addr.raw == 2563
+        assert is_data_secure(parsed.data) is False
+        assert CEMIMessageCode.L_DATA_CON and TDataBroadcast
+
+    def test_exceptions_used(self):
+        from xknx.exceptions import (
+            CommunicationError,
+            ConfirmationError,
+            ConversionError,
+            CouldNotParseAddress,
+            ManagementConnectionError,
+            UnsupportedCEMIMessage,
+        )
+
+        assert issubclass(ConfirmationError, CommunicationError)
+        assert ConversionError and CouldNotParseAddress and ManagementConnectionError and UnsupportedCEMIMessage
+
+    async def test_connectionless_device_descriptor_read_end_to_end(self, monkeypatch):
+        """The PA check against the real ``Management``: send, then the descriptor response comes back."""
+        from xknx import XKNX
+        from xknx.cemi.cemi_handler import CEMIHandler
+        from xknx.telegram.apci import DeviceDescriptorRead, DeviceDescriptorResponse
+        from xknx.telegram.telegram import TelegramDirection
+        from xknx.telegram.tpci import TDataIndividual
+
+        from obs.knx_health.checks import pa_check
+
+        instance = XKNX()
+        sent: list[Telegram] = []
+
+        async def fake_send(self, telegram):
+            sent.append(telegram)
+            response = Telegram(
+                destination_address=instance.current_address,
+                source_address=telegram.destination_address,
+                payload=DeviceDescriptorResponse(descriptor=0, value=0x07B0),
+                tpci=TDataIndividual(),
+                direction=TelegramDirection.INCOMING,
+            )
+            instance.management.process(response)
+
+        monkeypatch.setattr(CEMIHandler, "send_telegram", fake_send)
+        outcome = await pa_check(instance, "1.1.5", 1.0)
+        assert outcome.code == "ok" and [r.individual_address for r in outcome.responders] == ["1.1.5"]
+        assert isinstance(sent[0].payload, DeviceDescriptorRead)
+        assert isinstance(sent[0].tpci, TDataIndividual)

@@ -154,6 +154,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Reload Mosquitto after connecting so user accounts take effect immediately.
     await _reload_mqtt(_m.reload_command, _m.reload_pid)
 
+    # 7b. KNX health diagnostics (#1474) — before the adapters, so KNX instances
+    #     attach their cEMI observer when they connect
+    from obs.knx_health import init_knx_health
+
+    knx_health = init_knx_health(db)
+    await knx_health.start()
+
     # 8. Adapters — import triggers @register, then start_all loads DB configs + bindings
     import obs.adapters.anwesenheit.adapter
     import obs.adapters.go2rtc.adapter
@@ -227,6 +234,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     await autobackup_scheduler.stop()
     await logic_mgr.stop()
     await adapter_registry.stop_all()
+    await knx_health.stop()
     await mqtt.stop()
     await _stop_optional_ringbuffer()
     from obs.message_archive import close_message_archive_store

@@ -8,27 +8,49 @@ Time-triggered blocks, delays, counters, and sequences.
 
 ## Trigger {#logic-block-timer-cron}
 
-Fires automatically on a cron schedule (minute hour day month weekday). Configuration offers
-three interlinked levels:
+Fires automatically on a cron schedule. Configuration offers three interlinked levels:
 
 - **Preset schedules** — common patterns like "Every 5 minutes", "Daily at 07:00", or "Weekdays
   (Mon–Fri) at 06:00" via dropdown.
-- **Customize schedule** — a visual editor with one input field per cron field (minute, hour, day,
-  month, weekday; `0`=Sunday). Supports `*` (every), `*/5` (every 5), ranges (`1-5`), and lists
-  (`1,3`).
-- **Expression** — the raw cron expression, directly editable, with a link to crontab.guru for
-  looking up more complex patterns.
+- **Customize schedule** — a visual editor with one input field per cron field (second, minute,
+  hour, day, month, weekday). With **Sec** left empty the trigger fires at second 0.
+- **Expression** — the raw cron expression, directly editable. While you type, OBS checks the
+  expression and shows the next five runs or names the faulty field.
 
 All three levels stay in sync — a change at any level updates the others.
 
+**The expression.** OBS reads it itself, in the OBS cron dialect, so its meaning does not depend on
+the version of the cron library:
+
+| Part | Meaning |
+|---|---|
+| Fields | 5 fields `minute hour day month weekday` (second 0) or 6 fields with the **second first**: `second minute hour day month weekday` |
+| `*` | every value |
+| `5`, `1,3` | a value, a list |
+| `1-5` | a range; if it ends before it starts, it runs across the field boundary: `22-2` as hour is 22, 23, 0, 1, 2 h |
+| `*/15`, `10/15`, `10-40/15` | steps across the whole field, from 10 to the end of the field, within a range; `59/15` as minute is minute 59 only |
+| Names | months `jan`–`dec`, weekdays `sun`–`sat`; weekday `0` and `7` are Sunday |
+| Day and weekday | if both are restricted, the trigger fires on every day that matches **either**: `0 0 13 * 5` on the 13th and on every Friday |
+
+`L`, `W`, `#`, `?`, a year field and aliases like `@daily` are not supported. For 5-field
+expressions [crontab.guru](https://crontab.guru) explains the same meaning.
+
 The schedule is evaluated in the configured application timezone (**Settings → General**), not
 UTC — a "Daily at 07:00" trigger fires at 7am local time and follows daylight-saving transitions.
+A slot in the hour skipped when clocks go forward fires once right after it. A slot in the hour
+that occurs twice when clocks go back fires in both passes; the preview of the next runs then adds
+the UTC offset, e.g. `02:30:00 (UTC+02:00)` and `02:30:00 (UTC+01:00)`.
 
-A step that starts at the highest value of its field means that value only, not the whole field:
-`59/15 * * * *` fires at minute 59 only, `* * * * 6/1` on Saturdays only. Write `*/15` or `*` for
-"every". When the logic sheet is saved and when the server starts, the log warns about such an
-expression. A Trigger whose expression is invalid or never matches again (e.g. `0 0 31/5 2 *`, the
-31st of February) is not scheduled; the log names the sheet, the block and the expression.
+A Trigger whose expression is invalid or never matches again (e.g. `0 0 31 2 *`, the 31st of
+February) is not scheduled; the log names the sheet, the block and the expression.
+
+**After the update to 2026.12.0** OBS rewrites every stored expression once so that it fires at
+exactly the times it did up to 2026.11.0 — in disabled logic sheets too, and when an older export
+is imported. The log lists every rewritten expression. An expression with `L`, `W` or `#` stays as
+it is and is reported; it is no longer scheduled until it is replaced. An expression the earlier
+version rejected stays as well, even when it is valid in the OBS cron dialect: the Trigger never
+fired and stays off until the expression is changed. The block then shows a note instead of the
+next runs.
 
 In debug mode you need not wait for the next scheduled time: the **Debug values** tab of a Trigger
 block offers a **Fire now** button. It runs the logic sheet once as if the schedule had just fired —
@@ -108,6 +130,50 @@ from before the pulse.
   falls to false when the sheet is enabled again.
 - **Delete:** Deleting the sheet or the Pulse block ends the pulse too; a data point it wrote keeps
   its last value.
+
+## Countdown {#logic-block-countdown}
+
+Counts a remaining time down and outputs it as numbers and as ready-made text — e.g. for "irrigation
+runs for another 20 minutes" or the time left on the sauna. A rising edge or a repeated true telegram
+at the **Start** input takes over **Hours**, **Minutes** and **Seconds** and starts the countdown;
+time inputs that are not connected count as 0. If a connected time input delivers no value, e.g.
+because its object has none yet, the start is ignored.
+
+::: tip Own logic sheet
+Each output evaluates the whole logic sheet, but writes, sends or starts only what depends on the
+countdown. With statistics blocks, better put the countdown on a sheet of its own, so they do not
+count unchanged values again at every output.
+:::
+
+- **Outputs:** **Hours**, **Minutes** and **Seconds** split the remaining time, **Text** shows it
+  formatted, and **Remaining (s)** and **Progress (%)** suit bars and comparisons.
+  **Running** is also true during a pause.
+- **End and stop:** At 0, **Finished** fires once. **Stop** before the end fires **Aborted** instead.
+  If start and stop arrive in the same run, stop wins. A start with a duration of 0 fires
+  **Finished** at once. Both outputs are pulses: a connected **Write Object** writes only when they
+  fire.
+- **Pause:** While the input is true the remaining time stands still; afterwards it continues without
+  loss.
+- **On start while running:** **Restart** starts over with the full time, **Ignore** ignores the
+  start, **Add time** adds the new time to the remaining time, **Restart if longer** starts over only
+  if the new time is longer than the remaining time.
+- **Output interval (s):** seconds between outputs, at least 0.5. The sheet runs
+  only when the shown remaining time changes.
+- **Text format:** `hh:mm:ss`, `mm:ss` or automatic (hours only when needed).
+- **Idle text:** Without a running countdown, **Text** shows the value of the **Idle text**
+  input, otherwise the configured idle text.
+- **After server restart:** **Resume** continues with the correct remaining time; if the
+  countdown has ended meanwhile, **Finished** fires once afterwards. **Cancel** discards it. With
+  **Keep state across restarts** off its state is not saved. In both cases the block outputs its idle
+  state once after the restart. If the whole host restarts, its clock determines the remaining time.
+  If the clock is wrong, the remaining time is corrected once it is set; where that is ambiguous, the
+  countdown ends too early rather than too late.
+- **Disabling or deleting** the sheet discards the countdown without firing **Aborted**. When the
+  sheet is enabled again, the block outputs its idle state once; a start that is still true does not
+  start it. If the start comes from a block that has a value only once an event arrives (e.g. **Python
+  Script**), the first event that makes it true counts as a start.
+- **Saving** a logic sheet triggers neither start nor stop, even if the input is true afterwards, for
+  example because the block is new or connected differently. Only the next event counts.
 
 ## Operating Hours {#logic-block-operating-hours}
 

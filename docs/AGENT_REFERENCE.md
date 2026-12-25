@@ -374,12 +374,14 @@ Services initialize in this fixed order (reverse-order shutdown):
 6. History plugin
 7. WebSocket Manager
 8. WriteRouter (MQTT `dp/{uuid}/set` → adapters; cross-protocol propagation; re-sends the system
-   DataPoint values to every adapter instance that (re)connects, subscribed before step 9, #1370)
-9. Protocol adapters (`@register` decorator triggers self-registration on import)
-10. Logic Engine
-11. Autobackup Scheduler (`init_autobackup_scheduler` from `obs/api/v1/autobackup.py`)
-12. DB maintenance scheduler (`obs/db/maintenance.py`)
-13. Update check (`init_update_service` from `obs/update/service.py`, issue #1370) — publishes the
+   DataPoint values to every adapter instance that (re)connects, subscribed before step 10, #1370)
+9. KNX health diagnostics (`init_knx_health` from `obs/knx_health/service.py`, #1474) — before the
+   adapters, so every KNX instance installs its cEMI observer when it connects; stopped after them
+10. Protocol adapters (`@register` decorator triggers self-registration on import)
+11. Logic Engine
+12. Autobackup Scheduler (`init_autobackup_scheduler` from `obs/api/v1/autobackup.py`)
+13. DB maintenance scheduler (`obs/db/maintenance.py`)
+14. Update check (`init_update_service` from `obs/update/service.py`, issue #1370) — publishes the
     read-only system DataPoints of `obs/core/system_datapoints.py` (created by the DataPoint
     Registry on every load) and schedules the first GitHub check a random 0–719 minutes later.
     `update_check.enabled: false` in `config.yaml` turns every request to GitHub off; the
@@ -474,12 +476,12 @@ One file per external library. Each test verifies the exact import paths and API
 |---|---|---|
 | `test_aiomqtt_contract.py` | `aiomqtt` | `Client(hostname=, port=, username=, password=)`, `publish/subscribe/messages`, `Message` fields |
 | `test_astral_contract.py` | `astral` | `LocationInfo.observer`, `sun()` keys, `SunDirection`, `time_at_elevation()` |
-| `test_croniter_contract.py` | `croniter` | `croniter(expr, now).get_next(datetime)` — exact manager.py pattern; croniter 7 meanings (max-step form, rejected and unsatisfiable expressions) and DST transitions in `Europe/Zurich` |
+| `test_croniter_contract.py` | `croniter` | `croniter(expr, now).get_next(datetime)` on the canonical form `obs.logic.cron_dialect` hands it (explicit lists, second last, #1567) and DST transitions in `Europe/Zurich`; the dialect itself is pinned by `tests/unit/logic/test_cron_dialect.py`, the migration by `test_cron_migration.py` against croniter 6.2.4 fire times |
 | `test_fastapi_contract.py` | `fastapi` | Routing, 422 response shape (`detail` list with `loc`/`msg`), `HTTPException`, `APIRouter` |
 | `test_holidays_contract.py` | `holidays` | `country_holidays()`, `.items()`, date membership, `subdiv` kwarg |
 | `test_jose_contract.py` | `python-jose` | `jwt.encode/decode` roundtrip, `JWTError`, expiry handling |
 | `test_pydantic_contract.py` | `pydantic` | v2 APIs: `model_dump()`, `model_validate()`, `field_validator(mode=)`, `model_config` |
-| `test_pymodbus_contract.py` | `pymodbus` | Import path `from pymodbus.client import Async*`, all read/write method names, `connected` |
+| `test_pymodbus_contract.py` | `pymodbus` | Import path `from pymodbus.client import Async*`, all read/write method names, `connected`; TLS: `CommParams` TLS fields, MBAP-over-TLS subclass keeps preset `comm_params` and uses `FramerSocket`, `ctx.call_create` |
 | `test_slowapi_contract.py` | `slowapi` | `Limiter`, `_rate_limit_exceeded_handler`, `RateLimitExceeded` |
 | `test_socketio_contract.py` | `python-socketio` | `AsyncClient`, `@sio.event`, `connect/emit/disconnect` as coroutines |
 | `test_xknx_contract.py` | `xknx` | `Telegram`, `GroupAddress`, `DPTArray/DPTBinary`, APCI types |

@@ -169,6 +169,14 @@
                     </div>
                   </div>
                   <div v-else class="mt-1 text-xs text-slate-500">{{ $t('datapoints.detail.knxNoDevices') }}</div>
+                  <!-- Group address health (#1474): admin-only like its API -->
+                  <KnxGroupAddressHealth
+                    v-if="knxGaHealth(ga.address)"
+                    class="mt-2 border-t border-slate-200 pt-2 dark:border-slate-700"
+                    :health="knxGaHealth(ga.address)"
+                    :instances="knxInstances"
+                    @changed="loadGaHealth"
+                  />
                 </div>
                 <div v-if="!bindingKnxGroupAddresses(b).length" class="text-xs text-slate-500 font-mono truncate">
                   {{ JSON.stringify(b.config) }}
@@ -247,7 +255,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { dpApi, logicApi } from '@/api/client'
+import { dpApi, knxHealthApi, logicApi } from '@/api/client'
 import { useDatapointStore } from '@/stores/datapoints'
 import { useWebSocketStore } from '@/stores/websocket'
 import { useKnxProjectStore } from '@/stores/knxProject'
@@ -263,6 +271,8 @@ import ConfirmDialog  from '@/components/ui/ConfirmDialog.vue'
 import DataPointForm          from '@/components/datapoints/DataPointForm.vue'
 import BindingForm            from '@/components/datapoints/BindingForm.vue'
 import DataPointHierarchyCard from '@/components/datapoints/DataPointHierarchyCard.vue'
+import KnxGroupAddressHealth from '@/components/knx/KnxGroupAddressHealth.vue'
+import { useAuthStore } from '@/stores/auth'
 
 const props   = defineProps({ id: { type: String, required: true } })
 const { t } = useI18n()
@@ -272,6 +282,7 @@ const { fmtNumber } = useRegionalFormat()
 const dpStore = useDatapointStore()
 const ws      = useWebSocketStore()
 const knxProject = useKnxProjectStore()
+const auth = useAuthStore()
 
 const dp                  = ref(null)
 const bindings            = ref([])
@@ -279,6 +290,8 @@ const bindingsLoading     = ref(false)
 const bindingsLoaded      = ref(false)
 const knxContext          = ref(null)
 const knxContextLoading   = ref(false)
+const gaHealth            = ref({})
+const knxInstances        = ref([])
 const logicUsages         = ref([])
 const logicUsagesLoading  = ref(false)
 const showEdit            = ref(false)
@@ -343,6 +356,27 @@ async function loadBindings() {
     bindingsLoaded.value = true
   }
   finally { bindingsLoading.value = false }
+  await loadGaHealth()
+}
+
+// Health of the bound group addresses (#1474); best effort and admin-only, like its API.
+async function loadGaHealth() {
+  const addresses = [...new Set(
+    bindings.value
+      .filter(b => b.adapter_type?.toUpperCase() === 'KNX')
+      .flatMap(b => bindingKnxGroupAddresses(b).map(ga => ga.address)),
+  )]
+  if (!auth.isAdmin || !addresses.length) {
+    gaHealth.value = {}
+    return
+  }
+  try {
+    const [health, instances] = await Promise.all([knxHealthApi.groupAddresses(addresses), knxHealthApi.instances()])
+    gaHealth.value = Object.fromEntries(health.data.map(item => [item.group_address, item]))
+    knxInstances.value = instances.data
+  } catch {
+    gaHealth.value = {}
+  }
 }
 
 async function loadKnxContext() {
@@ -399,6 +433,11 @@ function bindingKnxGroupAddresses(binding) {
 
 function knxGaContext(address) {
   return (knxContext.value?.group_addresses || []).find(item => item.address === address)
+}
+
+// Lookup by address (#1474): returns the health object, never the address itself.
+function knxGaHealth(address) {
+  return gaHealth.value[address]
 }
 
 function knxGaLabel(address) {

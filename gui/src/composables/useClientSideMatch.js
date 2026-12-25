@@ -1,3 +1,5 @@
+import { sourceMatches } from '@/utils/eventSource'
+
 /**
  * useClientSideMatch — pure-function matcher for a RingBuffer entry against
  * a FilterCriteria object. Used to gate and colour live WebSocket entries
@@ -9,6 +11,8 @@
  *   - devices[]     — server-resolved KNX physical addresses; pass-through
  *   - adapters[]    — case-insensitive OR over entry.source_adapter
  *   - tags[]        — OR over entry.metadata.datapoint.tags
+ *   - sources[]     — OR over the concrete source address (entry.source.address,
+ *                     #1472), case-insensitive, KNX PA in its stored form
  *   - q             — substring (case-insensitive) over name | datapoint_id | source_adapter
  *   - value_filter  — operator + value/lower/upper/pattern over entry.new_value
  *   - hierarchy_nodes — OR over entry.metadata.hierarchy_nodes for the same
@@ -80,6 +84,7 @@ export function isEmptyFilter(criteria) {
   if (hasList('devices')) return false
   if (hasList('tags')) return false
   if (hasList('adapters')) return false
+  if (hasList('sources')) return false
   if (typeof criteria.q === 'string' && criteria.q.trim().length > 0) return false
   if (criteria.value_filter && criteria.value_filter.operator) return false
   return true
@@ -141,6 +146,7 @@ export function matchEntry(entry, criteria) {
   const hasClientConstraint =
     hasDatapointConstraint ||
     (Array.isArray(criteria.adapters) && criteria.adapters.length > 0) ||
+    (Array.isArray(criteria.sources) && criteria.sources.length > 0) ||
     (Array.isArray(criteria.tags) && criteria.tags.length > 0) ||
     (typeof criteria.q === 'string' && criteria.q.trim().length > 0) ||
     (criteria.value_filter && criteria.value_filter.operator)
@@ -160,6 +166,11 @@ export function matchEntry(entry, criteria) {
     const requestedAdapters = _normalizedStrings(criteria.adapters)
     const sourceAdapter = String(entry.source_adapter ?? '').trim().toLowerCase()
     if (!sourceAdapter || !requestedAdapters.includes(sourceAdapter)) return false
+  }
+
+  // sources (#1472)
+  if (Array.isArray(criteria.sources) && criteria.sources.length > 0) {
+    if (!sourceMatches(entry, criteria.sources)) return false
   }
 
   // tags

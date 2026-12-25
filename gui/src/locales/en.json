@@ -17,7 +17,8 @@
     "logs": "Logs",
     "logic": "Logic Engine",
     "settings": "Settings",
-    "visu": "Visu"
+    "visu": "Visu",
+    "knxDiagnostics": "KNX diagnostics"
   },
   "sidebar": {
     "productName": "open bridge server",
@@ -34,7 +35,8 @@
     "password": "Password",
     "submit": "Sign in",
     "submitting": "Signing in …",
-    "logoAlt": "open bridge server"
+    "logoAlt": "open bridge server",
+    "celebrate": "Confetti for open bridge server's birthday"
   },
   "setup": {
     "title": "Initial setup",
@@ -923,11 +925,35 @@
         },
         "port": {
           "title": "Port",
-          "description": "Modbus TCP port (default: 502)"
+          "description": "Modbus TCP port (default: 502, with TLS: 802)"
         },
         "timeout": {
           "title": "Timeout (s)",
           "description": "Request timeout in seconds"
+        },
+        "tls": {
+          "title": "Use TLS",
+          "description": "Encrypted connection according to Modbus/TCP Security (MBAP framing inside TLS, default port 802). If TLS fails, there is no fallback to unencrypted Modbus TCP."
+        },
+        "tls_verify": {
+          "title": "Verify server certificate",
+          "description": "Checks the server's certificate chain, validity and hostname. Disable only for test setups or devices with a self-signed certificate."
+        },
+        "tls_ca_file": {
+          "title": "CA file (PEM)",
+          "description": "Path to a custom CA on the OBS host or inside the container, e.g. /data/certs/ca.pem. When set, only this CA is trusted; empty = system certificate store."
+        },
+        "tls_client_cert_file": {
+          "title": "Client certificate (PEM)",
+          "description": "Optional: path to the client certificate for mutual authentication (mTLS). Also used when server verification is disabled."
+        },
+        "tls_client_key_file": {
+          "title": "Private key (PEM)",
+          "description": "Path to the private key of the client certificate. Leave empty if the key is included in the certificate file."
+        },
+        "tls_client_key_password": {
+          "title": "Private key password",
+          "description": "Only for encrypted key files."
         }
       },
       "SNMP": {
@@ -1382,6 +1408,9 @@
       "webhookDuplicateSlug": "Duplicate slug(s) ignored: {slugs}",
       "webhookInvalidConfig": "Invalid instance configuration",
       "haActionFailed": "Home Assistant rejected {action}",
+      "modbusTlsConfigError": "Invalid TLS configuration: {error}",
+      "modbusTlsCertificateRejected": "TLS certificate of {host}:{port} rejected: {reason}",
+      "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}",
       "streamSourceNoHost": "No host configured",
       "streamSourceConnected": "Connected",
       "streamSourceDisconnected": "Disconnected",
@@ -1392,7 +1421,15 @@
       "configError": "Configuration error: {error}",
       "configValidationError": "Configuration validation error: {error}",
       "connectOk": "Connection to {type} successful",
-      "connectFailed": "Connection attempt failed"
+      "connectFailed": "Connection attempt failed",
+      "modbusTlsConfigError": "Invalid TLS configuration: {error}",
+      "modbusTlsCertificateRejected": "TLS certificate of {host}:{port} rejected: {reason}",
+      "modbusTlsHandshakeFailed": "TLS handshake with {host}:{port} failed: {reason}",
+      "modbusTlsNoResponse": "TLS connection to {host}:{port} established, but no Modbus response: {reason}. If the server requires a client certificate, check the certificate, key and CA.",
+      "modbusConnectionClosed": "{host}:{port} closed the connection without a Modbus response: {reason}",
+      "modbusGatewayOnly": "The gateway {host}:{port} answers but cannot reach the target device.",
+      "modbusUnitsSilent": "Connected to {host}:{port}, but none of the requested unit IDs answers. Check the unit ID or scan for it.",
+      "modbusUnitScanDone": "Unit ID scan at {host}:{port} finished."
     },
     "allowlist": {
       "bindingLabel": "Allowed networks (CIDR)",
@@ -1578,6 +1615,32 @@
       "nameLabel": "Object name",
       "resetName": "Restore proposal: {name}",
       "nameHint": "The names of new objects can be changed here before the import."
+    },
+    "modbusTcp": {
+      "tlsVerifyDisabledHint": "The connection is encrypted, but the server's identity is not verified.",
+      "unitIdLabel": "Unit ID for the test",
+      "unitIdHintTls": "Empty: the test asks the unit IDs of the enabled bindings.",
+      "unitIdHintPlain": "Empty: without TLS, the test only checks the connection.",
+      "scanHint": "The scan reads unit IDs 1–247 one after another, writes nothing and takes up to about two minutes.",
+      "scanStart": "Scan for unit ID",
+      "scanCancel": "Cancel scan",
+      "scanFound": "Unit IDs found:",
+      "scanUse": "Use unit ID {unit} for the test",
+      "scanNothingFound": "No unit ID found.",
+      "scanGateway": "For {n} unit IDs the gateway reports that the target device is unreachable.",
+      "scanUntested": "{n} unit IDs were not checked.",
+      "scanState": {
+        "running": "Scanning: {scanned} of {total} unit IDs checked",
+        "done": "Scan finished: {scanned} unit IDs checked",
+        "cancelled": "Scan cancelled: {scanned} of {total} unit IDs checked",
+        "failed": "Scan failed: {scanned} of {total} unit IDs checked"
+      },
+      "units": {
+        "answered": "Answer from unit ID: {units}",
+        "gateway": "Gateway answers, target device unreachable, unit ID: {units}",
+        "silent": "No answer from unit ID: {units}",
+        "untested": "Not checked, unit ID: {units}"
+      }
     }
   },
   "history": {
@@ -1633,7 +1696,8 @@
     "colValue": "Value",
     "colPrevValue": "Previous value",
     "colQuality": "Quality",
-    "colAdapter": "Adapter",
+    "colSource": "Source",
+    "sourceLocal": "local",
     "configureTitle": "Configure monitor",
     "storageMemory": "memory (RAM, no restart persistence)",
     "storageDisk": "disk (SQLite, persistent)",
@@ -1749,6 +1813,11 @@
       "expandingDeviceShort": "Loading",
       "tagsLabel": "Tags",
       "adapterLabel": "Adapter",
+      "sourcesLabel": "Source (address/ID)",
+      "sourcesPlaceholder": "e.g. 1.1.42 or sensor.living_room",
+      "sourcesHint": "Filters by the concrete source of an entry, e.g. the PA of the sending KNX device, an entity ID or a topic. One address per field; it is compared as typed, commas and spaces included.",
+      "addSource": "+ Source",
+      "removeSource": "Remove source",
       "fulltextLabel": "Full-text search (q)",
       "fulltextPlaceholder": "e.g. temperature",
       "valueFilterTitle": "Value filter",
@@ -2082,7 +2151,8 @@
       "ical": "iCalendar",
       "api_client": "API Client",
       "mcp_tool": "MCP Tool",
-      "hems_surplus": "Surplus control"
+      "hems_surplus": "Surplus control",
+      "countdown": "Countdown"
     },
     "selectGraph": "— Select logic sheet —",
     "newGraphBtn": "+ New",
@@ -2336,14 +2406,15 @@
         "legendRange": "range",
         "legendList": "list",
         "exprLabel": "Expression (edit directly)",
-        "exprHint": "Fields: Minute · Hour · Day · Month · Weekday",
+        "exprHint": "Fields: [second] · minute · hour · day · month · weekday",
         "fields": {
           "min": "Min",
           "hour": "Hrs",
           "day": "Day",
           "month": "Mon",
           "weekday": "DoW",
-          "weekdayHint": "0-6 (0=Sun)"
+          "weekdayHint": "0-6 (0=Sun)",
+          "sec": "Sec"
         },
         "presets": {
           "everyMinute": "Every minute",
@@ -2379,6 +2450,28 @@
           "yearlyJan": "Once yearly (Jan 1st)",
           "yearlyApr": "Once yearly (Apr 1st)",
           "yearlyOct": "Once yearly (Oct 1st)"
+        },
+        "legendWrap": "across the field boundary (22–2 h)",
+        "secondsHint": "Leave Sec empty = second 0. With a second the expression has six fields, the second first.",
+        "nextRuns": "Next runs (system time zone):",
+        "rejected": "The earlier version rejected this expression; the Trigger never fired. It stays off until you change the expression.",
+        "fieldNames": {
+          "second": "Second",
+          "minute": "Minute",
+          "hour": "Hour",
+          "day": "Day",
+          "month": "Month",
+          "weekday": "Weekday"
+        },
+        "errors": {
+          "notText": "The expression must be text.",
+          "fieldCount": "5 fields (no second) or 6 fields (second first) expected.",
+          "unsupported": "{field}: “{token}” is not supported (L, W, #, ? and H do not exist in OBS cron).",
+          "invalidValue": "{field}: “{token}” is not a valid value.",
+          "outOfRange": "{field}: “{token}” is out of the allowed range.",
+          "invalidStep": "{field}: in “{token}” the step must be a whole number of at least 1.",
+          "emptyItem": "{field}: the list “{token}” has an empty item.",
+          "noFutureMatch": "This schedule never matches again (e.g. February 31)."
         }
       },
       "mathFormula": {
@@ -2968,6 +3061,27 @@
           "blocked": "Blocked"
         },
         "releaseStateHint": "Release state in the last run (debug mode only, updated live)"
+      },
+      "countdown": {
+        "restart_policy": "On start while running",
+        "restart_policyOptions": {
+          "restart": "Restart",
+          "ignore": "Ignore",
+          "extend": "Add time",
+          "restart_if_longer": "Restart if longer"
+        },
+        "output_interval_s": "Output interval (s)",
+        "text_format": "Text format",
+        "text_formatOptions": {
+          "auto": "Automatic (hours only when needed)"
+        },
+        "idle_text": "Idle text",
+        "persist_state": "Keep state across restarts",
+        "on_server_restart": "After server restart",
+        "on_server_restartOptions": {
+          "resume": "Resume",
+          "cancel": "Cancel"
+        }
       }
     },
     "portLabels": {
@@ -3047,6 +3161,21 @@
         "remaining": "Remaining budget",
         "warning": "Warning",
         "release": "Release"
+      },
+      "countdown": {
+        "start": "Start",
+        "hours": "Hours",
+        "minutes": "Minutes",
+        "seconds": "Seconds",
+        "stop": "Stop",
+        "pause": "Pause",
+        "default_text": "Idle text",
+        "text": "Text",
+        "remaining_s": "Remaining (s)",
+        "percent": "Progress (%)",
+        "running": "Running",
+        "finished": "Finished",
+        "aborted": "Aborted"
       }
     },
     "nodeDescriptions": {
@@ -3099,7 +3228,8 @@
       "substring_extractor": "Extracts text from a string using substring operations or regular expressions. Modes: left_of / right_of (first or last occurrence), between (two markers), cut (position + length), regex (Python re syntax, capture groups selectable).",
       "ical": "Loads an iCal/ICS file from a URL and evaluates events. The RAW output delivers the raw calendar text. Each filter provides 4 outputs: Array (all events), Next date, Tomorrow (bool), Today (bool). Filters can be applied to Summary, Location and/or Description.",
       "api_client": "Sends HTTP requests (GET/POST/PUT…) to external APIs. The trigger input controls execution.",
-      "hems_surplus": "HEMS Lite: distributes the surplus measured at the grid connection point across several consumers by priority — continuously (0–100 %), on/off, or as a one-shot trigger. The list order is the priority; when the budget shrinks, consumers are reduced from the bottom up. With an invalid or stale meter value all outputs go to the safe state (0 %, off, no trigger). Every consumer has its own “Release” input; a locked consumer is skipped in the distribution and keeps its position."
+      "hems_surplus": "HEMS Lite: distributes the surplus measured at the grid connection point across several consumers by priority — continuously (0–100 %), on/off, or as a one-shot trigger. The list order is the priority; when the budget shrinks, consumers are reduced from the bottom up. With an invalid or stale meter value all outputs go to the safe state (0 %, off, no trigger). Every consumer has its own “Release” input; a locked consumer is skipped in the distribution and keeps its position.",
+      "countdown": "Counts a remaining time down and outputs it as a number and as text; fires when it ends."
     },
     "graphPicker": {
       "title": "Open Logic",
@@ -4212,5 +4342,271 @@
     "loadError": "The status could not be loaded.",
     "saveError": "The change could not be saved. Please try again.",
     "retry": "Try again"
+  },
+  "knxHealth": {
+    "unknownSourcesHint": "{count} physical addresses send on the bus but are not in the imported project.",
+    "openDiagnostics": "Open KNX diagnostics",
+    "table": {
+      "state": "State",
+      "lastSeen": "Last activity"
+    },
+    "passive": {
+      "unknown": "Not observed",
+      "seen": "Seen",
+      "stale": "Silent for a while"
+    },
+    "active": {
+      "unknown": "Not checked",
+      "reachable": "Reachable",
+      "suspect": "Suspect",
+      "unreachable": "Unreachable",
+      "blocked": "Check blocked",
+      "unsupported": "Check not possible"
+    },
+    "gaState": {
+      "unknown": "Not checked",
+      "reachable": "Delivers values",
+      "suspect": "Suspect",
+      "unreachable": "Delivers no values",
+      "blocked": "Check blocked",
+      "unsupported": "Check not possible"
+    },
+    "method": {
+      "none": "No monitoring",
+      "pa_check": "Check physical address",
+      "ga_read": "Read actively (GroupValueRead)",
+      "ga_passive": "Watch passively"
+    },
+    "cause": {
+      "ok": "Response received.",
+      "noResponse": "No response within {timeout_s} s.",
+      "addressConflict": "{responses} responses to the same address — possible address conflict.",
+      "invalidAddress": "Invalid physical address.",
+      "busy": "Another check of this address is running.",
+      "sendFailed": "The telegram could not be sent: {error}",
+      "unexpectedResponder": "Answers only from other devices ({responders}) — not from the expected sender.",
+      "dataSecure": "Data Secure telegrams on the address — the response cannot be evaluated.",
+      "notSeenInWindow": "No matching telegram on the group address within {window_s} s.",
+      "maintenance": "Maintenance mode active — no check.",
+      "adapterDisconnected": "KNX connection down — no check.",
+      "rateLimited": "Rate limit — please try again in {retry_after_s} s.",
+      "noInstance": "No unique KNX adapter instance — please choose one in the monitoring.",
+      "internalError": "Internal error during the check: {error}",
+      "requestFailed": "The check could not be requested.",
+      "windowNotElapsed": "Not a full window observed yet — a finding is possible in {remaining_s} s."
+    },
+    "events": {
+      "device_state_changed": "Check state: {current}",
+      "device_unreachable": "Device unreachable ({failures} failures in a row)",
+      "device_recovered": "Device reachable again",
+      "address_conflict": "Possible address conflict ({responses} responses)",
+      "ga_state_changed": "Group address check state: {current}",
+      "ga_unreachable": "Group address delivers no values ({failures} failures in a row)",
+      "ga_recovered": "Group address delivers values again",
+      "bus_repeat_ratio_high": "Repeat ratio above threshold ({percent} %)",
+      "bus_repeat_ratio_normal": "Repeat ratio back to normal ({percent} %)",
+      "bus_confirmation_errors_high": "Frequent confirmation errors ({errors} errors, {timeouts} timeouts)",
+      "bus_confirmation_errors_normal": "Confirmation errors back to normal",
+      "connection_lost": "KNX connection lost",
+      "connection_restored": "KNX connection restored",
+      "maintenance_on": "Maintenance mode switched on",
+      "maintenance_off": "Maintenance mode switched off"
+    },
+    "availability": {
+      "available": "Available",
+      "limited": "Limited",
+      "interface_dependent": "Interface dependent",
+      "not_exposed": "Not provided by xknx",
+      "unavailable": "Not available"
+    },
+    "capability": {
+      "frames": "Observed frames",
+      "repeat_flag": "Repeat flag",
+      "hop_count": "Hop count",
+      "priority": "Priority",
+      "confirmations": "Confirmations (L_Data.con)",
+      "confirmation_timeouts": "Confirmation timeouts",
+      "parse_errors": "cEMI parse errors",
+      "secure_undecodable": "Undecryptable Data Secure telegrams",
+      "connection_losses": "Connection losses",
+      "tunnel_sequence_errors": "Tunnel sequence errors",
+      "pa_check": "Active PA check",
+      "ga_read": "Active GA read",
+      "busmonitor": "Busmonitor mode",
+      "collisions": "Collisions",
+      "bit_errors": "Bit errors",
+      "bus_voltage": "Bus voltage",
+      "bus_load_percent": "Bus load in %"
+    },
+    "depth": {
+      "telegram": "Telegram level",
+      "cemi": "cEMI level",
+      "busmonitor": "Busmonitor"
+    },
+    "panel": {
+      "title": "Device health",
+      "passive": "Passive",
+      "lastSeen": "Last seen",
+      "lastTelegram": "Last telegram",
+      "secure": "Secure",
+      "repeated": "Repeated",
+      "instance": "Adapter instance",
+      "staleHint": "\"Silent for a while\" only means nothing was observed for more than {hours} h. Event-driven devices may be silent for a long time — this is no proof of a failure.",
+      "active": "Active check",
+      "alarm": "Alarm",
+      "method": "Method",
+      "lastChecked": "Last check",
+      "lastSuccess": "Last success",
+      "responseTime": "Response time",
+      "ms": "{ms} ms",
+      "series": "Series",
+      "seriesValue": "{ok} successes / {fail} failures in a row",
+      "cause": "Cause",
+      "nextCheck": "Next check",
+      "checking": "Checking …",
+      "checkNow": "Check now",
+      "events": "Recent diagnostic events",
+      "noEvents": "No diagnostic events.",
+      "unavailable": "Device health is not available.",
+      "gaHint": "Group addresses are monitored at a datapoint's KNX binding, not here: any device may answer on a group address."
+    },
+    "form": {
+      "title": "Monitoring",
+      "enabled": "Monitoring switched on",
+      "enabledDevice": "Check the physical address regularly",
+      "method": "Method",
+      "passiveWindow": "Expected window (s)",
+      "passiveWindowHint": "A telegram has to come within this time. A telegram reports “Delivers values” at once; the watch is evaluated once per window.",
+      "expectedSource": "Expected sender (optional)",
+      "expectedSourceHint": "Leave empty: every device that answers or sends counts.",
+      "expectedSourcePlaceholder": "any device, e.g. 1.1.5",
+      "interval": "Interval (s)",
+      "timeout": "Timeout (s)",
+      "failThreshold": "Alarm after failures",
+      "recoverThreshold": "All-clear after successes",
+      "staleAfter": "\"Silent\" after (s)",
+      "staleAfterDefault": "Adapter instance default",
+      "instance": "Adapter instance",
+      "instanceAuto": "Automatic",
+      "busLoadHint": "Every PA check sends a telegram; the passive observation puts no load on the bus.",
+      "saveError": "Monitoring could not be saved.",
+      "remove": "Remove monitoring"
+    },
+    "trend": {
+      "logical": "Logical telegrams",
+      "repeated": "Repeated frames",
+      "unit": "Frames per minute",
+      "empty": "No data yet.",
+      "aria": "Frames per minute, logical and repeated",
+      "own": "OBS' own frames",
+      "table": "As table",
+      "minute": "Minute",
+      "errors": "Errors"
+    },
+    "view": {
+      "title": "KNX diagnostics",
+      "subtitle": "Bus health, diagnosis depth and events per KNX adapter instance.",
+      "noInstances": "No KNX adapter instance exists.",
+      "capabilities": "Diagnosis depth",
+      "depth": "Diagnosis depth",
+      "connectionType": "Connection",
+      "connected": "Connected",
+      "disconnected": "Disconnected",
+      "notRunning": "Not started",
+      "startupGate": "Startup delay: active checks from {time}.",
+      "repeatImplausible": "Every frame carries the repeat flag — the interface probably passes on request semantics. Repetitions are not reliable here.",
+      "notLabVerified": "Derived from the xknx source code, not verified in a lab yet.",
+      "evidence": "Observed since start: {frames} frames, {repeated} of them repeated, {confirmations} confirmations.",
+      "rates": "Rates",
+      "alarmRepeat": "Repeat ratio high",
+      "alarmConfirmation": "Frequent confirmation errors",
+      "window1m": "1 min",
+      "window5m": "5 min",
+      "notAvailable": "n/a",
+      "noBusLoad": "Shown are observed frames/s — no electrically measured bus load.",
+      "hopCounts": "Hop count",
+      "priorities": "Priority",
+      "trend": "Trend",
+      "range1h": "1 hour",
+      "range6h": "6 hours",
+      "range24h": "24 hours",
+      "talkers": "Top talkers (5 min)",
+      "senderNotCause": "The source address shows who sent a frame — not necessarily who caused the repetition.",
+      "unknownSources": "Unknown addresses",
+      "noUnknownSources": "All observed addresses are in the project.",
+      "events": "Diagnostic events",
+      "settings": "Adapter instance settings",
+      "loadError": "KNX diagnostics could not be loaded."
+    },
+    "rate": {
+      "framesPerS": "Observed frames/s",
+      "logicalPerS": "Logical telegrams/s",
+      "frames": "Observed frames",
+      "repeated": "Repeated frames",
+      "repeatRatio": "Repeat ratio",
+      "framesOut": "OBS' own frames",
+      "diagnosticOut": "of which check telegrams",
+      "confirmationErrors": "Confirmation errors",
+      "confirmationTimeouts": "Confirmation timeouts",
+      "parseErrors": "Parse/unsupported errors",
+      "secureUndecodable": "Undecryptable (Data Secure)",
+      "connectionLosses": "Connection losses"
+    },
+    "talkers": {
+      "frames": "Sources by frames",
+      "repeatedSources": "Sources by repetitions",
+      "repeatedPairs": "Source → destination by repetitions",
+      "none": "No data."
+    },
+    "settings": {
+      "maintenance": "Maintenance mode (no active checks)",
+      "max_checks_per_minute": "Max. active checks per minute",
+      "startup_delay_s": "Startup delay (s)",
+      "passive_stale_after_s": "\"Silent\" after (s)",
+      "repeat_ratio_threshold": "Repeat ratio threshold (0–1)",
+      "repeat_min_frames": "Minimum frames for the ratio",
+      "confirmation_error_threshold": "Confirmation error threshold (5 min)",
+      "saveError": "Settings could not be saved."
+    },
+    "ga": {
+      "title": "Monitored group addresses",
+      "notMonitored": "Not monitored",
+      "paused": "paused",
+      "monitor": "Monitor …",
+      "edit": "Edit monitoring",
+      "lastChecked": "Checked {time}",
+      "lastSeen": "Last telegram {time} from {source}",
+      "none": "No group address is monitored. Monitoring is set up at a datapoint's KNX binding.",
+      "address": "Group address",
+      "datapoints": "Datapoints",
+      "method": "Method",
+      "state": "State",
+      "busLoadHint": "Reading actively sends a telegram; a device with the read flag set answers. Watching passively puts no load on the bus."
+    }
+  },
+  "occasions": {
+    "birthday": "open bridge server turns {n} year old today! | open bridge server turns {n} years old today!",
+    "newYear": "Happy New Year!",
+    "lunarNewYear": "Happy Chinese New Year!",
+    "eidAlFitr": "Eid Mubarak – happy Eid al-Fitr!",
+    "passover": "Chag Pesach Sameach – happy Passover!",
+    "easter": "Happy Easter!",
+    "vesak": "Happy Vesak!",
+    "eidAlAdha": "Eid Mubarak – happy Eid al-Adha!",
+    "roshHashanah": "Shana Tova – happy Rosh Hashanah!",
+    "diwali": "Happy Diwali!",
+    "christmas": "Merry Christmas!"
+  },
+  "occasionLinks": {
+    "newYear": "https://en.wikipedia.org/wiki/New_Year%27s_Day",
+    "lunarNewYear": "https://en.wikipedia.org/wiki/Chinese_New_Year",
+    "eidAlFitr": "https://en.wikipedia.org/wiki/Eid_al-Fitr",
+    "passover": "https://en.wikipedia.org/wiki/Passover",
+    "easter": "https://en.wikipedia.org/wiki/Easter",
+    "vesak": "https://en.wikipedia.org/wiki/Vesak",
+    "eidAlAdha": "https://en.wikipedia.org/wiki/Eid_al-Adha",
+    "roshHashanah": "https://en.wikipedia.org/wiki/Rosh_Hashanah",
+    "diwali": "https://en.wikipedia.org/wiki/Diwali",
+    "christmas": "https://en.wikipedia.org/wiki/Christmas"
   }
 }

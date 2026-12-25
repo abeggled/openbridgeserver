@@ -103,6 +103,25 @@ class LogicGraphImport(BaseModel):
     control_class: ControlClassName = "room_local"
 
 
+class CronValidateIn(BaseModel):
+    """Request of ``POST /api/v1/logic/cron/validate`` (#1567)."""
+
+    expression: str
+
+
+class CronValidateError(BaseModel):
+    code: str
+    message: str
+    field: str | None = None
+    token: str | None = None
+
+
+class CronValidateOut(BaseModel):
+    valid: bool
+    error: CronValidateError | None = None
+    next_runs: list[str] = Field(default_factory=list)
+
+
 class NodeTypePort(BaseModel):
     id: str
     label: str

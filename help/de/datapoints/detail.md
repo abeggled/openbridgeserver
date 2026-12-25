@@ -42,6 +42,28 @@ dieser Kontext verfügbar ist. „Verknüpfung hinzufügen" öffnet das Formular
 Adapter-Verbindung; jede bestehende Verknüpfung lässt sich von hier aus bearbeiten oder
 löschen.
 
+Admins sehen bei jeder Gruppenadresse einer KNX-Verknüpfung zusätzlich ihre **Gesundheit**
+(#1474) und können sie überwachen lassen:
+
+- *Passiv überwachen* — sendet nichts; erwartet innerhalb des Fensters ein Telegramm auf der
+  Gruppenadresse. Für zyklisch sendende Funktionen (Temperaturen, Zählerstände) die
+  schonendste Variante. Ein Telegramm meldet sofort „Liefert Werte“; ausgewertet wird einmal
+  pro Fenster, ein eigenes Intervall gibt es nicht. „Liefert keine Werte“ ist erst nach einem
+  ganzen beobachteten Fenster möglich — nach dem Start oder einer Wiederverbindung meldet
+  „Jetzt prüfen“ bis dahin, wie lange es noch dauert. Es zählen nur Telegramme, die über
+  die prüfende Adapterinstanz ankommen.
+- *Aktiv lesen* — sendet ein `GroupValueRead`; ein Gerät mit gesetztem Lese-Flag antwortet.
+  Die Antwort aktualisiert den Wert, löst aber weder Weiterleitung noch Logik aus.
+- *Erwarteter Absender* (optional) — leer zählt jedes Gerät; mit Adresse zählt nur dieses
+  Gerät: Passiv werden Telegramme anderer ignoriert, beim aktiven Lesen gilt eine Antwort nur
+  von anderen Geräten als Fehlschlag. Ändert man Methode, Fenster oder erwarteten Absender,
+  beginnt die Auswertung neu.
+
+Fehlschläge in Folge lösen nach der eingestellten Schwelle einen Alarm aus, die Entwarnung
+braucht die eingestellte Anzahl Erfolge. „Jetzt prüfen" führt die eingestellte Methode sofort
+aus, ohne Überwachung ein Lesen. Alle überwachten Gruppenadressen stehen gesammelt in der
+**KNX-Diagnose**.
+
 ## Logik-Verknüpfungen {#datapoints-detail-logic}
 
 Jeder Logik-Graph-Knoten, der dieses Objekt liest oder beschreibt, mit einem Link, der den

@@ -17,6 +17,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +52,8 @@ from obs.datetime_format import DATETIME_SETTING_KEYS, validate_datetime_setting
 from obs.db.backup import copy_for_backup
 from obs.db.database import Database, get_db
 from obs.logic.capabilities import LOGIC_CAPABILITIES, LOGIC_CREATE_CAPABILITY
+from obs.logic.cron_migration import log_changes as log_cron_changes
+from obs.logic.cron_migration import migrate_flow as migrate_cron_flow
 from obs.logic.models import FlowData
 from obs.logic.validation import validate_timer_durations, validate_write_targets
 from obs.models.authz import AuthzPrincipalGrant
@@ -81,7 +84,14 @@ _UPDATE_SETTING_PREFIX = "update."
 _TELEMETRY_SETTING_PREFIX = "telemetry."
 
 
-_EXPORT_VERSION = "5"
+_EXPORT_VERSION = "6"
+# Exports before format 6 stored Trigger expressions in croniter 6.2's reading (#1567).
+_FIRST_CRON_DIALECT_EXPORT_VERSION = 6
+
+
+def _export_predates_cron_dialect(version: str) -> bool:
+    """True for an export of an OBS that still read cron expressions with croniter 6.2."""
+    return version.isascii() and version.isdigit() and int(version) < _FIRST_CRON_DIALECT_EXPORT_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -689,12 +699,22 @@ async def export_db(
     )
 
 
+_db_restore_lock = asyncio.Lock()
+
+
+async def _one_db_restore_at_a_time() -> AsyncIterator[None]:
+    """A second upload waits: it must neither stop nor release what the first one has stopped."""
+    async with _db_restore_lock:
+        yield
+
+
 @router.post("/import/db", status_code=status.HTTP_200_OK)
 async def import_db(
     request: Request = None,  # type: ignore[assignment]
     file: UploadFile = File(...),
     _admin: str = Depends(get_admin_user),
     db: Database = Depends(lambda: get_db()),
+    _turn: None = Depends(_one_db_restore_at_a_time),
 ) -> dict:
     """SQLite-Datenbank aus hochgeladener Datei wiederherstellen.
 
@@ -705,8 +725,10 @@ async def import_db(
 
     dst_path = get_settings().database.path
     audit_context = build_audit_context(request, _admin)
+    db_replaced = False
     db_disconnected = False
     operation_succeeded = False
+    knx_health_suspended = False
 
     # Hochgeladene Datei in temporäre Datei speichern
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
@@ -731,9 +753,18 @@ async def import_db(
         try:
             from obs.logic.manager import get_logic_manager
 
-            await get_logic_manager().stop()
+            await get_logic_manager().stop(restoring=True)
         except Exception:
             logger.exception("Logic engine stop before DB restore failed — continuing restore anyway")
+
+        # KNX diagnostics (#1474): its loaded monitoring and check states belong to the replaced DB
+        try:
+            from obs.knx_health.service import suspend_knx_health
+
+            await suspend_knx_health()
+            knx_health_suspended = True
+        except Exception:
+            logger.exception("KNX diagnostics stop before DB restore failed — continuing restore anyway")
 
         # Keep private transactions blocked until the replacement connection
         # and its in-memory registry snapshot are consistent again.
@@ -746,6 +777,7 @@ async def import_db(
                 src_conn = sqlite3.connect(tmp.name)
                 dst_conn = sqlite3.connect(dst_path)
                 src_conn.backup(dst_conn)
+                db_replaced = True
                 dst_conn.close()
                 src_conn.close()
             except Exception as exc:
@@ -760,12 +792,21 @@ async def import_db(
             reg.forget()
             await reg.load_from_db()
 
-        # Logic Engine neu starten
+        # KNX-Diagnose aus der wiederhergestellten DB aufbauen, bevor die Adapter sie wieder nutzen
+        try:
+            from obs.knx_health.service import resume_knx_health
+
+            knx_health_suspended = False
+            await resume_knx_health()
+        except Exception:
+            logger.exception("KNX diagnostics reload after DB restore failed")
+
+        # Logic Engine neu starten — vor den Adaptern, damit sie deren erste Werte sieht. Countdowns
+        # aus dem Backup warten auf die Adapter: Was sie schreiben, soll die Geräte erreichen (#1165)
         try:
             from obs.logic.manager import get_logic_manager
 
-            logic_mgr = get_logic_manager()
-            await logic_mgr.start()
+            await get_logic_manager().start(hold_countdowns=True)
         except Exception:
             logger.exception("Logic engine restart after DB restore failed")
 
@@ -780,6 +821,13 @@ async def import_db(
             adapters_restarted = len(adapter_registry.get_all_instances())
         except Exception:
             logger.exception("Adapter restart after DB restore failed")
+        finally:
+            try:
+                from obs.logic.manager import get_logic_manager
+
+                await get_logic_manager().release_countdowns()
+            except Exception:
+                logger.exception("Countdown restart after DB restore failed")
 
         # Update-Kanal und -Status (#1370) gehören zur Installation, nicht zum Backup:
         # zurückschreiben und die Systemdatenpunkte neu befüllen — erst nach dem
@@ -814,6 +862,20 @@ async def import_db(
         if db_disconnected:
             await db.connect()
             db_disconnected = False
+        try:
+            from obs.logic.manager import get_logic_manager
+
+            get_logic_manager().restore_failed(replaced=db_replaced)
+        except Exception:
+            logger.exception("Logic engine: resuming after a failed DB restore failed")
+        if knx_health_suspended:
+            # The restore failed: the diagnostics run on with the database that is back now.
+            try:
+                from obs.knx_health.service import resume_knx_health
+
+                await resume_knx_health()
+            except Exception:
+                logger.exception("KNX diagnostics restart after failed DB restore failed")
         writer = AuditLogWriter(db, audit_context)
         await writer.write_contract("POST", "/api/v1/config/import/db", resource_id="global", outcome=AuditOutcome.FAILED)
         raise
@@ -1163,8 +1225,11 @@ async def import_config(
 
     # --- Logic Graphs ---
     imported_graph_ids: list[str] = []
+    migrate_cron = _export_predates_cron_dialect(body.obs_version)
     for lg in body.logic_graphs:
         try:
+            if migrate_cron:
+                log_cron_changes(f"{lg.id[:8]} ({lg.name})", migrate_cron_flow(lg.flow_data))
             row = await db.fetchone("SELECT id FROM logic_graphs WHERE id=?", (lg.id,))
             flow = FlowData.model_validate(lg.flow_data)
             validate_timer_durations(flow)
@@ -1216,7 +1281,8 @@ async def import_config(
             for graph_id in imported_graph_ids:
                 manager.invalidate_cache(graph_id)
                 await manager.reset_node_state(graph_id)
-            await manager.reload()
+            # initialize_graphs below shows the dropped countdowns idle, once the adapters are back.
+            await manager.reload(show_idle_countdowns=False)
         except Exception as exc:
             logger.exception("Logic manager reload failed")
             result.errors.append(f"Logic manager reload: {exc}")
@@ -1669,6 +1735,20 @@ async def factory_reset(
 
     try:
         for table in ("knx_space_device_links", "knx_co_ga_links", "knx_comm_objects", "knx_devices", "knx_project", "knx_ga_merge_conflicts"):
+            await db.execute_and_commit(f"DELETE FROM {table}")
+        # KNX health (#1474): monitoring, check states and events; the per-instance tables went with the instances.
+        # Forget the in-memory state first: each DELETE awaits, and a service flush in between
+        # must find nothing dirty to write back.
+        from obs.knx_health.service import forget_all_knx_health
+
+        forget_all_knx_health()
+        for table in (
+            "knx_device_monitoring",
+            "knx_device_check_state",
+            "knx_ga_monitoring",
+            "knx_ga_check_state",
+            "knx_diagnostic_events",
+        ):
             await db.execute_and_commit(f"DELETE FROM {table}")
         row = await db.fetchone("SELECT COUNT(*) as n FROM knx_group_addresses")
         result.knx_group_addresses_deleted = row["n"] if row else 0
