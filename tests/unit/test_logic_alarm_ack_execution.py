@@ -24,7 +24,7 @@ from obs.adapters.message.providers.base import MessageSendResult
 from obs.core.event_bus import DataValueEvent
 from obs.logic import alarm_ack
 from obs.logic.executor import GraphExecutor
-from obs.logic.manager import LogicManager, _cron_fire_overrides, _scoped, _ScopedState
+from obs.logic.manager import LogicManager, _cron_fire_overrides, _ical_payload_limit_bytes, _scoped, _ScopedState
 from obs.logic.models import FlowData
 from tests.unit.conftest import edge, node
 
@@ -1460,6 +1460,145 @@ async def test_a_closed_gate_stops_a_direct_impulse_at_its_data_input():
     sheet.backdate(6)
     await sheet.run(TICK)
     assert len(sheet.sent) == 1
+
+
+# ── Review round 14 of #1591 ───────────────────────────────────────────────
+# A Memory is a tick boundary, an independent impulse acknowledges beside a held
+# object, an alarm's report is an impulse, and the run of an alarm's clock does
+# not fetch a calendar outside its branch.
+
+
+def _sheet_without(nodes, edges, removed):
+    flow = _flow(nodes, edges)
+    flow.edges[:] = [e for e in flow.edges if (e.source, e.target) not in removed]
+    return Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+
+
+def _noon_cron():
+    return node("cron", "timer_cron", {"cron": "0 12 * * *"})
+
+
+async def _alarm_clock_run(sheet):
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await sheet.manager._alarm_ack_run(GRAPH, "aa", "Alarm", sheet.flow)
+
+
+@pytest.mark.asyncio
+async def test_memory_does_not_pass_an_impulse_within_the_same_run():
+    sheet = _sheet_without(
+        [_noon_cron(), node("inv", "not"), node("mem", "memory", {"initial_value": "true", "data_type": "bool"}), node("both", "and")],
+        [
+            edge("cron", "inv", "trigger", "in1"),
+            edge("inv", "mem", "out", "in"),
+            edge("mem", "both", "out", "in1"),
+            edge("ra", "both", "value", "in2"),
+            edge("both", "aa", "out", "alarm"),
+        ],
+        {("ra", "aa")},
+    )
+    await sheet.event(ALARM_DP, False)
+    await sheet.event(ALARM_DP, True)
+    assert (await sheet.event(ACK_DP, True))["aa"]["acked"] is True
+    result = await sheet.run(_cron_fire_overrides(["cron"]))
+    assert (result["inv"]["out"], result["mem"]["out"], result["both"]["out"]) == (False, True, True)
+    reopened = result["aa"]["unacked"]
+    if reopened:
+        sheet.backdate(6)
+        await _alarm_clock_run(sheet)
+    assert (reopened, len(sheet.sent)) == (False, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
+async def test_an_independent_pulse_can_acknowledge_beside_a_held_object(held):
+    sheet = _sheet_without(
+        [_noon_cron(), node("either", "or")],
+        [edge("rq", "either", "value", "in1"), edge("cron", "either", "trigger", "in2"), edge("either", "aa", "out", "ack")],
+        {("rq", "aa")},
+    )
+    await sheet.event(ACK_DP, held)
+    assert (await sheet.event(ALARM_DP, True))["aa"]["unacked"] is True
+    result = await sheet.run(_cron_fire_overrides(["cron"]))
+    assert result["either"]["out"] is True
+    if result["aa"]["unacked"]:
+        sheet.backdate(6)
+        await _alarm_clock_run(sheet)
+    assert (result["aa"].get("acked"), result["aa"]["unacked"], len(sheet.sent)) == (True, False, 1)
+
+
+@pytest.mark.asyncio
+async def test_repeated_report_pulse_reopens_a_downstream_alarm():
+    sheet = _sheet_without(
+        [node("relay", "alarm_ack", {"message": "Eskalation", "interval_min": 5})],
+        [
+            edge("aa", "relay", "notify", "alarm"),
+            edge("rq", "relay", "value", "ack"),
+            edge("relay", "notify", "notify", "trigger"),
+            edge("relay", "notify", "text", "message"),
+        ],
+        {("rq", "aa"), ("aa", "notify")},
+    )
+    await sheet.event(ACK_DP, False)
+    assert (await sheet.event(ALARM_DP, True))["relay"]["unacked"] is True
+    assert sheet.sent == ["Eskalation"]
+    acknowledged = await sheet.event(ACK_DP, True)
+    assert (acknowledged["relay"]["acked"], acknowledged["relay"]["unacked"]) == (True, False)
+    sheet.backdate(6)
+    await _alarm_clock_run(sheet)
+    state = sheet.manager._hysteresis[GRAPH]
+    assert state["aa"]["count"] == 2
+    assert (state["relay"]["unacked"], sheet.sent) == (True, ["Eskalation", "Eskalation"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_calendar", [False, True])
+async def test_an_independent_calendar_cannot_block_the_alarm_scheduler(with_calendar):
+    url = "https://calendar.example/office.ics"
+    calendar = {"url": url, "refresh_interval_min": 60}
+    sheet = _sheet_without([node("calendar", "ical", calendar)] if with_calendar else [], [], set())
+    cache = {
+        "_ical_last_attempt_url": url,
+        "_ical_last_attempt_limit": _ical_payload_limit_bytes(calendar),
+        "_ical_last_attempt_ts": datetime.now(UTC).timestamp(),
+    }
+    sheet.manager._hysteresis[GRAPH] = {"calendar": cache}
+    await sheet.event(ALARM_DP, True)
+    assert len(sheet.sent) == 1
+    sheet.backdate(6)
+    cache["_ical_last_attempt_ts"] = 0
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def reply(request):
+        requests.append((request.method, str(request.url)))
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, content=b"BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    client = httpx.AsyncClient
+    with (
+        patch("obs.logic.manager.httpx.AsyncClient", side_effect=lambda **kw: client(transport=httpx.MockTransport(reply), **kw)),
+        patch("obs.logic.manager._build_ical_fetch_targets", return_value=([url], {}, {})),
+        patch("obs.logic.manager.asyncio.to_thread", side_effect=inline),
+    ):
+        run = asyncio.create_task(_alarm_clock_run(sheet))
+        waiting = asyncio.create_task(entered.wait())
+        try:
+            done, _ = await asyncio.wait({run, waiting}, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+            assert done
+            before_release = len(sheet.sent)
+        finally:
+            release.set()
+            waiting.cancel()
+            await asyncio.gather(run, waiting, return_exceptions=True)
+    assert len(sheet.sent) == 2
+    assert (requests, before_release) == ([], 2)
 
 
 # ── Review round 8 of #1591 ────────────────────────────────────────────────

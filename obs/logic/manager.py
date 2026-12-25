@@ -6139,7 +6139,9 @@ class LogicManager:
                     cached.pop(key, None)
 
         for node in flow.nodes:
-            if node.type != "ical":
+            if node.type != "ical" or node.id in outside_scope:
+                # A block outside the run's scope keeps its calendar as it is: the
+                # run of an alarm's clock must not wait for an unrelated download.
                 continue
             url = (node.data.get("url") or "").strip()
             if not url:

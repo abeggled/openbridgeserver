@@ -110,6 +110,7 @@ def evaluate(
     level_alarm: bool = True,
     pulse_alarm: bool = False,
     pulse_fired: bool = False,
+    ack_pulse_fired: bool = False,
 ) -> dict[str, Any]:
     """Advance the alarm by one run and return the block's outputs.
 
@@ -123,7 +124,8 @@ def evaluate(
     does. ``pulse_fired`` tells that an impulse upstream fired in this run.
     A true that arrives from an impulse is a new alarm and leaves the level
     of the input as it was: beside an object's level, that level still ends
-    an auto alarm the object started.
+    an auto alarm the object started. ``ack_pulse_fired`` tells the same of
+    the ``ack`` input: an impulse got through to it in this run.
     """
     previous_alarm = state.get("alarm_level")
     previous_ack = state.get("ack_level")
@@ -142,7 +144,7 @@ def evaluate(
             alarm_in = None
     alarm = previous_alarm if alarm_in is None or pulse else to_bool(alarm_in)
     ack_in = inputs.get("ack")
-    if arrived is not None and "ack" not in arrived and previous_ack is not None and to_bool(ack_in) is not False:
+    if not ack_pulse_fired and arrived is not None and "ack" not in arrived and previous_ack is not None and to_bool(ack_in) is not False:
         # A cached true only sets a baseline that is still unknown. A false
         # always counts: a trigger output that did not fire supplies it, and
         # a release never acknowledges, it only re-arms the next pulse.
@@ -153,7 +155,9 @@ def evaluate(
 
     # Only an observed change from false counts: the first known level, from
     # an earlier press or an object without a value until now, is a baseline.
-    ack_edge = ack is True and previous_ack is False
+    # An impulse that gets through to the input is a press of its own, even
+    # beside an object that holds the input true.
+    ack_edge = ack is True and (previous_ack is False or ack_pulse_fired)
     rising = pulse or (alarm is True and previous_alarm is not True)
     falling = alarm is False and previous_alarm is True
     latching = config.get("clear_mode", CLEAR_LATCHING) != CLEAR_AUTO

@@ -106,9 +106,11 @@ def _json_preview_snapshot(data_obj: Any) -> tuple[str, bool]:
 # resting value between its pulses that says nothing about an alarm (#1588).
 _ALARM_LEVEL_SOURCE_TYPES = frozenset({"datapoint_read", "const_value"})
 # Outputs that are true only in the run of their event: a Trigger's pulse, an
-# edge, a ``changed`` output. On an ``alarm`` input each of their true values is
+# edge, a ``changed`` output, an alarm's report. On an ``alarm`` input each of their true values is
 # a new alarm, and their resting false between two events is no all-clear.
-_ALARM_PULSE_OUTPUTS = frozenset({("timer_cron", "trigger"), ("timer_delay", "trigger"), ("edge_detect", "rising"), ("edge_detect", "falling")})
+_ALARM_PULSE_OUTPUTS = frozenset(
+    {("timer_cron", "trigger"), ("timer_delay", "trigger"), ("edge_detect", "rising"), ("edge_detect", "falling"), ("alarm_ack", "notify")}
+)
 # Blocks without state between an impulse and an alarm input: evaluating them
 # once more, with the impulse at rest, tells whether it reached the input.
 _ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "clamp"})
@@ -443,8 +445,8 @@ class GraphExecutor:
             outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
         )
 
-    def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None) -> tuple[bool, bool]:
-        """How impulses feed an alarm_ack's ``alarm`` input (#1588): ``(only, fired)``.
+    def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None, input_handle: str = "alarm") -> tuple[bool, bool]:
+        """How impulses feed an alarm_ack's ``alarm`` (or *input_handle*) input (#1588): ``(only, fired)``.
 
         An impulse is an output of ``_ALARM_PULSE_OUTPUTS`` or a ``changed``
         output. *only*: every path to the input passes one, so the input holds
@@ -463,7 +465,7 @@ class GraphExecutor:
         outputs = outputs or {}
         nodes = {node.id: node for node in self.flow.nodes}
         edge_map = self._build_edge_map()
-        alarm_source = edge_map.get(node_id, {}).get("alarm")
+        alarm_source = edge_map.get(node_id, {}).get(input_handle)
         if alarm_source is None:
             return False, False
 
@@ -482,6 +484,13 @@ class GraphExecutor:
             else:
                 only = False  # a source reached past no impulse: a level
 
+        def feeding(source: str) -> dict[str, tuple[str, str]]:
+            """What comes into *source* within this run: nothing for a tick boundary
+            such as a Memory, whose output this run's inputs never change."""
+            if source not in nodes or nodes[source].type in TICK_BOUNDARY_NODE_TYPES:
+                return {}
+            return edge_map.get(source, {})
+
         resting: dict[tuple[str, str], Any] = {}
 
         def at_rest(source: str, handle: str) -> Any:
@@ -491,7 +500,7 @@ class GraphExecutor:
                 return resting[key]
             actual = outputs.get(source, {}).get(handle)
             resting[key] = actual  # a loop back to here changes nothing
-            wired = edge_map.get(source, {}) if source in nodes else {}
+            wired = feeding(source)
             upstream = {port: at_rest(*origin) for port, origin in wired.items()}
             if is_pulse(source, handle):
                 value = False if self._to_bool(actual) else actual
@@ -515,7 +524,7 @@ class GraphExecutor:
             key = (source, handle)
             if key not in handing_on:
                 handing_on[key] = False  # a loop back to here carries nothing
-                wired = edge_map.get(source, {}) if source in nodes else {}
+                wired = feeding(source)
                 if source in nodes and nodes[source].type == "gate":
                     enable = wired.get("enable")
                     open_ = self._to_bool(outputs.get(enable[0], {}).get(enable[1]) if enable else None) != bool(
@@ -3205,6 +3214,7 @@ class GraphExecutor:
                 state = self.hysteresis_state.setdefault(node.id, {})
                 arrived = self.event_input_handles.get(node.id, set()) if self.event_input_handles is not None else None
                 pulse_only, pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs)
+                ack_pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs, "ack")[1]
                 return alarm_ack.evaluate(
                     d,
                     inputs,
@@ -3215,6 +3225,7 @@ class GraphExecutor:
                     level_alarm=self._alarm_input_is_level(node.id, self._run_outputs),
                     pulse_alarm=pulse_only,
                     pulse_fired=pulse_fired,
+                    ack_pulse_fired=ack_pulse_fired,
                 )
 
             case "consumption_counter":
