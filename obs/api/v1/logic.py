@@ -5,6 +5,7 @@ GET    /api/v1/logic/graphs                   list all logic graphs
 POST   /api/v1/logic/graphs                   create a new graph
 POST   /api/v1/logic/graphs/import            import graph from JSON
 POST   /api/v1/logic/graphs/validate          validate flow topology
+POST   /api/v1/logic/cron/validate            check a Trigger cron expression
 GET    /api/v1/logic/graphs/{id}              get graph (with flow_data)
 PUT    /api/v1/logic/graphs/{id}              full update (save canvas)
 PATCH  /api/v1/logic/graphs/{id}             partial update (name/enabled)
@@ -22,6 +23,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -34,9 +36,17 @@ from obs.api.v1.application_audit import audit_application_contract, mark_contra
 from obs.api.v1.content_disposition import attachment_header
 from obs.db.database import Database, get_db
 from obs.logic.capabilities import LOGIC_CREATE_CAPABILITY
+from obs.logic.cron_dialect import FIELDS as CRON_FIELDS
+from obs.logic.cron_dialect import CronSyntaxError
+from obs.logic.cron_dialect import croniter_expression as cron_croniter_expression
+from obs.logic.cron_migration import log_changes as log_cron_changes
+from obs.logic.cron_migration import migrate_flow_model as migrate_cron_flow_model
 from obs.logic.graph_analysis import config_schema_warnings, topology_warnings
 from obs.logic.manager import InvalidFireTriggerError, _migrate_legacy_node_data, _normalise_api_client_variables
 from obs.logic.models import (
+    CronValidateError,
+    CronValidateIn,
+    CronValidateOut,
     FlowData,
     LogicEdge,
     LogicGraphCreate,
@@ -57,6 +67,11 @@ from obs.logic.validation import validate_node_types, validate_timer_durations, 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["logic"])
+
+# A single exported logic sheet: version 2 stores Trigger expressions in the OBS cron
+# dialect (#1567), version 1 in croniter 6.2's reading.
+_GRAPH_EXPORT_VERSION = 2
+_FIRST_CRON_DIALECT_GRAPH_EXPORT_VERSION = 2
 
 
 def _validate_timer_durations(flow_data: FlowData) -> None:
@@ -699,11 +714,11 @@ async def validate_graph(
 ) -> dict:
     """Check `flow_data` for problems before saving it — advisory, does not persist anything.
 
-    Four checks, all returned as one flat `warnings` list (`{node_id, code, message}`). Every
+    Five checks, all returned as one flat `warnings` list (`{node_id, code, message}`). Every
     warning code: `graph_cycle`, `graph_cycle_blocked`, `unknown_node_type`,
     `config_schema_type_mismatch`, `config_schema_enum_invalid`, `config_schema_malformed_json`,
     `config_schema_missing_required_field`, `unknown_config_field`, `ignored_config_field`,
-    `missing_node_type`.
+    `missing_node_type`, `cron_expression_invalid`, `cron_expression_rejected`.
     - **Graph-cycle topology**: a cycle not broken by a `memory`, `timer_delay` or `timer_pulse`
       node (see `GET /node-types` on closing a feedback loop). Codes: `graph_cycle`,
       `graph_cycle_blocked`.
@@ -725,6 +740,10 @@ async def validate_graph(
       `heating_circuit`'s legacy `temp_winter`/`temp_summer` — reported as
       `ignored_config_field` where the block does not read them (`threshold_temp` set, or
       `temp_summer` without `temp_winter`).
+    - **Cron expressions**: a **Trigger** (`timer_cron`) whose `cron` text is outside the OBS
+      cron dialect (see `POST /cron/validate`) is never scheduled — code `cron_expression_invalid`.
+      One croniter 6.2 rejected before the dialect stays off until its expression is changed —
+      code `cron_expression_rejected`.
     - **Import placeholders**: a `missing_node` stands in for a node type this server does not
       know (e.g. from an import) and does nothing at run time — code `missing_node_type`, the
       message names the original type from `data.original_type` (or, for older placeholders,
@@ -740,6 +759,53 @@ async def validate_graph(
     # under the sibling's key, #1377) is used at run time, so it is no unknown field.
     _migrate_legacy_node_data(body)
     return {"status": "ok", "warnings": topology_warnings(body) + config_schema_warnings(body)}
+
+
+_CRON_PREVIEW_RUNS = 5
+
+
+@router.post("/cron/validate", response_model=CronValidateOut)
+async def validate_cron(
+    body: CronValidateIn,
+    _user: str = Depends(get_current_user),
+) -> CronValidateOut:
+    """Check a **Trigger** (`timer_cron`) expression against the OBS cron dialect (#1567).
+
+    Advisory, persists nothing; the editor uses it while the expression is typed. The dialect:
+    5 fields `minute hour day month weekday`, or 6 with the **second first**; `*`, values,
+    ranges `a-b` (an end before the start wraps across the field boundary, `22-2` = 22–2 h),
+    steps `*/n`, `a/n`, `a-b/n` and comma lists; month and weekday names; weekday 0 and 7 are
+    Sunday; day and weekday both restricted fire on either. Not supported: `L`, `W`, `#`, `?`,
+    a year field and `@` aliases.
+
+    `next_runs` holds the next five fire times (ISO 8601) in the configured system timezone, or
+    stays empty for an invalid expression or one with no future match (`code`
+    `noFutureMatch`). `error.code` is one of `notText`, `fieldCount`, `unsupported`,
+    `invalidValue`, `outOfRange`, `invalidStep`, `emptyItem`, `noFutureMatch`; `error.field` names
+    the field (`second`, `minute`, `hour`, `day`, `month`, `weekday`).
+    """
+    from croniter import CroniterBadDateError, croniter
+
+    try:
+        canonical = cron_croniter_expression(body.expression)
+    except CronSyntaxError as exc:
+        field = None if exc.field is None else CRON_FIELDS[exc.field][0]
+        return CronValidateOut(valid=False, error=CronValidateError(code=exc.code, message=str(exc), field=field, token=exc.token))
+    try:
+        from obs.logic.manager import get_logic_manager
+
+        zone = get_logic_manager()._cron_timezone()
+    except RuntimeError:
+        zone = ZoneInfo("Europe/Zurich")
+    iterator = croniter(canonical, datetime.now(zone))
+    try:
+        runs = [iterator.get_next(datetime).isoformat() for _ in range(_CRON_PREVIEW_RUNS)]
+    except CroniterBadDateError:
+        return CronValidateOut(
+            valid=False,
+            error=CronValidateError(code="noFutureMatch", message="the cron expression has no future match"),
+        )
+    return CronValidateOut(valid=True, next_runs=runs)
 
 
 @router.get("/graphs", response_model=list[LogicGraphOut])
@@ -1017,6 +1083,9 @@ async def import_graph(
             "Ungültiges Export-Format (erwartet 'logic_graph')",
         )
 
+    if body.version < _FIRST_CRON_DIALECT_GRAPH_EXPORT_VERSION:
+        # Exported before #1567: its Trigger expressions mean what croniter 6.2 read.
+        log_cron_changes(f"import ({body.name})", migrate_cron_flow_model(body.flow_data))
     _validate_timer_durations(body.flow_data)
     principal = _principal_from_mutation_dependency(_user)
     delegated = await _require_logic_graph_creation(
@@ -1349,7 +1418,7 @@ async def export_graph(
 
     export_data = {
         "obs_export": "logic_graph",
-        "version": 1,
+        "version": _GRAPH_EXPORT_VERSION,
         "exported_at": datetime.now(UTC).isoformat(),
         "name": row["name"],
         "description": row["description"] or "",

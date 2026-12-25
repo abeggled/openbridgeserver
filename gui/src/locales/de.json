@@ -2407,14 +2407,15 @@
         "legendRange": "Bereich",
         "legendList": "Liste",
         "exprLabel": "Ausdruck (direkt bearbeiten)",
-        "exprHint": "Felder: Minute · Stunde · Tag · Monat · Wochentag",
+        "exprHint": "Felder: [Sekunde] · Minute · Stunde · Tag · Monat · Wochentag",
         "fields": {
           "min": "Min",
           "hour": "Std",
           "day": "Tag",
           "month": "Mon",
           "weekday": "WT",
-          "weekdayHint": "0-6 (0=So)"
+          "weekdayHint": "0-6 (0=So)",
+          "sec": "Sek"
         },
         "presets": {
           "everyMinute": "Jede Minute",
@@ -2450,6 +2451,28 @@
           "yearlyJan": "Einmal jährlich (1. Januar)",
           "yearlyApr": "Einmal jährlich (1. April)",
           "yearlyOct": "Einmal jährlich (1. Oktober)"
+        },
+        "legendWrap": "über die Feldgrenze (22–2 Uhr)",
+        "secondsHint": "Sek leer lassen = Sekunde 0. Mit Sekunde hat der Ausdruck sechs Felder, die Sekunde zuerst.",
+        "nextRuns": "Nächste Ausführungen (Systemzeitzone):",
+        "rejected": "Diesen Ausdruck hat die frühere Version abgelehnt; der Trigger hat nie ausgelöst. Er bleibt aus, bis du den Ausdruck änderst.",
+        "fieldNames": {
+          "second": "Sekunde",
+          "minute": "Minute",
+          "hour": "Stunde",
+          "day": "Tag",
+          "month": "Monat",
+          "weekday": "Wochentag"
+        },
+        "errors": {
+          "notText": "Der Ausdruck muss Text sein.",
+          "fieldCount": "5 Felder (ohne Sekunde) oder 6 Felder (Sekunde zuerst) erwartet.",
+          "unsupported": "{field}: „{token}“ wird nicht unterstützt (L, W, #, ? und H gibt es im OBS-Cron nicht).",
+          "invalidValue": "{field}: „{token}“ ist kein gültiger Wert.",
+          "outOfRange": "{field}: „{token}“ liegt außerhalb des erlaubten Bereichs.",
+          "invalidStep": "{field}: In „{token}“ muss der Schritt eine ganze Zahl ab 1 sein.",
+          "emptyItem": "{field}: Die Liste „{token}“ enthält einen leeren Eintrag.",
+          "noFutureMatch": "Dieser Zeitplan trifft nie mehr zu (z. B. der 31. Februar)."
         }
       },
       "mathFormula": {

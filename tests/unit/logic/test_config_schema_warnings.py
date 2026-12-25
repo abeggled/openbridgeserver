@@ -307,3 +307,21 @@ def test_heating_legacy_thresholds_must_convert_to_float():
     # A None value is "not set" in the runtime as well and never flagged.
     assert _codes(_flow("heating_circuit", {"temp_winter": 10, "temp_summer": None})) == []
     assert _codes(_flow("heating_circuit", {"temp_winter": None})) == []
+
+
+def test_trigger_with_an_expression_outside_the_cron_dialect_is_flagged():
+    warnings = config_schema_warnings(_flow("timer_cron", {"cron": "0 0 L * *"}))
+
+    assert [w["code"] for w in warnings] == ["cron_expression_invalid"]
+    assert "'0 0 L * *'" in warnings[0]["message"]
+
+
+def test_trigger_croniter_rejected_is_flagged_until_it_is_corrected():
+    rejected = {"cron": "0 7 12 * * mon", "cron_rejected": "0 7 12 * * mon"}
+    assert _codes(_flow("timer_cron", rejected)) == ["cron_expression_rejected"]
+    assert _codes(_flow("timer_cron", {**rejected, "cron": "0 7 12 * * 1"})) == []  # the key itself is known
+
+
+def test_trigger_with_a_dialect_expression_or_none_is_not_flagged():
+    assert _codes(_flow("timer_cron", {"cron": "30 0 7 * * 1-5"})) == []
+    assert _codes(_flow("timer_cron", {})) == []
