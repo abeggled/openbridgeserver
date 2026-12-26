@@ -98,8 +98,8 @@ class ImportResult(BaseModel):
     # Gruppenadressen, die eine Verknüpfung dieser Instanz nur als Rückmelde-GA nutzt
     # (#1313): kein eigener DataPoint angelegt.
     skipped_state: int = 0
-    # Verknüpfungen, die ihren DPT behalten, weil eine andere Verknüpfung desselben
-    # DataPoints den Datentyp des neuen nicht verträgt (#1313).
+    # Verknüpfungen, die ihren DPT behalten, weil ihr DataPoint Texte behält, die sie mit
+    # dem neuen nicht übertragen könnten (#1313).
     kept_dpt: int = 0
     locations: int = 0
     functions: int = 0
@@ -235,8 +235,8 @@ def _map_fits(value_map: dict[str, str], direction: str, data_type: str) -> bool
 def _formula_fits(formula: str, dpt: str | None, data_type: str) -> bool:
     """Whether a DataPoint of ``data_type`` takes what a reading binding's formula makes of telegrams of ``dpt``.
 
-    The formula decides between int and float: ``x / 2`` always gives a float, ``x // 2`` keeps
-    an int. So it is applied to some decoded payloads, as the adapter does.
+    It is applied to some decoded payloads, as the adapter does. That shows what does not fit,
+    but no proof that every telegram gives an int: see :func:`_conversion_keeps_type`.
     """
     from obs.adapters.knx.dpt_registry import DPTRegistry
     from obs.core.formula import apply_formula
@@ -259,7 +259,11 @@ def _conversion_keeps_type(binding: Any, current: str, dpt: str | None) -> bool:
     value_map, direction, formula = _value_map(binding["value_map"]), binding["direction"], binding["value_formula"]
     if _map_fits(value_map, direction, current) and not _map_fits(value_map, direction, new):
         return True
-    return bool(formula) and direction != "DEST" and _formula_fits(formula, dpt, current) and not _formula_fits(formula, dpt, new)
+    if not formula or direction == "DEST" or not _formula_fits(formula, dpt, current):
+        return False
+    # A formula may give a float for any single telegram. FLOAT and UNKNOWN take ints too, so
+    # they are never narrowed to INTEGER, whatever the samples say.
+    return (new == "INTEGER" and current in ("FLOAT", "UNKNOWN")) or not _formula_fits(formula, dpt, new)
 
 
 async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[str, str]) -> list[tuple[str, str | None, str, str]]:
@@ -364,7 +368,9 @@ def _loses_texts(old: str | None, new: str) -> bool:
             return False
         return True
 
-    return _type_of_dpt(old)[0] == "STRING" or (encodes_texts(old) and not encodes_texts(new))
+    if _type_of_dpt(old)[0] == "STRING" and _type_of_dpt(new)[0] != "STRING":
+        return True
+    return encodes_texts(old) and not encodes_texts(new)
 
 
 # Je Adapter-Instanz die laufenden Importe, jeder mit den Gruppenadressen, deren DPT seit
@@ -408,8 +414,7 @@ async def _bulk_import_datapoints(
     die Gruppenadressen, die ein schreibgeschützter System-Datenpunkt (#1370) bereits
     bedient, skipped_state jene, die ein Binding nur als Rückmelde-GA nutzt (#1313).
     Für beide wird kein DataPoint angelegt. kept_dpt zählt die Bindings, deren DPT bleibt,
-    weil ein anderes Binding des DataPoints den neuen Datentyp nicht verträgt und das
-    KNX-Binding mit dem neuen DPT dessen Texte nicht mehr übertragen könnte.
+    weil der DataPoint Texte behält, die sie mit dem neuen nicht übertragen könnten.
     """
     # --- Adapter-Instanz ermitteln ---
     instance_row = await db.fetchone(
@@ -603,7 +608,10 @@ async def _import_into_instance(
         stored = {
             row["id"]: row
             for row in await db.fetchall(
-                "SELECT id, direction, value_map, value_formula FROM adapter_bindings WHERE adapter_instance_id=?", (adapter_instance_id,)
+                """SELECT id, direction, value_map, value_formula,
+                          (SELECT data_type FROM datapoints WHERE id=datapoint_id) AS data_type
+                   FROM adapter_bindings WHERE adapter_instance_id=?""",
+                (adapter_instance_id,),
             )
         }
         # Inzwischen gelöschte Bindings fallen weg, die übrigen Bedingungen prüft das UPDATE selbst
@@ -623,8 +631,6 @@ async def _import_into_instance(
             for binding_id, c in dpt_changes.items()
             if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and _loses_texts(c.replaced, c.dpt)
         }
-        for binding_id, c in kept.items():
-            logger.warning("KNX-Import: Binding %s (%s) behält seinen DPT statt %s.", binding_id, c.address, c.dpt)
         dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
 
         # Vor dem Schreiben bestimmen: Die Herkunft des Datentyps zeigt sich am bisherigen DPT
@@ -633,6 +639,19 @@ async def _import_into_instance(
         )
 
         type_updates = [t for t in type_updates if (t[2], t[0]) not in rejected]
+
+        # Bleibt der DataPoint aus einem anderen Grund Text, etwa weil ein anderes Binding ihn
+        # liefert, behält ein schreibendes Binding seinen DPT ebenso. Ein nur lesendes folgt dem
+        # Projekt: Mit dem alten DPT würde es die Telegramme falsch dekodieren.
+        new_types = {t[2]: t[0] for t in type_updates}
+        for binding_id, c in dpt_changes.items():
+            binding = stored[binding_id]
+            stays_text = new_types.get(c.dp_id, binding["data_type"]) == "STRING"
+            if stays_text and binding["direction"] != "SOURCE" and _loses_texts(c.replaced, c.dpt):
+                kept[binding_id] = c
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
+        for binding_id, c in kept.items():
+            logger.warning("KNX-Import: Binding %s (%s) behält seinen DPT statt %s.", binding_id, c.address, c.dpt)
 
         # --- Alle DB-Operationen in einer Transaktion ---
         if dp_inserts:
@@ -1455,7 +1474,7 @@ async def import_knxproj_file(
         if skipped_state:
             extra.append(f"{skipped_state} ohne eigenen DataPoint (bereits als Rückmelde-GA verwendet)")
         if kept_dpt:
-            extra.append(f"{kept_dpt} mit bisherigem DPT (andere Verknüpfung verträgt den neuen Datentyp nicht)")
+            extra.append(f"{kept_dpt} mit bisherigem DPT (der neue könnte die Texte des Objekts nicht übertragen)")
     created_hierarchies = [result for result in hierarchy_results if result.status == "created"]
     failed_hierarchies = [result for result in hierarchy_results if result.status != "created"]
     if created_hierarchies:

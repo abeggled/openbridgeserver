@@ -1417,7 +1417,7 @@ class TestImportKnxprojFile:
         assert result.skipped_state == 2
         assert "2 ohne eigenen DataPoint (bereits als Rückmelde-GA verwendet)" in result.message
         assert result.kept_dpt == 3
-        assert "3 mit bisherigem DPT (andere Verknüpfung verträgt den neuen Datentyp nicht)" in result.message
+        assert "3 mit bisherigem DPT (der neue könnte die Texte des Objekts nicht übertragen)" in result.message
 
     @pytest.mark.asyncio
     async def test_import_clears_stale_functions_even_without_new_functions(self):

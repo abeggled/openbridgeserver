@@ -245,7 +245,8 @@ async def test_type_fits_what_the_bindings_exchange(db, current, write_only, rea
     [
         pytest.param("x / 2", "SOURCE", PERCENT, id="always-float"),
         pytest.param("x / 2", "BOTH", PERCENT, id="both-directions-read"),
-        pytest.param("x // 2", "SOURCE", ("INTEGER", None), id="keeps-int"),
+        # Only the raw value 100 gives a float
+        pytest.param("max(round(x), 100.5 - 2 * abs(x - 100))", "SOURCE", PERCENT, id="rarely-float"),
         pytest.param("x / 2", "DEST", ("INTEGER", None), id="not-read"),
     ],
 )
@@ -264,6 +265,7 @@ async def test_type_fits_what_the_read_formula_gives(db, monkeypatch, formula, d
         (None, None, "DEST", BOOLEAN),
         ({"RUN": "1"}, None, "DEST", ("UNKNOWN", None)),
         (None, "x * 100", "SOURCE", ("UNKNOWN", None)),
+        (None, "x * 100", "DEST", BOOLEAN),
     ],
 )
 async def test_missing_type_is_filled_in_only_if_the_converted_values_fit(db, monkeypatch, value_map, formula, direction, expected):
@@ -403,6 +405,30 @@ async def test_type_and_dpt_stay_if_another_binding_cannot_take_the_new_one(db, 
     assert "Datentyp des DataPoints dp bleibt" in caplog.text
     assert ("Binding b (1/1/1) behält seinen DPT" in caplog.text) == bool(kept)
     # Not taken over, so not remembered either: the next import still sees the change
+    assert len(await db.fetchall("SELECT dpt FROM knx_imported_dpts")) == 1 - kept
+
+
+@pytest.mark.parametrize(
+    ("direction", "stored", "project", "kept"),
+    [
+        pytest.param("DEST", "DPT16.001", "DPT5.001", 1, id="write-only"),
+        pytest.param("BOTH", "DPT16.001", "DPT5.001", 1, id="both"),
+        pytest.param("SOURCE", "DPT16.001", "DPT5.001", 0, id="read-only-has-to-decode-the-new-one"),
+        pytest.param("DEST", "DPT5.010", "DPT5.001", 0, id="no-texts-before-either"),
+        pytest.param("DEST", "DPT16.001", "DPT16.000", 0, id="still-text"),
+    ],
+)
+async def test_writing_binding_of_a_text_fed_by_another_one_keeps_its_dpt(db, monkeypatch, direction, stored, project, kept):
+    """Without it, OBS stores the texts another KNX binding reads, but no longer sends them."""
+    await _one_binding(db, monkeypatch, data_type="STRING", unit=None, dpt=stored)
+    await db.execute_and_commit("UPDATE adapter_bindings SET direction=?", (direction,))
+    await _add_binding(db, "r", datapoint="dp", address="1/1/2", dpt="DPT16.001", direction="SOURCE")
+
+    records = [SimpleNamespace(address="1/1/1", name="GA", dpt=project)]
+    for _ in range(2):
+        assert await _bulk_import_datapoints(records, "knx", "SOURCE", db, NOW) == (0, 1, 0, 0, kept)
+
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": stored if kept else project}, ("By hand", "STRING", None))
     assert len(await db.fetchall("SELECT dpt FROM knx_imported_dpts")) == 1 - kept
 
 

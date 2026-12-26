@@ -65,7 +65,7 @@ A re-import keeps what you have set on existing data points and bindings: name, 
 GA, read settings, and conversions. The chosen direction only applies to newly created data
 points. The DPT follows the project, even if you changed it by hand; data type and unit only change when the DPT of the binding
 they belong to changes and the values of value maps and formulas still fit. If another binding of the data point cannot take the new data type (e.g. a Modbus text register),
-data type and unit stay as they are. If the KNX binding could no longer transfer the texts of the data point with the new DPT, its DPT stays too,
+data type and unit stay as they are. If the data point therefore keeps the type text and a writing KNX binding could no longer transfer the texts with the new DPT, its DPT stays too,
 and the result shows how many. If the project names no DPT, the existing one stays. With "Take over names of existing
 objects from the project" (off by default) the import replaces the names as well. No data point
 is created for a group address that a binding of this adapter instance already uses as its state

@@ -465,7 +465,7 @@ describe('SettingsView KNX project import', () => {
     await findKnxImportButton(wrapper).trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('1 mit bisherigem DPT (eine andere Verknüpfung des Objekts lässt den neuen Datentyp nicht zu)')
+    expect(wrapper.text()).toContain('1 mit bisherigem DPT (der neue könnte die Texte des Objekts nicht übertragen)')
     wrapper.unmount()
   })
 

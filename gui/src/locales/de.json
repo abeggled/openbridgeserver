@@ -3761,7 +3761,7 @@
       "knxImportResultUpdated": ", {n} aktualisiert",
       "knxImportResultSkippedSystem": ", {n} übersprungen (Gruppenadresse bereits von einem System-Datenpunkt bedient)",
       "knxImportResultSkippedState": ", {n} ohne eigenes Objekt (bereits als Rückmelde-GA verwendet)",
-      "knxImportResultKeptDpt": ", {n} mit bisherigem DPT (eine andere Verknüpfung des Objekts lässt den neuen Datentyp nicht zu)",
+      "knxImportResultKeptDpt": ", {n} mit bisherigem DPT (der neue könnte die Texte des Objekts nicht übertragen)",
       "knxImportResultLocations": ", {n} Räume/Gebäude",
       "knxImportResultTrades": ", {n} Gewerke",
       "importResultOk": "Wiederherstellung OK: {objects} Objekte, {bindings} Verknüpfungen",

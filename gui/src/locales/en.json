@@ -3761,7 +3761,7 @@
       "knxImportResultUpdated": ", {n} updated",
       "knxImportResultSkippedSystem": ", {n} skipped (group address already served by a system data point)",
       "knxImportResultSkippedState": ", {n} without an object of their own (already used as state GA)",
-      "knxImportResultKeptDpt": ", {n} with their previous DPT (another binding of the object cannot take the new data type)",
+      "knxImportResultKeptDpt": ", {n} with their previous DPT (the new one could not transfer the texts of the object)",
       "knxImportResultLocations": ", {n} rooms/buildings",
       "knxImportResultTrades": ", {n} trades",
       "importResultOk": "Restore OK: {objects} objects, {bindings} bindings",
