@@ -1666,7 +1666,8 @@
       "kindPoll": "Lesen",
       "kindCommand": "Befehl",
       "instanceFields": "Instanzdaten",
-      "secretHint": "Geheim: wird nur hier gespeichert, nie ins Profil übernommen und in Logs ausgeblendet."
+      "secretHint": "Geheim: wird nur hier gespeichert, nie ins Profil übernommen und in Logs ausgeblendet.",
+      "profileDraftInvalid": "Das Profil im Formular ist kein gültiges JSON. Korrigiere oder leere es, bevor du speicherst."
     }
   },
   "history": {

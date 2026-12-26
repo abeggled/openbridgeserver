@@ -1666,7 +1666,8 @@
       "kindPoll": "Read",
       "kindCommand": "Command",
       "instanceFields": "Instance data",
-      "secretHint": "Secret: stored only here, never put into the profile and hidden in logs."
+      "secretHint": "Secret: stored only here, never put into the profile and hidden in logs.",
+      "profileDraftInvalid": "The profile in the form is no valid JSON. Fix or clear it before you save."
     }
   },
   "history": {
