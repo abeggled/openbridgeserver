@@ -828,7 +828,7 @@ class KnxAdapter(AdapterBase):
                 read_ga = bc.state_group_address or bc.group_address
                 read_pollers[read_ga] = min(bc.read_interval_s, read_pollers.get(read_ga, bc.read_interval_s))
 
-        logger.info(
+        logger.debug(
             "KNX: %d source GAs from %d bindings: %s",
             len(self._ga_source_map),
             len(self._bindings),
@@ -861,7 +861,7 @@ class KnxAdapter(AdapterBase):
             devices_before = len(list(self._xknx.devices))
             self._sniffer = _build_sniffer(self._xknx, self._ga_source_map, self)
             devices_after = len(list(self._xknx.devices))
-            logger.info(
+            logger.debug(
                 "KNX: sniffer created, devices count: %d → %d",
                 devices_before,
                 devices_after,
@@ -869,14 +869,14 @@ class KnxAdapter(AdapterBase):
 
             if devices_after == devices_before:
                 # Device.__init__ didn't auto-register → do it explicitly
-                logger.info("KNX: auto-registration skipped, calling async_add explicitly")
+                logger.debug("KNX: auto-registration skipped, calling async_add explicitly")
                 self._xknx.devices.async_add(self._sniffer)
-                logger.info(
+                logger.debug(
                     "KNX: after explicit async_add, devices count: %d",
                     len(list(self._xknx.devices)),
                 )
 
-            logger.info("KNX: sniffer registered for GAs: %s", list(self._ga_source_map.keys()))
+            logger.debug("KNX: sniffer registered for GAs: %s", list(self._ga_source_map.keys()))
         except Exception:
             logger.exception("KNX: failed to create/register sniffer device")
 
