@@ -7,7 +7,7 @@
 * none
 
 ### Fixes 🐞
-* none
+* Adapter/KNX: Importing a `.knxproj` file again no longer discards settings made by hand. Existing bindings keep their direction, state group address, "respond to read requests", periodic reading and all other settings; existing data points keep their name, and their data type and unit change only when the DPT changes. As before, the DPT itself follows the project, even if it was changed by hand; if the project names no DPT for a group address, the existing one is kept. The direction chosen for the import now applies to newly created data points only. To take over the names from ETS as before, tick the new option "Take over names of existing objects from the project" in the import form (API: `update_names=true` on `POST /api/v1/knxproj/import`). In addition, the import no longer creates a data point for a group address that a binding of the same adapter instance already uses as its state group address (also if that binding is write-only or disabled); the import result shows how many were left out. https://github.com/abeggled/openbridgeserver/issues/1313
 
 ### Known Issues 🔔
 * none

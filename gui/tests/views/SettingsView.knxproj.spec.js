@@ -441,6 +441,43 @@ describe('SettingsView KNX project import', () => {
     wrapper.unmount()
   })
 
+  it('names the group addresses a binding already uses as its state GA', async () => {
+    knxprojApi.import.mockResolvedValueOnce({
+      data: { imported: 3, created: 0, updated: 1, skipped_system: 0, skipped_state: 2, locations: 0, trades: 0, hierarchies: [] },
+    })
+    const wrapper = await mountSettingsView()
+    await openImportExportTab(wrapper)
+    await selectKnxProjectFile(wrapper)
+    await findKnxImportButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('2 ohne eigenes Objekt (bereits als Rückmelde-GA verwendet)')
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('takes over names of existing objects only when asked to (%s)', async (checked) => {
+    adapterApi.listInstances.mockResolvedValueOnce({
+      data: [{ id: 'knx-1', name: 'KNX Main', adapter_type: 'KNX' }],
+    })
+    const wrapper = await mountSettingsView()
+    await openImportExportTab(wrapper)
+    await selectKnxProjectFile(wrapper)
+    expect(wrapper.find('[data-testid="knx-update-names"]').exists()).toBe(false)
+
+    const createDps = wrapper.findAll('label').find(node => node.text().includes('Objekte anlegen / aktualisieren'))
+    await createDps.find('input[type="checkbox"]').setValue(true)
+    const adapterSelect = wrapper.findAll('select').find(node => node.text().includes('KNX Main'))
+    await adapterSelect.setValue('KNX Main')
+    const updateNames = wrapper.find('[data-testid="knx-update-names"]')
+    expect(updateNames.element.checked).toBe(false)
+    await updateNames.setValue(checked)
+    await findKnxImportButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(knxprojApi.import.mock.calls[0][1]).toMatchObject({ adapter_name: 'KNX Main', update_names: checked })
+    wrapper.unmount()
+  })
+
   it('says nothing about skipped addresses when none were skipped', async () => {
     knxprojApi.import.mockResolvedValueOnce({
       data: { imported: 2, created: 2, updated: 0, skipped_system: 0, locations: 0, trades: 0, hierarchies: [] },

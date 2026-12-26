@@ -1256,7 +1256,8 @@ class TestImportKnxprojFile:
         location = SimpleNamespace(identifier="loc-1", parent_id=None, name="Kitchen", space_type="Room", sort_order=1)
         function = SimpleNamespace(identifier="fn-1", space_id="loc-1", name="Light", usage_text="Lighting", ga_addresses=["1/1/1"])
         trade = SimpleNamespace(identifier="trade-1", name="Lighting", parent_id=None, sort_order=1, function_ids=[])
-        db = _make_db(fetchall_result=[_Row({"id": "fn-1", "usage_text": "Lighting"})])
+        db = _make_db()
+        db.fetchall.side_effect = [[], [_Row({"id": "fn-1", "usage_text": "Lighting"})]]  # catalog, then functions
         captured_requests = []
 
         async def fake_create_hierarchy(db_arg, request):
@@ -1366,7 +1367,7 @@ class TestImportKnxprojFile:
             patch("obs.api.v1.knxproj.parse_knxproj_with_style", return_value=([record], "ThreeLevel")),
             patch("obs.api.v1.knxproj.parse_knxproj_locations", return_value=([location], [])),
             patch("obs.api.v1.knxproj.parse_knxproj_trades", return_value=[]),
-            patch("obs.api.v1.knxproj._bulk_import_datapoints", return_value=(1, 0, 0)),
+            patch("obs.api.v1.knxproj._bulk_import_datapoints", return_value=(1, 0, 0, 0)),
             patch("obs.api.v1.knxproj.create_ets_hierarchy", side_effect=fake_create_hierarchy),
         ):
             result = await import_knxproj_file(
@@ -1399,7 +1400,7 @@ class TestImportKnxprojFile:
             patch("obs.api.v1.knxproj.parse_knxproj_with_style", return_value=([record], "ThreeLevel")),
             patch("obs.api.v1.knxproj.parse_knxproj_locations", return_value=([], [])),
             patch("obs.api.v1.knxproj.parse_knxproj_trades", return_value=[]),
-            patch("obs.api.v1.knxproj._bulk_import_datapoints", return_value=(0, 0, 1)),
+            patch("obs.api.v1.knxproj._bulk_import_datapoints", return_value=(0, 0, 1, 2)),
         ):
             result = await import_knxproj_file(
                 file=upload,
@@ -1414,6 +1415,8 @@ class TestImportKnxprojFile:
 
         assert (result.imported, result.created, result.updated, result.skipped_system) == (1, 0, 0, 1)
         assert "1 übersprungen (bereits von einem System-Datenpunkt bedient)" in result.message
+        assert result.skipped_state == 2
+        assert "2 ohne eigenen DataPoint (bereits als Rückmelde-GA verwendet)" in result.message
 
     @pytest.mark.asyncio
     async def test_import_clears_stale_functions_even_without_new_functions(self):
@@ -1650,7 +1653,15 @@ class TestBulkImportDatapoints:
         db = _make_db(
             fetchone_result={"id": "inst-1", "adapter_type": "KNX"},
             fetchall_result=[
-                {"id": "binding-1", "datapoint_id": "dp-1", "config": '{"group_address":"1/1/1"}', "data_type": "BOOLEAN", "unit": None},
+                {
+                    "id": "binding-1",
+                    "datapoint_id": "dp-1",
+                    "config": '{"group_address":"1/1/1"}',
+                    "adapter_type": "KNX",
+                    "dpt_id": None,
+                    "data_type": "BOOLEAN",
+                    "unit": None,
+                },
             ],
         )
 
@@ -1668,7 +1679,7 @@ class TestBulkImportDatapoints:
             patch("obs.core.registry.get_registry", _raise_registry),
             patch("obs.adapters.registry.reload_instance_bindings", _reload_instance_bindings),
         ):
-            created, updated, skipped_system = await _bulk_import_datapoints(
+            created, updated, skipped_system, skipped_state = await _bulk_import_datapoints(
                 records=[
                     SimpleNamespace(address="1/1/1", name="Existing", dpt="DPT1.001"),
                     SimpleNamespace(address="1/1/2", name="New", dpt=None),
@@ -1681,7 +1692,7 @@ class TestBulkImportDatapoints:
 
         assert created == 1
         assert updated == 1
-        assert skipped_system == 0
+        assert (skipped_system, skipped_state) == (0, 0)
         assert db.executemany.await_count == 4
         assert db.commit.await_count == 1
 

@@ -61,6 +61,15 @@ them.
 addresses, linked to a chosen KNX adapter instance. Direction is selectable:
 read/write, read-only (from adapter), or write-only (to adapter).
 
+A re-import keeps what you have set on existing data points and bindings: name, direction, state
+GA, read settings, and conversions. The chosen direction only applies to newly created data
+points. The DPT follows the project, even if you changed it by hand; data type and unit only change when the DPT of the binding
+they belong to changes. If the project names no DPT, the existing one stays. With "Take over names of existing
+objects from the project" (off by default) the import replaces the names as well. No data point
+is created for a group address that a binding of this adapter instance already uses as its state
+GA. This also applies if that binding is disabled or write-only and OBS therefore does not
+receive the state; set its direction to read/write if the value should arrive.
+
 If the project names only the main type of a group address (e.g. DPT 14 without a subtype),
 OBS takes over exactly that: "DPT 14 (no subtype)", without unit or scaling (DPT 5 is the raw
 value 0–255, not percent). A re-import does not replace a subtype an existing binding already

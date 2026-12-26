@@ -433,15 +433,15 @@ async def test_knx_import_leaves_a_system_datapoint_and_its_dest_binding_alone(d
         SimpleNamespace(address="1/1/2", name="Fresh", dpt="9.001"),
         SimpleNamespace(address="1/1/3", name="Shared", dpt="9.001"),
     ]
-    created, updated, skipped_system = await knxproj_api._bulk_import_datapoints(records, "KNX-Test", "SOURCE", db, now)
+    created, updated, skipped_system, skipped_state = await knxproj_api._bulk_import_datapoints(records, "KNX-Test", "SOURCE", db, now)
     # The GA OBS sends its own value to is skipped: no second DataPoint that
     # would read it back, and the skip is counted so the import can report it
     # instead of leaving the missing DataPoint unexplained. A user DataPoint on
     # a shared GA is updated as usual.
-    assert (created, updated, skipped_system) == (1, 1, 1)
+    assert (created, updated, skipped_system, skipped_state) == (1, 1, 1, 0)
     ga_1 = await db.fetchall("SELECT id FROM adapter_bindings WHERE config LIKE '%1/1/1%'")
     assert [row["id"] for row in ga_1] == ["b-sys"]
-    assert (await db.fetchone("SELECT name FROM datapoints WHERE id=?", (str(user_dp.id),)))["name"] == "Shared"
+    assert (await db.fetchone("SELECT name FROM datapoints WHERE id=?", (str(user_dp.id),)))["name"] == "Mine"
     row = await db.fetchone("SELECT name, data_type FROM datapoints WHERE id=?", (str(LATEST_VERSION.id),))
     assert (row["name"], row["data_type"]) == ("OBS Latest Version", "STRING")
     binding = await db.fetchone("SELECT direction FROM adapter_bindings WHERE id='b-sys'")
