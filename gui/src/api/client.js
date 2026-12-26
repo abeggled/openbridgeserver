@@ -154,6 +154,8 @@ export const adapterApi = {
   httpApiFixtures:       (id)       => api.get(`/adapters/instances/${id}/http-api/fixtures`),
   httpApiCatalog:        (id, refresh = false) => api.get(`/adapters/instances/${id}/http-api/catalog`, { params: refresh ? { refresh: true } : {} }),
   httpApiCatalogEntry:   (id, entryId) => api.get(`/adapters/instances/${id}/http-api/catalog-entry`, { params: { id: entryId } }),
+  httpApiGlobalCatalog:       (refresh = false) => api.get('/adapters/http-api/catalog', { params: refresh ? { refresh: true } : {} }),
+  httpApiGlobalCatalogEntry:  (entryId) => api.get('/adapters/http-api/catalog-entry', { params: { id: entryId } }),
   httpApiCatalogSettings:     ()     => api.get('/adapters/http-api/catalog-settings'),
   httpApiSaveCatalogSettings: (data) => api.put('/adapters/http-api/catalog-settings', data),
   getZsuHolidays:        (id, year = 0) => api.get(`/adapters/instances/${id}/holidays`, { params: year ? { year } : {} }),

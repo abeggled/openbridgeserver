@@ -1747,7 +1747,9 @@
         "fromCatalog": "Aus dem Katalog",
         "loadError": "Katalog konnte nicht geladen werden",
         "settingsLoadError": "Einstellungen konnten nicht geladen werden",
-        "settingsError": "Einstellungen konnten nicht gespeichert werden"
+        "settingsError": "Einstellungen konnten nicht gespeichert werden",
+        "picked": "Aus dem Katalog: {id}. Beim Speichern prüft OBS den Eintrag.",
+        "origin": "Aus dem Katalog: {id} {version}"
       },
       "fixtures": {
         "export": "Testdaten exportieren",

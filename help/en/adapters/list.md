@@ -669,9 +669,13 @@ You share a profile of your own in one of three ways:
 
 ### Take a profile from the catalog
 
-**From catalog** in the **Profile & objects** dialog lists the catalog's profiles, searchable by
-manufacturer, device or author. **Preview** loads a profile and shows the same preview as a file
-import; nothing changes before you confirm. Only admins can do this.
+**From catalog** lists the catalog's profiles, searchable by manufacturer, device or author. Only
+admins can use it. The button is in two places:
+
+- **When you create or edit an instance**, next to **Load file**: **Preview** puts the profile
+  into the form. OBS checks the catalog entry again when you save.
+- **In the Profile & objects dialog** of an existing instance: **Preview** shows the same preview
+  as a file import, and nothing changes before you confirm. This is the way to update.
 
 - OBS fetches the catalog itself, not the browser, and only when someone opens it. OBS never
   asks in the background.

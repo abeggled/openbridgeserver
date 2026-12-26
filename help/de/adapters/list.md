@@ -708,9 +708,13 @@ Ein eigenes Profil teilst du auf einem von drei Wegen:
 
 ### Profil aus dem Katalog übernehmen
 
-**Aus Katalog** im Dialog **Profil & Objekte** listet die Profile des Katalogs mit Suche nach
-Hersteller, Gerät oder Autor. **Vorschau** lädt ein Profil und zeigt dieselbe Vorschau wie der
-Dateiimport; übernommen wird erst mit der Bestätigung. Das dürfen nur Admins.
+**Aus Katalog** listet die Profile des Katalogs mit Suche nach Hersteller, Gerät oder Autor. Das
+dürfen nur Admins. Den Button gibt es an zwei Stellen:
+
+- **Beim Anlegen oder Bearbeiten einer Instanz**, neben **Datei laden**: **Vorschau** setzt das
+  Profil ins Formular. Beim Speichern prüft OBS den Katalogeintrag noch einmal.
+- **Im Dialog Profil & Objekte** einer bestehenden Instanz: **Vorschau** zeigt dieselbe Vorschau
+  wie der Dateiimport, übernommen wird erst mit der Bestätigung. Das ist der Weg für Updates.
 
 - OBS lädt den Katalog selbst, nicht der Browser, und nur, wenn jemand ihn öffnet. Im
   Hintergrund fragt OBS nie nach.

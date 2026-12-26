@@ -1747,7 +1747,9 @@
         "fromCatalog": "From the catalog",
         "loadError": "The catalog could not be loaded",
         "settingsLoadError": "The settings could not be loaded",
-        "settingsError": "The settings could not be saved"
+        "settingsError": "The settings could not be saved",
+        "picked": "From the catalog: {id}. OBS checks the entry on save.",
+        "origin": "From the catalog: {id} {version}"
       },
       "fixtures": {
         "export": "Export test data",

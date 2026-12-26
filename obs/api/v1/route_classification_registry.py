@@ -90,6 +90,8 @@ ROUTE_CLASSIFICATIONS: Final[dict[RouteSignature, RouteCategory]] = {
     ("GET", "/api/v1/adapters/instances/{instance_id}/snmp/walk"): "read_live",
     ("GET", "/api/v1/adapters/instances/{instance_id}/webhook/bindings"): "read_live",
     ("GET", "/api/v1/adapters/homeassistant/profiles"): "read_live",
+    ("GET", "/api/v1/adapters/http-api/catalog"): "read_live",
+    ("GET", "/api/v1/adapters/http-api/catalog-entry"): "read_live",
     ("GET", "/api/v1/adapters/http-api/catalog-settings"): "read_live",
     ("GET", "/api/v1/adapters/knx/dpts"): "read_live",
     ("GET", "/api/v1/adapters/{adapter_type}/binding-schema"): "read_live",

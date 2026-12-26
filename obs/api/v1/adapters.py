@@ -677,6 +677,8 @@ async def create_instance(
             _reject_unresolved_redacted_message_config(body.config)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    if body.adapter_type == "HTTP_API":
+        body.config = await _http_api_config_origin(db, body.config, None)
     # Config validieren
     try:
         cls.config_schema(**body.config)
@@ -785,6 +787,8 @@ async def update_instance(
                     _reject_unresolved_redacted_message_config(config_new)
                 except ValueError as exc:
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+            if row["adapter_type"] == "HTTP_API":
+                config_new = await _http_api_config_origin(db, config_new, json.loads(config_raw) if config_raw else {})
             if row["adapter_type"] == "ONEWIRE":
                 # `aliases` is maintained exclusively by onewire_set_alias() (the
                 # binding-form sensor scan), never by this form — always keep the
@@ -2244,6 +2248,71 @@ async def _http_api_catalog_origin(db: Database, source: HttpApiCatalogSource, p
     return http_api_catalog.ProfileOrigin(catalog_url=settings.url, id=entry.id, version=entry.version, sha256=entry.sha256, profile_digest=digest)
 
 
+async def _http_api_listing(db: Database, refresh: bool, origin: http_api_catalog.ProfileOrigin | None, digest: str | None) -> HttpApiCatalogListing:
+    settings = await _http_api_catalog_settings(db)
+    if not settings.enabled:
+        return HttpApiCatalogListing(enabled=False, url=settings.url)
+    try:
+        index = await http_api_catalog.load_index(settings.url, refresh=refresh)
+    except http_api_catalog.CatalogError as exc:
+        raise _http_api_catalog_error(exc) from None
+    listed = http_api_catalog.listing(settings.url, index, origin, digest)
+    return HttpApiCatalogListing(enabled=True, url=listed.url, entries=listed.entries)
+
+
+async def _http_api_entry(db: Database, entry_id: str) -> HttpApiCatalogEntryOut:
+    settings = await _http_api_enabled_catalog(db)
+    try:
+        index = await http_api_catalog.load_index(settings.url)
+        entry = http_api_catalog.find_entry(index, entry_id)
+        profile = await http_api_catalog.load_profile(settings.url, entry)
+    except http_api_catalog.CatalogError as exc:
+        raise _http_api_catalog_error(exc) from None
+    return HttpApiCatalogEntryOut(entry=entry.model_dump(), profile=profile)
+
+
+async def _http_api_config_origin(db: Database, config: dict[str, Any], stored: dict[str, Any] | None) -> dict[str, Any]:
+    """The instance form's config with the origin the server vouches for.
+
+    The form names the entry it took the profile from as ``catalog_source``;
+    the origin is then checked against the catalog like a take-over. A
+    ``profile_origin`` sent along is never trusted: without a source, the
+    stored origin stays (an edited profile then shows as changed locally).
+    """
+    config = dict(config)
+    source = config.pop("catalog_source", None)
+    config.pop("profile_origin", None)
+    if source is not None:
+        try:
+            checked = HttpApiCatalogSource.model_validate(source)
+        except ValidationError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"catalog_source: {exc}") from None
+        config["profile_origin"] = (await _http_api_catalog_origin(db, checked, config.get("profile"))).model_dump()
+    elif stored and stored.get("profile_origin"):
+        config["profile_origin"] = stored["profile_origin"]
+    return config
+
+
+@router.get("/http-api/catalog", response_model=HttpApiCatalogListing)
+async def http_api_catalog_global(
+    refresh: bool = Query(default=False),
+    _user: str = Depends(get_admin_user),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiCatalogListing:
+    """The catalog's profiles for a new instance or the instance form."""
+    return await _http_api_listing(db, refresh, None, None)
+
+
+@router.get("/http-api/catalog-entry", response_model=HttpApiCatalogEntryOut)
+async def http_api_catalog_entry_global(
+    entry_id: str = Query(alias="id", pattern=http_api_catalog.ENTRY_ID_PATTERN),
+    _user: str = Depends(get_admin_user),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiCatalogEntryOut:
+    """The hash-checked profile of one catalog entry, for the instance form."""
+    return await _http_api_entry(db, entry_id)
+
+
 @router.get("/http-api/catalog-settings", response_model=http_api_catalog.CatalogSettings)
 async def http_api_get_catalog_settings(
     _user: str = Depends(get_admin_user),
@@ -2291,20 +2360,12 @@ async def http_api_catalog_listing(
     """The catalog's profiles for one instance: which fit, which one it uses, whether a newer version exists."""
     principal = _principal_from_dependency(_user)
     row = await _ensure_http_api_profile_authority(db, principal, str(instance_id))
-    settings = await _http_api_catalog_settings(db)
-    if not settings.enabled:
-        return HttpApiCatalogListing(enabled=False, url=settings.url)
     config = _json_config(row["config"])
     try:
         origin = http_api_catalog.ProfileOrigin.model_validate(config["profile_origin"]) if config.get("profile_origin") else None
     except ValidationError:
         origin = None
-    try:
-        index = await http_api_catalog.load_index(settings.url, refresh=refresh)
-    except http_api_catalog.CatalogError as exc:
-        raise _http_api_catalog_error(exc) from None
-    listed = http_api_catalog.listing(settings.url, index, origin, http_api_catalog.profile_digest(config.get("profile")))
-    return HttpApiCatalogListing(enabled=True, url=listed.url, entries=listed.entries)
+    return await _http_api_listing(db, refresh, origin, http_api_catalog.profile_digest(config.get("profile")))
 
 
 @router.get("/instances/{instance_id}/http-api/catalog-entry", response_model=HttpApiCatalogEntryOut)
@@ -2317,14 +2378,7 @@ async def http_api_catalog_entry(
     """The profile of one catalog entry, its hash checked: the input of the usual preview and import."""
     principal = _principal_from_dependency(_user)
     await _ensure_http_api_profile_authority(db, principal, str(instance_id))
-    settings = await _http_api_enabled_catalog(db)
-    try:
-        index = await http_api_catalog.load_index(settings.url)
-        entry = http_api_catalog.find_entry(index, entry_id)
-        profile = await http_api_catalog.load_profile(settings.url, entry)
-    except http_api_catalog.CatalogError as exc:
-        raise _http_api_catalog_error(exc) from None
-    return HttpApiCatalogEntryOut(entry=entry.model_dump(), profile=profile)
+    return await _http_api_entry(db, entry_id)
 
 
 @router.post(

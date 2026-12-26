@@ -290,3 +290,97 @@ async def test_the_test_data_refuses_a_secret(client, auth_headers):
     resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
     assert resp.status_code == 422 and resp.json()["detail"]["code"] == "secretInFixtures"
     assert SECRET not in resp.text
+
+
+# ── the instance form (#1627) ────────────────────────────────────────────
+
+
+async def _create(client, auth_headers, **config) -> tuple[int, dict]:
+    resp = await client.post(
+        BASE,
+        json={
+            "adapter_type": "HTTP_API",
+            "name": f"Heater {uuid.uuid4().hex[:8]}",
+            "config": {"base_url": "http://heater.example", "profile": PROFILE, "values": {}, **config},
+            "enabled": False,
+        },
+        headers=auth_headers,
+    )
+    return resp.status_code, resp.json()
+
+
+async def test_the_form_lists_the_catalog_and_loads_an_entry(client, auth_headers, remote):
+    listing = await client.get("/api/v1/adapters/http-api/catalog", params={"refresh": True}, headers=auth_headers)
+    assert listing.status_code == 200, listing.text
+    assert [(e["id"], e["installed_version"]) for e in listing.json()["entries"]] == [("acme/heater", None)]
+    entry = await client.get("/api/v1/adapters/http-api/catalog-entry", params={"id": "acme/heater"}, headers=auth_headers)
+    assert entry.status_code == 200 and entry.json()["profile"] == PROFILE
+
+
+async def test_only_an_admin_uses_the_catalog_of_the_form(client, auth_headers, remote):
+    user = await _user(client, auth_headers)
+    assert (await client.get("/api/v1/adapters/http-api/catalog", headers=user)).status_code == 403
+    assert (await client.get("/api/v1/adapters/http-api/catalog-entry", params={"id": "acme/heater"}, headers=user)).status_code == 403
+
+
+async def test_creating_from_the_catalog_stores_the_checked_origin(client, auth_headers, remote):
+    sha = _index()["profiles"][0]["sha256"]
+    code, body = await _create(client, auth_headers, catalog_source={"id": "acme/heater", "sha256": sha})
+    assert code == 201, body
+    config = await _config(body["id"])
+    assert "catalog_source" not in config
+    assert config["profile_origin"]["id"] == "acme/heater" and config["profile_origin"]["sha256"] == sha
+    listed = (await client.get(f"{BASE}/{body['id']}/http-api/catalog", headers=auth_headers)).json()["entries"][0]
+    assert (listed["installed_version"], listed["modified"]) == ("1.0", False)
+
+
+async def test_a_sent_origin_is_never_trusted(client, auth_headers, remote):
+    forged = {"catalog_url": INDEX_URL, "id": "acme/heater", "version": "9.9", "sha256": "0" * 64, "profile_digest": "0" * 64}
+    code, body = await _create(client, auth_headers, profile_origin=forged)
+    assert code == 201, body
+    assert "profile_origin" not in await _config(body["id"])
+
+
+@pytest.mark.parametrize(
+    ("source", "changes", "code"),
+    [
+        ({"id": "acme/heater", "sha256": "0" * 64}, {}, 502),
+        (None, {"profile": {**PROFILE, "description": "anders"}}, 422),
+        ({"id": "Nope"}, {}, 422),
+    ],
+)
+async def test_a_catalog_source_that_does_not_fit_is_refused(client, auth_headers, remote, source, changes, code):
+    source = source or {"id": "acme/heater", "sha256": _index()["profiles"][0]["sha256"]}
+    status_code, body = await _create(client, auth_headers, catalog_source=source, **changes)
+    assert status_code == code, body
+
+
+async def test_editing_keeps_the_origin_and_a_new_source_replaces_it(client, auth_headers, remote):
+    sha = _index()["profiles"][0]["sha256"]
+    _code, body = await _create(client, auth_headers, catalog_source={"id": "acme/heater", "sha256": sha})
+    instance_id = body["id"]
+    stored = await _config(instance_id)
+
+    # The form sends the stored config back, with an edited profile and a forged origin.
+    edited = {**stored, "profile": {**PROFILE, "description": "lokal"}, "profile_origin": {**stored["profile_origin"], "version": "9.9"}}
+    resp = await client.patch(f"{BASE}/{instance_id}", json={"config": edited}, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert (await _config(instance_id))["profile_origin"] == stored["profile_origin"]
+    listed = (await client.get(f"{BASE}/{instance_id}/http-api/catalog", headers=auth_headers)).json()["entries"][0]
+    assert listed["modified"] is True
+
+    # Picked again from the catalog: the origin is checked anew.
+    resp = await client.patch(
+        f"{BASE}/{instance_id}", json={"config": {**stored, "catalog_source": {"id": "acme/heater", "sha256": sha}}}, headers=auth_headers
+    )
+    assert resp.status_code == 200, resp.text
+    listed = (await client.get(f"{BASE}/{instance_id}/http-api/catalog", headers=auth_headers)).json()["entries"][0]
+    assert listed["modified"] is False
+
+
+async def test_editing_an_instance_without_origin_adds_none(client, auth_headers):
+    instance_id = await _instance(client, auth_headers)
+    stored = await _config(instance_id)
+    resp = await client.patch(f"{BASE}/{instance_id}", json={"config": {**stored, "profile": PROFILE}}, headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert "profile_origin" not in await _config(instance_id)

@@ -65,3 +65,19 @@ describe('adapterApi HTTP_API catalog routes (#1627)', () => {
     expect(api.put).toHaveBeenCalledWith('/adapters/http-api/catalog-settings', { enabled: false, url: 'https://x/index.json' })
   })
 })
+
+describe('adapterApi HTTP_API catalog of the instance form (#1627)', () => {
+  it('calls the routes without an instance', async () => {
+    const { adapterApi } = await import('@/api/client')
+
+    await adapterApi.httpApiGlobalCatalog()
+    await adapterApi.httpApiGlobalCatalog(true)
+    await adapterApi.httpApiGlobalCatalogEntry('my-pv/ac-thor-9s')
+
+    expect(api.get.mock.calls).toEqual([
+      ['/adapters/http-api/catalog', { params: {} }],
+      ['/adapters/http-api/catalog', { params: { refresh: true } }],
+      ['/adapters/http-api/catalog-entry', { params: { id: 'my-pv/ac-thor-9s' } }],
+    ])
+  })
+})

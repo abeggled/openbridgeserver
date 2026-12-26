@@ -79,7 +79,8 @@ import Spinner from '@/components/ui/Spinner.vue'
 import { httpApiErrorText } from '@/utils/httpApiProfile'
 
 const props = defineProps({
-  instance: { type: Object, required: true },
+  // Without an instance (the instance form) the catalog lists without "installed" marks.
+  instance: { type: Object, default: null },
 })
 const emit = defineEmits(['pick'])
 const { t } = useI18n()
@@ -101,7 +102,9 @@ async function load(refresh = false) {
   loading.value = true
   error.value = null
   try {
-    const { data } = await adapterApi.httpApiCatalog(props.instance.id, refresh)
+    const { data } = props.instance
+      ? await adapterApi.httpApiCatalog(props.instance.id, refresh)
+      : await adapterApi.httpApiGlobalCatalog(refresh)
     listing.value = data
   } catch (e) {
     error.value = httpApiErrorText(e, t, 'adapters.httpApi.catalog.loadError')
@@ -114,7 +117,9 @@ async function pick(entry) {
   busyEntry.value = entry.id
   error.value = null
   try {
-    const { data } = await adapterApi.httpApiCatalogEntry(props.instance.id, entry.id)
+    const { data } = props.instance
+      ? await adapterApi.httpApiCatalogEntry(props.instance.id, entry.id)
+      : await adapterApi.httpApiGlobalCatalogEntry(entry.id)
     emit('pick', { profile: data.profile, source: { id: data.entry.id, sha256: data.entry.sha256 } })
   } catch (e) {
     error.value = httpApiErrorText(e, t, 'adapters.httpApi.catalog.loadError')
