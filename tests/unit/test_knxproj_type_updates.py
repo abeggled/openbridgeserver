@@ -209,7 +209,9 @@ PERCENT = ("FLOAT", "%")
         pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, "x * 100"), "w", None, id="read-formula-makes-the-type"),
         pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, None), "w", PERCENT, id="read-without-conversion"),
         pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", RUN, None), "w", PERCENT, id="read-map-does-not-fit-the-type"),
-        pytest.param(BOOLEAN, ("DPT16.001", None), ("DPT1.001", {"true": "0", "false": "1"}, None), "r", PERCENT, id="read-map-fits-the-new-type"),
+        pytest.param(BOOLEAN, ("DPT16.001", None), ("DPT1.001", {"true": "0", "false": "1"}, None), "r", PERCENT, id="read-map-fits-neither-type"),
+        pytest.param(("STRING", None), ("DPT16.001", None), ("DPT16.001", {"1": "50"}, None), "r", None, id="read-map-delivers-numeric-text"),
+        pytest.param(("STRING", None), ("DPT16.001", {"on": "1"}), None, "w", None, id="written-key-is-no-text-of-the-new-type"),
         pytest.param(("STRING", None), ("DPT16.001", {"RUN": "50"}), None, "w", None, id="written-values-do-not-fit"),
         pytest.param(("STRING", None), ("DPT16.001", {"1": "RUN"}), None, "w", PERCENT, id="written-values-fit"),
         pytest.param(("STRING", None), ("DPT16.001", None), "mqtt", "w", None, id="other-adapter-reads"),
@@ -245,16 +247,52 @@ async def test_missing_type_is_filled_in_only_if_the_mapped_values_fit(db, monke
 
 
 @pytest.mark.parametrize(
-    ("old", "new", "sent", "lost"),
+    ("old", "new", "value_map", "direction", "lost"),
     [
-        ("DPT16.001", "DPT5.001", (), True),
-        ("DPT16.001", "DPT5.001", ("50", "0"), False),
-        ("DPT16.001", "DPT5.001", ("50", "OFF"), True),
-        ("DPT5.010", "DPT5.001", ("OFF",), False),
+        ("DPT16.001", "DPT5.001", {}, "DEST", True),
+        ("DPT16.001", "DPT5.001", {"RUN": "50", "STOP": "0"}, "DEST", False),
+        ("DPT16.001", "DPT5.001", {"RUN": "50", "STOP": "0"}, "BOTH", True),
+        ("DPT16.001", "DPT5.001", {"RUN": "50", "STOP": "OFF"}, "DEST", True),
+        ("DPT5.010", "DPT5.001", {"RUN": "OFF"}, "DEST", False),
     ],
 )
-def test_only_what_the_binding_really_sends_can_be_lost(old, new, sent, lost):
-    assert _loses_texts(old, new, sent) is lost
+def test_only_what_the_binding_really_sends_can_be_lost(old, new, value_map, direction, lost):
+    assert _loses_texts(old, new, value_map, direction) is lost
+
+
+@pytest.mark.parametrize(
+    ("edit", "kept"),
+    [
+        pytest.param("""UPDATE adapter_bindings SET value_map='{"RUN": "WARM"}' WHERE id='b'""", 1, id="map-changed"),
+        pytest.param("DELETE FROM adapter_bindings WHERE id='b'", 0, id="deleted"),
+    ],
+)
+async def test_value_map_counts_as_stored_when_the_dpt_is_written(db, monkeypatch, edit, kept):
+    import obs.adapters.modbus_tcp.adapter  # noqa: F401 — registers the adapter
+
+    await _one_binding(db, monkeypatch, data_type="STRING", unit=None, dpt="DPT16.001")
+    await db.execute_and_commit("UPDATE adapter_bindings SET value_map=?", (json.dumps({"RUN": "50"}),))
+    text = {"register_type": "input", "address": 1, "count": 3, "data_format": "string"}
+    await db.execute_and_commit(
+        """INSERT INTO adapter_bindings
+           (id, datapoint_id, adapter_type, adapter_instance_id, direction, config, enabled, created_at, updated_at)
+           VALUES ('text', 'dp', 'MODBUS_TCP', 'mqtt', 'SOURCE', ?, 1, ?, ?)""",
+        (json.dumps(text), NOW, NOW),
+    )
+    fetchall = db.fetchall
+
+    async def edit_after_read(sql, params=()):
+        rows = await fetchall(sql, params)
+        if "LEFT JOIN datapoints dp" in sql:
+            await db.execute_and_commit(edit)
+        return rows
+
+    monkeypatch.setattr(db, "fetchall", edit_after_read)
+    result = await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT5.001")], "knx", "SOURCE", db, NOW)
+
+    assert result == (0, 1, 0, 0, kept)
+    rows = await fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings WHERE id='b'")
+    assert [row["dpt"] for row in rows] == ["DPT16.001"] * kept
 
 
 async def _one_binding(db, monkeypatch, *, data_type: str, unit: str | None, dpt: str | None) -> None:
