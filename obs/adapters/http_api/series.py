@@ -100,6 +100,33 @@ def _parts(data: Any, paths: list[str]) -> list[Any]:
     return parts
 
 
+def _key_slots(parts: list[Any], tz: tzinfo) -> list[Slot]:
+    """Slots of objects whose keys are the times: a slot lasts until the next key of its object.
+
+    The last key of an object opens no slot, except into the next object (Tibber-like today and
+    tomorrow) when the gap to its first key is at most the object's own last step. A wider gap is
+    a gap: bridging it would report the last value as current where the API has none.
+    """
+    objects: list[list[tuple[float, Any]]] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            raise SeriesError("A series of timestamp keys is a JSON object")
+        items = sorted(((parse_time(key, tz), entry) for key, entry in part.items()), key=lambda item: item[0])
+        if items:
+            objects.append(items)
+    objects.sort(key=lambda items: items[0][0])
+    slots = []
+    for index, items in enumerate(objects):
+        slots.extend(Slot(start, end, entry) for (start, entry), (end, _) in pairwise(items) if end > start)
+        if len(items) > 1 and index + 1 < len(objects):
+            (before, _), (last, entry) = items[-2], items[-1]
+            following = objects[index + 1][0][0]
+            if 0 < following - last <= last - before:
+                slots.append(Slot(last, following, entry))
+    slots.sort(key=lambda slot: slot.start)
+    return slots
+
+
 def read_slots(data: Any, paths: list[str], slot: Any, tz: tzinfo) -> list[Slot]:
     """Every slot of the series at *paths* (rendered already), in the order of the answer.
 
@@ -107,13 +134,7 @@ def read_slots(data: Any, paths: list[str], slot: Any, tz: tzinfo) -> list[Slot]
     """
     parts = _parts(data, paths)
     if slot.keys:
-        items: list[tuple[float, Any]] = []
-        for part in parts:
-            if not isinstance(part, dict):
-                raise SeriesError("A series of timestamp keys is a JSON object")
-            items.extend((parse_time(key, tz), entry) for key, entry in part.items())
-        items.sort(key=lambda item: item[0])
-        return [Slot(start, end, entry) for (start, entry), (end, _) in pairwise(items) if end > start]
+        return _key_slots(parts, tz)
     slots = []
     for part in parts:
         if not isinstance(part, (list, dict)):

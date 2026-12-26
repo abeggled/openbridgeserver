@@ -1757,7 +1757,8 @@
         "missing": "Noch keine Antwort gespeichert für: {capabilities}",
         "download": "Herunterladen",
         "error": "Testdaten konnten nicht exportiert werden"
-      }
+      },
+      "profileDraftInvalid": "Das Profil im Formular ist kein gültiges JSON. Korrigiere oder leere es, bevor du speicherst."
     }
   },
   "history": {

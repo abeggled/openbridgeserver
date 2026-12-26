@@ -529,7 +529,10 @@ entry whose **slot** holds the current time. For this, a `poll` capability has a
 Times may be ISO 8601 with or without offset, or epoch in seconds or milliseconds. A time
 without offset is in the time zone from *Settings*; restart the instance after changing it
 there. A duration is ISO 8601 (`PT15M`, `PT1H`, `P1D`) or a number of seconds. The start
-belongs to the slot, the end does not. The last key of the `keys` form opens no slot.
+belongs to the slot, the end does not. The last key of the `keys` form opens no slot. With
+several objects (e.g. `["today", "tomorrow"]`) each counts on its own: its last key reaches the
+first key of the next object only if the gap between them is at most its own last step. A wider
+gap stays a gap.
 
 If `value` points to a list or an object instead of a single value, e.g. `result.watts`, the
 whole time series is delivered as JSON. Use an object of type `UNKNOWN` for it, or `data_type`

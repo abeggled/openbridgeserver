@@ -1757,7 +1757,8 @@
         "missing": "No answer stored yet for: {capabilities}",
         "download": "Download",
         "error": "The test data could not be exported"
-      }
+      },
+      "profileDraftInvalid": "The profile in the form is no valid JSON. Fix or clear it before you save."
     }
   },
   "history": {

@@ -123,9 +123,31 @@ def test_timestamp_keys_forecast_solar():
 
 
 def test_keys_are_ordered_by_time_and_equal_times_open_no_slot():
-    series = {"b": {"1798243200": 2, "1798239600": 1}, "a": {"1798239600000": 9}}
-    slots = read_slots(series, ["b", "a"], spec(keys=True), ZURICH)
+    series = {"b": {"1798243200": 2, "1798239600": 1, "1798239600000": 9}}
+    slots = read_slots(series, ["b"], spec(keys=True), ZURICH)
     assert [(slot.start, slot.end, slot.entry) for slot in slots] == [(1_798_239_600.0, 1_798_243_200.0, 9)]
+
+
+def triples(slots):
+    return [(slot.start, slot.end, slot.entry) for slot in slots]
+
+
+def test_keys_of_two_objects_do_not_bridge_a_gap():
+    """The last key of today must not hold until tomorrow's first one (review #1619)."""
+    series = {"today": {"1000": 100, "1100": 250}, "tomorrow": {"3000": 10, "3100": 0}}
+    assert triples(read_slots(series, ["today", "tomorrow"], spec(keys=True), ZURICH)) == [(1000, 1100, 100), (3000, 3100, 10)]
+
+
+def test_keys_of_two_objects_without_a_gap_run_on():
+    """Tibber-like today and tomorrow: the last hour of today reaches into tomorrow, in any order of the paths."""
+    series = {"today": {"1000": 1, "1100": 2}, "tomorrow": {"1200": 3, "1300": 4}}
+    assert triples(read_slots(series, ["tomorrow", "today"], spec(keys=True), ZURICH)) == [(1000, 1100, 1), (1100, 1200, 2), (1200, 1300, 3)]
+
+
+def test_keys_of_overlapping_empty_or_single_key_objects():
+    series = {"empty": {}, "one": {"900": 0}, "a": {"1000": 1, "1100": 2}, "b": {"1100": 3, "1200": 4}}
+    # "one" has no step to measure a gap by, "a" ends where "b" starts: neither bridges anything.
+    assert triples(read_slots(series, ["empty", "one", "a", "b"], spec(keys=True), ZURICH)) == [(1000, 1100, 1), (1100, 1200, 3)]
 
 
 def test_an_object_series_without_keys_reads_its_values():
@@ -424,6 +446,31 @@ async def test_a_gap_keeps_the_last_value_and_says_so(mock_bus, clock, api):
     assert clock.delays == [300.0, 600.0, 600.0]
     assert published(mock_bus) == [(1, "good"), (2, "good")]  # nothing at 600: the gap made up no value
     assert len(api.requests) == 1
+
+
+THREE_SLOTS = {"x": [{"s": 1000, "e": 1900, "v": 1}, {"s": 1900, "e": 2800, "v": 2}, {"s": 2800, "e": 3700, "v": 3}]}
+
+
+async def test_a_failed_fetch_at_a_slot_boundary_still_delivers_the_new_slot(mock_bus, clock, api):
+    """Review #1619: the fetch due at 1900 fails, but the stored answer knows the slot that starts then."""
+    api.answers.extend([httpx.Response(200, json=THREE_SLOTS), httpx.Response(429, headers={"Retry-After": "1800"})])
+    clock.now, clock.limit = 1000.0, 2
+    adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}, "interval_s": 900})
+    await run(adapter, group)
+    assert len(api.requests) == 2
+    assert published(mock_bus) == [(1, "good"), (2, "good")]
+    assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"  # the failure stays visible
+    assert adapter._errors["now"].code == "httpApiRateLimited"
+
+
+async def test_a_failed_fetch_before_a_slot_boundary_delivers_nothing_new(mock_bus, clock, api):
+    api.answers.extend([httpx.Response(200, json={"x": [{"s": 0, "e": 10000, "v": 1}]}), httpx.Response(500)])
+    clock.now, clock.limit = 0.0, 2
+    adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}, "interval_s": 900})
+    await run(adapter, group)
+    assert len(api.requests) == 2
+    assert published(mock_bus) == [(1, "good")]
+    assert adapter._errors["now"].code == "httpApiHttpError"
 
 
 async def test_data_out_of_date_shows_in_the_status_and_keeps_the_value(mock_bus, clock, api):
