@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import uuid
 from contextlib import asynccontextmanager
@@ -811,6 +812,22 @@ async def test_event_store_failure_is_logged(service, monkeypatch):
     monkeypatch.setattr(store, "insert_event", broken)
     service._emit("maintenance_on", "info")
     await drain(service)
+
+
+@pytest.mark.parametrize(
+    ("severity", "level"),
+    [("info", logging.DEBUG), ("warning", logging.WARNING), ("error", logging.WARNING)],
+)
+async def test_event_log_level_follows_the_severity(service, db, caplog, severity, level):
+    """Routine events stay out of the INFO log but are persisted all the same (#1622)."""
+    caplog.set_level(logging.DEBUG, logger=service_mod.logger.name)
+    service._emit("ga_state_changed", severity, instance_id=INSTANCE_A, group_address="1/2/3")
+    await drain(service)
+
+    records = [r for r in caplog.records if r.getMessage().startswith("KNX diagnostics event")]
+    assert [r.levelno for r in records] == [level]
+    row = await db.fetchone("SELECT severity, group_address FROM knx_diagnostic_events WHERE kind = 'ga_state_changed'")
+    assert (row["severity"], row["group_address"]) == (severity, "1/2/3")
 
 
 async def test_persistence_round_trip(service, db, clock):
