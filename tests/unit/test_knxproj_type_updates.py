@@ -163,6 +163,43 @@ async def test_binding_without_dpt_already_uses_the_default(db, monkeypatch, pro
     assert await _stored(db) == ({"group_address": "1/1/1"}, ("By hand", *expected))
 
 
+@pytest.mark.parametrize("empty", ["", None])
+async def test_empty_dpt_is_not_the_default(db, monkeypatch, empty):
+    """The adapter resolves a stored empty DPT to UNKNOWN, so the project's DPT1.001 is a change."""
+    await _one_binding(db, monkeypatch, data_type="UNKNOWN", unit=None, dpt=None)
+    await db.execute_and_commit("UPDATE adapter_bindings SET config=?", (json.dumps({"group_address": "1/1/1", "dpt_id": empty}),))
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT1.001")], "knx", "SOURCE", db, NOW)
+
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": "DPT1.001"}, ("By hand", *BOOLEAN))
+
+
+@pytest.mark.parametrize(
+    ("current", "stored", "project"),
+    [
+        pytest.param("STRING", "DPT16.001", "DPT5.001", id="changed"),
+        pytest.param("UNKNOWN", "DPT5.001", "DPT5.001", id="filled-in"),
+    ],
+)
+async def test_type_stays_if_another_binding_cannot_take_the_new_one(db, monkeypatch, caplog, current, stored, project):
+    """The DataPoint PATCH rejects the same change with 422: a Modbus text register needs a STRING object."""
+    import obs.adapters.modbus_tcp.adapter  # noqa: F401 — registers the adapter
+
+    await _one_binding(db, monkeypatch, data_type=current, unit=None, dpt=stored)
+    text = {"register_type": "input", "address": 1, "count": 3, "data_format": "string"}
+    await db.execute_and_commit(
+        """INSERT INTO adapter_bindings
+           (id, datapoint_id, adapter_type, adapter_instance_id, direction, config, enabled, created_at, updated_at)
+           VALUES ('text', 'dp', 'MODBUS_TCP', 'mqtt', 'SOURCE', ?, 1, ?, ?)""",
+        (json.dumps(text), NOW, NOW),
+    )
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt=project)], "knx", "SOURCE", db, NOW)
+
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": project}, ("By hand", current, None))
+    assert "Datentyp des DataPoints dp bleibt" in caplog.text
+
+
 async def test_project_without_dpt_keeps_the_remembered_one(db, monkeypatch):
     await _one_binding(db, monkeypatch, data_type="FLOAT", unit="%", dpt="DPT5.001")
     for dpt in ("DPT5.001", None):

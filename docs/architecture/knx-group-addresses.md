@@ -152,7 +152,7 @@ Four layers, from strongest to weakest:
    rewritten by unrelated edits, so they are not trigger-protected. Tables added later bring the
    same triggers with them: the KNX health tables (V57, see `knx-health.md`) and
    `knx_imported_dpts.address` (V59), the DPT that the last `.knxproj` import into an adapter
-   instance named for an address (#1313).
+   instance named for an address (#1313; the JSON config export carries it as `knx_imported_dpts`).
 2. **Data invariant** (`tests/knx_group_address_invariant.py`). Integration and upgrade tests drive
    every entrance with two-level and free inputs and then scan every storage place for non-internal
    texts: the three `knx_*` columns, both GA fields of every KNX binding, and the binding snapshot of

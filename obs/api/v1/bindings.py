@@ -479,7 +479,7 @@ def _validate_binding_data_type(adapter_type: str, config: dict[str, Any], dp_id
         ) from exc
 
 
-async def find_binding_rejecting_data_type(db: Database, dp_id: uuid.UUID, data_type: str) -> str | None:
+async def find_binding_rejecting_data_type(db: Database, dp_id: uuid.UUID | str, data_type: str) -> str | None:
     """Name the first binding of *dp_id* that cannot feed an object of *data_type* (#1548).
 
     The same ``validate_binding_data_type`` hook decides that guards creating and

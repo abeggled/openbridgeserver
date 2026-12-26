@@ -164,3 +164,51 @@ async def test_import_still_skips_a_knx_binding_with_an_invalid_command_address(
     result = await _import(db, bindings=[binding])
     assert result.bindings_created == 0
     assert len(result.errors) == 1 and "'-'" in result.errors[0]
+
+
+async def _imported_dpts(db):
+    return [tuple(r) for r in await db.fetchall("SELECT adapter_instance_id, address, dpt FROM knx_imported_dpts ORDER BY 1, 2")]
+
+
+async def test_restore_brings_back_the_dpts_of_the_last_project_import(db):
+    """#1313: with the state of a later import, the next one would take a DPT set by hand for outdated."""
+    for instance in ("knx-1", "knx-2", "knx-3"):
+        await db.execute_and_commit(
+            "INSERT INTO adapter_instances (id, adapter_type, name, config, created_at, updated_at) VALUES (?, 'KNX', ?, '{}', 'x', 'x')",
+            (instance, instance),
+        )
+        await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES (?, '1/0/234', 'DPT5.001')", (instance,))
+    export = await _export(db)
+    assert export.knx_imported_dpts[0].model_dump() == {"adapter_instance_id": "knx-1", "address": "1/0/234", "dpt": "DPT5.001"}
+
+    await db.execute_and_commit("UPDATE knx_imported_dpts SET dpt='DPT9.001'")
+    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx-1', '1/0/235', 'DPT9.001')")
+    instances = [i for i in export.adapter_instances if i.id == "knx-1"]
+    result = await _import(
+        db,
+        adapter_instances=instances,
+        knx_imported_dpts=[
+            {"adapter_instance_id": "knx-1", "address": "1/234", "dpt": "DPT5.001"},
+            {"adapter_instance_id": "knx-1", "address": "1/2/x", "dpt": "DPT5.001"},
+        ],
+    )
+    assert len(result.errors) == 1 and "1/2/x" in result.errors[0]
+    assert await _imported_dpts(db) == [("knx-1", "1/0/234", "DPT5.001"), ("knx-2", "1/0/234", "DPT9.001"), ("knx-3", "1/0/234", "DPT9.001")]
+
+    # An export of an older version has none: unknown for the instances whose bindings it brings back
+    dp_id = "55555555-5555-5555-5555-555555555555"
+    await db.execute_and_commit(
+        "INSERT INTO datapoints (id, name, data_type, mqtt_topic, created_at, updated_at) VALUES (?, 'DP', 'BOOLEAN', 't', 'x', 'x')", (dp_id,)
+    )
+    binding = {
+        "id": "66666666-6666-6666-6666-666666666666",
+        "datapoint_id": dp_id,
+        "adapter_type": "KNX",
+        "adapter_instance_id": "knx-2",
+        "direction": "DEST",
+        "config": {"group_address": "1/0/234"},
+        "enabled": True,
+    }
+    result = await _import(db, adapter_instances=instances, bindings=[binding])
+    assert result.errors == []
+    assert await _imported_dpts(db) == [("knx-3", "1/0/234", "DPT9.001")]

@@ -137,6 +137,14 @@ class ExportedKnxGroupAddress(BaseModel):
 
 
 # Legacy (v1 export format)
+class ExportedKnxImportedDpt(BaseModel):
+    """DPT the last .knxproj import into an adapter instance named for a group address (#1313)."""
+
+    adapter_instance_id: str
+    address: str
+    dpt: str
+
+
 class ExportedAdapterConfig(BaseModel):
     adapter_type: str
     config: dict
@@ -327,6 +335,8 @@ class ConfigExport(BaseModel):
     # Project's group address style and V56 merge notes (#1296); absent in older exports
     knx_group_address_style: str | None = None
     knx_ga_merge_conflicts: list[GroupAddressMergeConflict] = []
+    # What the re-import compares the project with (#1313); absent in older exports
+    knx_imported_dpts: list[ExportedKnxImportedDpt] = []
     logic_graphs: list[ExportedLogicGraph] = []
     # Legacy field (v1) — ignoriert beim Import wenn adapter_instances vorhanden
     adapter_configs: list[ExportedAdapterConfig] = []
@@ -453,6 +463,10 @@ async def export_config(
     ]
     knx_group_address_style = await _stored_group_address_style(db)
     knx_ga_merge_conflicts = await _merge_conflicts(db)
+    knx_imported_dpts = [
+        ExportedKnxImportedDpt(**dict(r))
+        for r in await db.fetchall("SELECT adapter_instance_id, address, dpt FROM knx_imported_dpts ORDER BY adapter_instance_id, address")
+    ]
 
     graph_rows = await db.fetchall("SELECT * FROM logic_graphs ORDER BY name")
     logic_graphs = [
@@ -650,6 +664,7 @@ async def export_config(
         knx_group_addresses=knx_group_addresses,
         knx_group_address_style=knx_group_address_style,
         knx_ga_merge_conflicts=knx_ga_merge_conflicts,
+        knx_imported_dpts=knx_imported_dpts,
         logic_graphs=logic_graphs,
         icons=icons,
         fa_api_key=fa_api_key,
@@ -1024,6 +1039,7 @@ async def import_config(
             result.errors.append(f"AdapterInstance {ai.id}: {exc}")
 
     # --- Bindings ---
+    restored_instances = {ai.id for ai in instances_to_upsert}
     for b_data in body.bindings:
         try:
             b_id = b_data.id
@@ -1033,6 +1049,7 @@ async def import_config(
             )
             effective_adapter_type = existing_binding["adapter_type"] if existing_binding is not None else b_data.adapter_type
             effective_instance_id = existing_binding["adapter_instance_id"] if existing_binding is not None else b_data.adapter_instance_id
+            restored_instances.add(effective_instance_id)
             formula = (b_data.value_formula or "").strip() or None
             if formula:
                 err = validate_formula(formula)
@@ -1210,6 +1227,21 @@ async def import_config(
         except Exception as exc:
             logger.exception(f"KNX GA merge note {conflict.address} failed")
             result.errors.append(f"KNX GA merge note {conflict.address}: {exc}")
+
+    # --- DPTs of the last .knxproj import (#1313) ---
+    # They belong to the bindings: an instance whose bindings the document brings back must not
+    # keep the state of a later project import. Older exports have none, which means unknown.
+    for instance_id in restored_instances:
+        await db.execute_and_commit("DELETE FROM knx_imported_dpts WHERE adapter_instance_id=?", (instance_id,))
+    for imported in body.knx_imported_dpts:
+        try:
+            await db.execute_and_commit(
+                "INSERT OR REPLACE INTO knx_imported_dpts (adapter_instance_id, address, dpt) VALUES (?, ?, ?)",
+                (imported.adapter_instance_id, normalize_ga(imported.address), imported.dpt),
+            )
+        except Exception as exc:
+            logger.exception(f"KNX imported DPT {imported.address} failed")
+            result.errors.append(f"KNX imported DPT {imported.address}: {exc}")
 
     # --- Logic Graphs ---
     imported_graph_ids: list[str] = []

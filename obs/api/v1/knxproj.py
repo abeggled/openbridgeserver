@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import uuid as uuid_mod
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -189,11 +190,11 @@ def _type_of_dpt(dpt: str | None) -> tuple[str, str | None]:
     return "UNKNOWN", None
 
 
-def _effective_dpt(dpt: str | None) -> str:
-    """The DPT a KNX binding works with: the adapter treats one without ``dpt_id`` as its default."""
+def _default_dpt() -> str:
+    """The DPT the adapter uses for a KNX binding without ``dpt_id``. An empty one is not absent: it means UNKNOWN there."""
     from obs.adapters.knx.adapter import KnxBindingConfig
 
-    return dpt or KnxBindingConfig.model_fields["dpt_id"].default
+    return KnxBindingConfig.model_fields["dpt_id"].default
 
 
 # Zwischen Lesen und Schreiben kann ein Binding eine andere GA oder einen anderen DPT bekommen
@@ -211,14 +212,16 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
     without a known type takes the new one (#1313).
     """
     rows = await db.fetchall(
-        """SELECT ab.id, ab.datapoint_id, ab.adapter_type, json_extract(ab.config, '$.dpt_id') AS dpt_id, dp.data_type, dp.unit
+        """SELECT ab.id, ab.datapoint_id, dp.data_type, dp.unit,
+                  CASE WHEN UPPER(ab.adapter_type)='KNX' AND json_type(ab.config, '$.dpt_id') IS NULL THEN ?
+                       ELSE json_extract(ab.config, '$.dpt_id') END AS dpt_id
            FROM adapter_bindings ab JOIN datapoints dp ON dp.id = ab.datapoint_id
            WHERE ab.datapoint_id IN (SELECT datapoint_id FROM adapter_bindings WHERE adapter_instance_id=?)""",
-        (adapter_instance_id,),
+        (_default_dpt(), adapter_instance_id),
     )
     origins: dict[str, tuple[tuple[int, bool], str]] = {}
     for row in rows:
-        data_type, unit = _type_of_dpt(_effective_dpt(row["dpt_id"]) if row["adapter_type"].upper() == "KNX" else row["dpt_id"])
+        data_type, unit = _type_of_dpt(row["dpt_id"])
         untyped = row["data_type"] == "UNKNOWN"
         same_type = not untyped and data_type == row["data_type"]
         fit = same_type + (same_type and unit == (row["unit"] or None))
@@ -230,6 +233,24 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
         if binding_id in changed:
             updates.append((*_type_of_dpt(changed[binding_id]), dp_id, binding_id))
     return updates
+
+
+async def _accepted_types(db: Database, types: dict[str, str]) -> set[str]:
+    """The DataPoints (id → new data type) whose bindings can all take the new type.
+
+    The same check guards the DataPoint PATCH, e.g. for a Modbus text register, which needs
+    a STRING object (#1548). The import then keeps the type instead of failing as a whole.
+    """
+    from obs.api.v1.bindings import find_binding_rejecting_data_type
+
+    accepted = set()
+    for dp_id, data_type in types.items():
+        message = await find_binding_rejecting_data_type(db, dp_id, data_type)
+        if message is None:
+            accepted.add(dp_id)
+        else:
+            logger.warning("KNX-Import: Datentyp des DataPoints %s bleibt. %s", dp_id, message)
+    return accepted
 
 
 async def _bulk_import_datapoints(
@@ -256,6 +277,11 @@ async def _bulk_import_datapoints(
     """
     from obs.adapters.knx.dpt_registry import keeps_stored_subtype
     from obs.core.registry import ValueState, _row_to_datapoint, get_registry
+
+    try:
+        type_lock: Any = get_registry().external_write_lock
+    except RuntimeError:
+        type_lock = nullcontext()  # Registry nicht verfügbar (z.B. in Tests)
 
     # --- Adapter-Instanz ermitteln ---
     instance_row = await db.fetchone(
@@ -301,6 +327,8 @@ async def _bulk_import_datapoints(
                         "binding_id": row["id"],
                         "dp_id": row["datapoint_id"],
                         "dpt_id": cfg.get("dpt_id"),
+                        # womit der Adapter arbeitet
+                        "used_dpt": cfg.get("dpt_id", _default_dpt()),
                         # wie gespeichert, für den Abgleich beim Schreiben
                         "unchanged": (row["id"], cfg.get("group_address"), cfg.get("dpt_id")),
                         "data_type": row["data_type"],
@@ -351,13 +379,13 @@ async def _bulk_import_datapoints(
             previous_dpt = previous_dpts.get(record.address)
             changed_in_project = bool(previous_dpt) and previous_dpt != record.dpt
             dpt_in_use = not changed_in_project and any(
-                _effective_dpt(existing["dpt_id"]) == record.dpt or keeps_stored_subtype(record.dpt, _effective_dpt(existing["dpt_id"]))
+                existing["used_dpt"] == record.dpt or keeps_stored_subtype(record.dpt, existing["used_dpt"])
                 for existing in existing_map[record.address]
             )
             for existing in existing_map[record.address]:
                 stored_dpt = existing["dpt_id"]
                 # Nennt das Projekt den Default, mit dem ein Binding ohne DPT schon arbeitet, ändert sich nichts
-                used_dpt = _effective_dpt(stored_dpt) if record.dpt else stored_dpt
+                used_dpt = existing["used_dpt"] if record.dpt else stored_dpt
                 if record.dpt and record.dpt != used_dpt and not (stored_dpt and dpt_in_use) and not keeps_stored_subtype(record.dpt, used_dpt):
                     dpt_changes[existing["binding_id"]] = (record.dpt, row_ts, existing["unchanged"])
                 elif existing["data_type"] == "UNKNOWN" and _type_of_dpt(used_dpt)[0] != "UNKNOWN":
@@ -407,60 +435,67 @@ async def _bulk_import_datapoints(
             )
             new_dp_ids.append(dp_id)
 
-    # Vor dem Schreiben bestimmen: Die Herkunft des Datentyps zeigt sich am bisherigen DPT
-    type_updates = (
-        await _type_updates(db, adapter_instance_id, {binding_id: change[0] for binding_id, change in dpt_changes.items()}) if dpt_changes else []
-    )
+    # Unter dem Lock, mit dem auch Datentyp und Bindings geändert werden (#1548): Zwischen
+    # Prüfung und Schreiben kommt so kein Binding dazu, das den neuen Typ nicht verträgt.
+    async with type_lock:
+        # Vor dem Schreiben bestimmen: Die Herkunft des Datentyps zeigt sich am bisherigen DPT
+        type_updates = (
+            await _type_updates(db, adapter_instance_id, {binding_id: change[0] for binding_id, change in dpt_changes.items()}) if dpt_changes else []
+        )
 
-    # --- Alle DB-Operationen in einer Transaktion ---
-    if dp_inserts:
+        accepted = await _accepted_types(db, {t[2]: t[0] for t in type_updates} | {t[3]: t[0] for t in type_fills})
+        type_updates = [t for t in type_updates if t[2] in accepted]
+        type_fills = [t for t in type_fills if t[3] in accepted]
+
+        # --- Alle DB-Operationen in einer Transaktion ---
+        if dp_inserts:
+            await db.executemany(
+                """INSERT INTO datapoints
+                   (id, name, data_type, unit, tags, mqtt_topic, mqtt_alias, persist_value, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                dp_inserts,
+            )
+        if binding_inserts:
+            await db.executemany(
+                """INSERT INTO adapter_bindings
+                   (id, datapoint_id, adapter_type, adapter_instance_id,
+                    direction, config, enabled, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                binding_inserts,
+            )
+        if name_updates:
+            await db.executemany(
+                """UPDATE datapoints SET name=?, updated_at=? WHERE id=?
+                   AND EXISTS (SELECT 1 FROM adapter_bindings WHERE id=? AND json_extract(config, '$.group_address') IS ?)""",
+                name_updates,
+            )
+        if type_fills:
+            await db.executemany(
+                f"""UPDATE datapoints SET data_type=?, unit=COALESCE(NULLIF(unit, ''), ?), updated_at=?
+                   WHERE id=? AND data_type='UNKNOWN' AND {_BINDING_STILL_THERE_SQL}""",
+                type_fills,
+            )
+        if dpt_changes:
+            await db.executemany(
+                f"UPDATE adapter_bindings SET config=json_set(config, '$.dpt_id', ?), updated_at=? WHERE id=? AND {_BINDING_UNCHANGED_SQL}",
+                [(dpt, row_ts, *unchanged) for dpt, row_ts, unchanged in dpt_changes.values()],
+            )
+        if type_updates:
+            # Nach den Bindings: Der Datentyp folgt nur einem DPT, der dort auch angekommen ist
+            await db.executemany(
+                f"UPDATE datapoints SET data_type=?, unit=?, updated_at=? WHERE id=? AND {_BINDING_STILL_THERE_SQL}",
+                [
+                    (data_type, unit, dpt_changes[binding_id][1], dp_id, binding_id, dpt_changes[binding_id][2][1], dpt_changes[binding_id][0])
+                    for data_type, unit, dp_id, binding_id in type_updates
+                ],
+            )
+        # Eine GA ohne DPT im Projekt lässt den zuletzt genannten stehen
         await db.executemany(
-            """INSERT INTO datapoints
-               (id, name, data_type, unit, tags, mqtt_topic, mqtt_alias, persist_value, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            dp_inserts,
+            """INSERT INTO knx_imported_dpts (adapter_instance_id, address, dpt) VALUES (?,?,?)
+               ON CONFLICT(adapter_instance_id, address) DO UPDATE SET dpt=excluded.dpt""",
+            [(adapter_instance_id, record.address, record.dpt) for record in records if record.dpt],
         )
-    if binding_inserts:
-        await db.executemany(
-            """INSERT INTO adapter_bindings
-               (id, datapoint_id, adapter_type, adapter_instance_id,
-                direction, config, enabled, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            binding_inserts,
-        )
-    if name_updates:
-        await db.executemany(
-            """UPDATE datapoints SET name=?, updated_at=? WHERE id=?
-               AND EXISTS (SELECT 1 FROM adapter_bindings WHERE id=? AND json_extract(config, '$.group_address') IS ?)""",
-            name_updates,
-        )
-    if type_fills:
-        await db.executemany(
-            f"""UPDATE datapoints SET data_type=?, unit=COALESCE(NULLIF(unit, ''), ?), updated_at=?
-               WHERE id=? AND data_type='UNKNOWN' AND {_BINDING_STILL_THERE_SQL}""",
-            type_fills,
-        )
-    if dpt_changes:
-        await db.executemany(
-            f"UPDATE adapter_bindings SET config=json_set(config, '$.dpt_id', ?), updated_at=? WHERE id=? AND {_BINDING_UNCHANGED_SQL}",
-            [(dpt, row_ts, *unchanged) for dpt, row_ts, unchanged in dpt_changes.values()],
-        )
-    if type_updates:
-        # Nach den Bindings: Der Datentyp folgt nur einem DPT, der dort auch angekommen ist
-        await db.executemany(
-            f"UPDATE datapoints SET data_type=?, unit=?, updated_at=? WHERE id=? AND {_BINDING_STILL_THERE_SQL}",
-            [
-                (data_type, unit, dpt_changes[binding_id][1], dp_id, binding_id, dpt_changes[binding_id][2][1], dpt_changes[binding_id][0])
-                for data_type, unit, dp_id, binding_id in type_updates
-            ],
-        )
-    # Eine GA ohne DPT im Projekt lässt den zuletzt genannten stehen
-    await db.executemany(
-        """INSERT INTO knx_imported_dpts (adapter_instance_id, address, dpt) VALUES (?,?,?)
-           ON CONFLICT(adapter_instance_id, address) DO UPDATE SET dpt=excluded.dpt""",
-        [(adapter_instance_id, record.address, record.dpt) for record in records if record.dpt],
-    )
-    await db.commit()
+        await db.commit()
 
     # --- In-Memory Registry aktualisieren (neue + aktualisierte DataPoints) ---
     updated_dp_ids = list({t[2] for t in (*name_updates, *type_updates)} | {t[3] for t in type_fills})
