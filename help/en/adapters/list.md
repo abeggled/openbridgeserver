@@ -646,16 +646,19 @@ may do this, as the profile decides what the instance sends. The preview shows
   *Unchanged* or *Removed*,
 - instance fields the new profile requires that have no value yet,
 - the profile's objects, and
-- bindings that use a capability being removed.
+- bindings the new profile no longer accepts: their capability is removed or has another
+  direction, or a parameter is no longer allowed (e.g. a channel that drops out of the options).
 
 A profile is checked as strictly on import as when the instance is saved: a path with a host,
 a hard-coded credential, an interval below 60 s, unknown fields or an oversized profile are
 refused.
 
 An **update** keeps the instance's base URL and existing values; values of fields the new
-profile no longer has are dropped. New objects are offered, not created automatically. Bindings
-on a removed capability stay but deliver nothing. This has to be confirmed before taking the
-profile over, and on the object they are then marked **Capability missing**. An active
+profile no longer has are dropped. New objects are offered, not created automatically, also when
+no object was created from the previous profile yet. Bindings the new profile no longer accepts
+stay but deliver nothing. This has to be confirmed before taking the profile over; the preview
+gives the reason for each. If the capability is gone, the binding is then marked **Capability
+missing** on its object. An active
 instance restarts after the profile is taken over.
 
 ## MESSAGE: Pushover options {#adapters-message-pushover}

@@ -1683,7 +1683,7 @@
         "import": "Import profile",
         "capabilities": "Capabilities",
         "versionUpdate": "{from} → {to}",
-        "affectedHint": "{n} bindings use capabilities the new profile no longer has. They stay, but deliver nothing.",
+        "affectedHint": "{n} bindings no longer fit the new profile. They stay, but deliver nothing.",
         "confirmRemoved": "Understood, take the profile over anyway",
         "missingValues": "New instance data",
         "apply": "Take profile over and create {n} objects",
@@ -1708,7 +1708,7 @@
           "baseUrlInProfile": "Export aborted: the instance's base URL is in the profile ({where}).",
           "authorMissing": "Export aborted: the profile needs an author.",
           "invalidProfile": "Export aborted: the instance has no valid profile.",
-          "capabilitiesInUse": "Bindings use capabilities the new profile no longer has. Confirm that first."
+          "capabilitiesInUse": "Bindings no longer fit the new profile. Confirm that first."
         },
         "capabilityMissing": "Capability missing",
         "capabilityMissingTitle": "The instance's profile no longer has the capability \"{capability}\": the binding delivers nothing."

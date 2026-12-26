@@ -32,7 +32,7 @@ function preview(extra = {}) {
     ],
     objects: [object('power_0', 'exists'), object('energy', 'new', { proposed: false }), object('switch_0', 'deleted')],
     affected_bindings: [
-      { binding_id: 'b1', datapoint_id: 'dp1', datapoint_name: 'Relais', capability: 'switch' },
+      { binding_id: 'b1', datapoint_id: 'dp1', datapoint_name: 'Relais', capability: 'switch', reason: "The profile has no capability 'switch'" },
       { binding_id: 'b2', datapoint_id: 'dp-ohne-name', datapoint_name: null, capability: 'switch' },
     ],
     missing_values: ['token', 'site'],
@@ -199,6 +199,8 @@ describe('HttpApiProfileSharing import and update', () => {
     expect(wrapper.find('[data-testid="http-api-capability-switch"]').text()).toContain('Entfällt')
     expect(wrapper.find('[data-testid="http-api-affected"]').text()).toContain('Relais')
     expect(wrapper.find('[data-testid="http-api-affected"]').text()).toContain('dp-ohne-name')
+    expect(wrapper.find('[data-testid="http-api-affected-b1"]').text()).toContain("no capability 'switch'")
+    expect(wrapper.find('[data-testid="http-api-affected-b2"]').text()).not.toContain('·  ·')
     expect(wrapper.find('[data-testid="http-api-value-token"]').attributes('type')).toBe('password')
     expect(wrapper.find('[data-testid="http-api-value-site"]').attributes('type')).toBe('text')
     expect(wrapper.find('[data-testid="http-api-missing-values"]').text()).toContain('Token')
@@ -280,5 +282,39 @@ describe('HttpApiProfileSharing import and update', () => {
     await input.trigger('change')
     await flushPromises()
     expect(api.httpApiProfilePreview).not.toHaveBeenCalled()
+  })
+
+  // Review #1620: the server checks the declared type strictly, "42" is no integer.
+  it('submits the new instance values in the type the profile declares', async () => {
+    api.httpApiProfilePreview.mockResolvedValue({
+      data: preview({ affected_bindings: [], objects: [], missing_values: ['site', 'factor', 'eco', 'label'] }),
+    })
+    const typed = {
+      name: 'Typed',
+      instance_fields: { site: { type: 'integer' }, factor: { type: 'number' }, eco: { type: 'boolean' }, label: { type: 'string' } },
+    }
+    const wrapper = await mountIt()
+    await choose(wrapper, JSON.stringify(typed))
+    const field = name => wrapper.find(`[data-testid="http-api-value-${name}"]`)
+    expect(field('site').attributes()).toMatchObject({ type: 'number', step: '1' })
+    expect(field('factor').attributes()).toMatchObject({ type: 'number', step: 'any' })
+    expect(field('eco').attributes('type')).toBe('checkbox')
+    expect(field('label').attributes('type')).toBe('text')
+
+    const applyButton = () => wrapper.find('[data-testid="http-api-apply"]')
+    await field('site').setValue('42')
+    await field('factor').setValue('1.5')
+    await field('label').setValue('Büro')
+    // The unticked checkbox is a value already: false
+    expect(applyButton().attributes('disabled')).toBeUndefined()
+    await field('site').setValue('')
+    expect(applyButton().attributes('disabled')).toBeDefined() // an emptied number is no value
+    await field('site').setValue('42')
+    await field('eco').setValue(true)
+
+    api.httpApiApplyProfile.mockResolvedValue({ data: { preview: preview(), created: 0, errors: [] } })
+    await applyButton().trigger('click')
+    await flushPromises()
+    expect(api.httpApiApplyProfile.mock.lastCall[1].values).toStrictEqual({ site: 42, factor: 1.5, eco: true, label: 'Büro' })
   })
 })

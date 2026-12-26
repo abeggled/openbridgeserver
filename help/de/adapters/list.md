@@ -683,7 +683,8 @@ dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorsch
   *Geändert*, *Unverändert* oder *Entfällt*,
 - Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben,
 - die Objekte des Profils und
-- Verknüpfungen, die eine entfallende Fähigkeit nutzen.
+- Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
+  Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).
 
 Ein Profil wird beim Import genauso streng geprüft wie beim Speichern der Instanz: Ein Pfad
 mit Host, ein fest eingetragenes Zugangsdatum, ein Intervall unter 60 s, unbekannte Felder
@@ -691,9 +692,10 @@ oder ein zu großes Profil werden abgelehnt.
 
 Beim **Update** einer Instanz bleiben Basis-URL und vorhandene Werte erhalten; Werte von
 Feldern, die das neue Profil nicht mehr kennt, werden verworfen. Neue Objekte werden nur
-angeboten, nicht automatisch angelegt. Verknüpfungen auf eine entfallende Fähigkeit bleiben
-bestehen, liefern aber nichts mehr. Das muss vor dem Übernehmen bestätigt werden, und am
-Objekt sind sie danach mit **Fähigkeit fehlt** markiert. Nach dem Übernehmen startet eine
+angeboten, nicht automatisch angelegt, auch wenn aus dem bisherigen Profil noch kein Objekt
+entstanden ist. Verknüpfungen, die das neue Profil nicht mehr annimmt, bleiben bestehen, liefern
+aber nichts mehr. Das muss vor dem Übernehmen bestätigt werden; die Vorschau nennt bei jeder den
+Grund. Fehlt die Fähigkeit, ist die Verknüpfung am Objekt danach mit **Fähigkeit fehlt** markiert. Nach dem Übernehmen startet eine
 aktive Instanz neu.
 
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}

@@ -1988,14 +1988,14 @@ async def _http_api_links(db: Database, instance_id: str) -> list[http_api_shari
     ]
 
 
-async def _http_api_bindings(db: Database, instance_id: str) -> list[tuple[str, str, str | None, dict[str, Any]]]:
+async def _http_api_bindings(db: Database, instance_id: str) -> list[http_api_sharing.BoundBinding]:
     rows = await db.fetchall(
-        """SELECT b.id, b.datapoint_id, d.name, b.config
+        """SELECT b.id, b.datapoint_id, d.name, b.direction, b.config
            FROM adapter_bindings b LEFT JOIN datapoints d ON d.id = b.datapoint_id
            WHERE b.adapter_instance_id=? ORDER BY d.name""",
         (instance_id,),
     )
-    return [(str(row["id"]), str(row["datapoint_id"]), row["name"], _json_config(row["config"])) for row in rows]
+    return [(str(row["id"]), str(row["datapoint_id"]), row["name"], str(row["direction"]), _json_config(row["config"])) for row in rows]
 
 
 async def _create_http_api_objects(
@@ -2041,7 +2041,7 @@ async def _http_api_objects_plan(db: Database, instance_id: str, config: dict[st
     except (ProfileError, ValidationError) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Die Instanz hat kein gültiges Profil: {exc}") from None
     links = await _http_api_links(db, instance_id)
-    bound = [binding_config for _binding, _dp, _name, binding_config in await _http_api_bindings(db, instance_id)]
+    bound = [binding_config for *_rest, binding_config in await _http_api_bindings(db, instance_id)]
     return http_api_sharing.plan_objects(profile, links, bound, first_import=not links)
 
 
@@ -2118,7 +2118,7 @@ async def http_api_apply_profile(
                 status.HTTP_409_CONFLICT,
                 {
                     "code": "capabilitiesInUse",
-                    "message": "Verknüpfungen nutzen Fähigkeiten, die das neue Profil nicht mehr hat",
+                    "message": "Verknüpfungen passen nicht mehr zum neuen Profil",
                     "bindings": [item.model_dump() for item in preview.affected_bindings],
                 },
             )

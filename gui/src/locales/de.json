@@ -1683,7 +1683,7 @@
         "import": "Profil importieren",
         "capabilities": "Fähigkeiten",
         "versionUpdate": "{from} → {to}",
-        "affectedHint": "{n} Verknüpfungen nutzen Fähigkeiten, die das neue Profil nicht mehr hat. Sie bleiben bestehen, liefern aber nichts mehr.",
+        "affectedHint": "{n} Verknüpfungen passen nicht mehr zum neuen Profil. Sie bleiben bestehen, liefern aber nichts mehr.",
         "confirmRemoved": "Verstanden, Profil trotzdem übernehmen",
         "missingValues": "Neue Instanzdaten",
         "apply": "Profil übernehmen und {n} Objekte anlegen",
@@ -1708,7 +1708,7 @@
           "baseUrlInProfile": "Export abgebrochen: die Basis-URL der Instanz steht im Profil ({where}).",
           "authorMissing": "Export abgebrochen: das Profil braucht einen Autor.",
           "invalidProfile": "Export abgebrochen: die Instanz hat kein gültiges Profil.",
-          "capabilitiesInUse": "Verknüpfungen nutzen Fähigkeiten, die das neue Profil nicht mehr hat. Bestätige das zuerst."
+          "capabilitiesInUse": "Verknüpfungen passen nicht mehr zum neuen Profil. Bestätige das zuerst."
         },
         "capabilityMissing": "Fähigkeit fehlt",
         "capabilityMissingTitle": "Das Profil der Instanz hat die Fähigkeit „{capability}“ nicht mehr: die Verknüpfung liefert nichts."

@@ -62,8 +62,9 @@
 
         <div v-if="preview.affected_bindings.length" class="p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg text-sm flex flex-col gap-1" data-testid="http-api-affected">
           <div class="text-amber-600 dark:text-amber-400">{{ $t('adapters.httpApi.sharing.affectedHint', { n: preview.affected_bindings.length }) }}</div>
-          <div v-for="b in preview.affected_bindings" :key="b.binding_id" class="text-xs">
+          <div v-for="b in preview.affected_bindings" :key="b.binding_id" class="text-xs" :data-testid="`http-api-affected-${b.binding_id}`">
             {{ b.datapoint_name || b.datapoint_id }} · <span class="font-mono">{{ b.capability }}</span>
+            <span v-if="b.reason" class="text-slate-500"> · {{ b.reason }}</span>
           </div>
           <label class="flex items-center gap-2 text-sm mt-1">
             <input v-model="confirmRemoved" type="checkbox" class="w-4 h-4 rounded" data-testid="http-api-confirm-removed" />
@@ -75,7 +76,24 @@
           <div class="label">{{ $t('adapters.httpApi.sharing.missingValues') }}</div>
           <div v-for="name in preview.missing_values" :key="name" class="form-group">
             <label class="label">{{ fieldLabel(name) }}</label>
-            <input v-model="values[name]" :type="isSecret(name) ? 'password' : 'text'" autocomplete="off" class="input text-sm" :data-testid="`http-api-value-${name}`" />
+            <input
+              v-if="fieldOf(name).type === 'boolean'"
+              type="checkbox"
+              class="w-4 h-4 rounded"
+              :checked="values[name] === true"
+              :data-testid="`http-api-value-${name}`"
+              @change="values[name] = $event.target.checked"
+            />
+            <input
+              v-else
+              :type="fieldInputType(fieldOf(name))"
+              :step="fieldOf(name).type === 'integer' ? '1' : 'any'"
+              :value="values[name] ?? ''"
+              autocomplete="off"
+              class="input text-sm"
+              :data-testid="`http-api-value-${name}`"
+              @input="values[name] = fieldValue(fieldOf(name), $event.target.value)"
+            />
           </div>
         </div>
 
@@ -107,6 +125,7 @@ import { useI18n } from 'vue-i18n'
 import { adapterApi } from '@/api/client'
 import Badge from '@/components/ui/Badge.vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
+import { fieldInputType, fieldValue } from './httpApiFields'
 import Spinner from '@/components/ui/Spinner.vue'
 
 const props = defineProps({
@@ -263,7 +282,6 @@ function fieldOf(name) {
   return candidate.value?.instance_fields?.[name] || {}
 }
 const fieldLabel = name => fieldOf(name).label || name
-const isSecret = name => Boolean(fieldOf(name).secret)
 
 function requestText(c) {
   return [c.method, c.path].filter(Boolean).join(' ') + (c.query?.length ? `?${c.query.join('&')}` : '')
@@ -297,6 +315,10 @@ async function onFile(event) {
     const { data } = await adapterApi.httpApiProfilePreview(props.instance.id, { profile: parsed })
     candidate.value = parsed
     preview.value = data
+    // A required checkbox shows "off": that is its value until it is ticked.
+    for (const name of data.missing_values) {
+      if (fieldOf(name).type === 'boolean') values[name] = false
+    }
     previewChoice.value = proposedOf(data.objects)
   } catch (e) {
     profileError.value = errorText(e, 'adapters.httpApi.sharing.previewError')

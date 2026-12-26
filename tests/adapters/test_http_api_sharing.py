@@ -236,15 +236,17 @@ def test_the_preview_of_an_update():
     new["capabilities"]["energy"] = {"kind": "poll", "request": {"path": "/rpc/Switch.GetEnergy"}, "value": "total", "interval_s": 300}
     new["objects"] = {"power_0": profile()["objects"]["power_0"], "energy": {"capability": "energy", "name": "Energie", "data_type": "FLOAT"}}
     bindings = [
-        ("b1", "dp1", "Relais Kanal 1", {"capability": "switch", "params": {"relay": 0}}),
-        ("b2", "dp2", "Leistung", {"capability": "power", "params": {"relay": 0}}),
+        ("b1", "dp1", "Relais Kanal 1", "DEST", {"capability": "switch", "params": {"relay": 0}}),
+        ("b2", "dp2", "Leistung", "SOURCE", {"capability": "power", "params": {"relay": 0}}),
     ]
     preview = preview_profile(new, profile(), {"token": SECRET, "old": "x"}, [link("power_0")], bindings)
     assert (preview.name, preview.version, preview.previous_version, preview.author) == ("Shelly Pro 2", "2.0", "1.0", "Beispiel")
     assert {item.id: item.change for item in preview.capabilities} == {"power": "changed", "energy": "new", "switch": "removed"}
     power = next(item for item in preview.capabilities if item.id == "power")
     assert (power.method, power.path, power.query, power.interval_s) == ("GET", "/rpc/Switch.GetStatus", ["id"], 120)
-    assert [(item.binding_id, item.datapoint_name, item.capability) for item in preview.affected_bindings] == [("b1", "Relais Kanal 1", "switch")]
+    assert [(item.binding_id, item.datapoint_name, item.capability, item.reason) for item in preview.affected_bindings] == [
+        ("b1", "Relais Kanal 1", "switch", "The profile has no capability 'switch'")
+    ]
     assert statuses(preview.objects) == {"power_0": ("exists", False), "energy": ("new", False)}
     assert preview.missing_values == ["site"]
     assert preview.dropped_values == ["old"]
@@ -258,6 +260,32 @@ def test_an_unchanged_capability_and_a_first_import():
     assert preview.missing_values == ["token"]
     same = preview_profile(profile(), profile(), {"token": SECRET}, [link("power_0")], [])
     assert {item.id: item.change for item in same.capabilities} == {"power": "unchanged", "switch": "unchanged"}
+
+
+@pytest.mark.parametrize(
+    ("direction", "config", "reason"),
+    [
+        ("SOURCE", {"capability": "power", "params": {"relay": 0}}, None),
+        ("SOURCE", {"capability": "power", "params": {"relay": 7}}, "params.relay: not one of the options"),
+        ("DEST", {"capability": "power", "params": {}}, "'power' is a poll: direction SOURCE"),
+        ("SOURCE", {"capability": "power", "params": {"channel": 1}}, "unknown"),
+        ("SOURCE", {"params": {}}, "capability"),  # a stored config the binding model refuses
+    ],
+)
+def test_a_binding_is_affected_when_the_new_profile_would_refuse_it(direction, config, reason):
+    """Review #1620: the same check as on saving a binding, not only "does the capability still exist"."""
+    preview = preview_profile(profile(), profile(), {"token": SECRET}, [link("power_0")], [("b", "dp", "Leistung", direction, config)])
+    reasons = [item.reason for item in preview.affected_bindings]
+    if reason is None:
+        assert reasons == []
+    else:
+        assert len(reasons) == 1 and reason in reasons[0]
+
+
+def test_an_update_offers_new_objects_without_preselecting_them():
+    """Review #1620: an instance with a profile but without object links is updated, not imported first."""
+    update = preview_profile(profile(version="2.0"), profile(objects={}), {"token": SECRET}, [], [])
+    assert update.objects and not any(candidate.proposed for candidate in update.objects)
 
 
 def test_the_preview_refuses_an_invalid_profile():

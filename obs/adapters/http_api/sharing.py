@@ -11,8 +11,9 @@ module decides. The preview and the import therefore share exactly one plan.
   deleted comes back only with "restore missing objects", a renamed one keeps
   its name, a disabled binding stays disabled.
 * **An update** is an explicit import of a new version: new capabilities and
-  objects are offered, changed requests are listed, and a capability that
-  bindings still use needs a confirmation to go; those bindings stay and show
+  objects are offered (never preselected), changed requests are listed, and a
+  binding the new profile would refuse (capability, direction or parameters)
+  needs a confirmation; such bindings stay, a missing capability shows as
   "capability missing".
 """
 
@@ -23,7 +24,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
-from obs.adapters.http_api.adapter import HttpApiAdapterConfig
+from obs.adapters.http_api.adapter import HttpApiAdapterConfig, HttpApiBindingConfig, check_binding
 from obs.adapters.http_api.profile import Capability, HttpApiProfile, ProfileError, check_values, parse_profile
 from obs.adapters.http_api.render import secret_values, text_of
 
@@ -193,6 +194,21 @@ class AffectedBinding(BaseModel):
     datapoint_id: str
     datapoint_name: str | None = None
     capability: str
+    #: Why the binding no longer fits: capability gone, other direction or parameters it refuses.
+    reason: str
+
+
+#: (binding_id, datapoint_id, datapoint_name, direction, config) of a binding of the instance.
+BoundBinding = tuple[str, str, str | None, str, dict[str, Any]]
+
+
+def _misfit(config: dict[str, Any], direction: str, profile: HttpApiProfile) -> str | None:
+    """Why a stored binding would not be accepted with *profile*; ``None`` when it fits."""
+    try:
+        check_binding(HttpApiBindingConfig(**config), direction, profile)
+    except (ProfileError, ValidationError, TypeError) as exc:
+        return str(exc)
+    return None
 
 
 class ProfilePreview(BaseModel):
@@ -203,7 +219,7 @@ class ProfilePreview(BaseModel):
     previous_version: str | None = None
     capabilities: list[CapabilitySummary]
     objects: list[ObjectCandidate]
-    #: Bindings on a capability the new profile no longer has: the update needs a confirmation.
+    #: Bindings the new profile would no longer accept: the update needs a confirmation.
     affected_bindings: list[AffectedBinding]
     #: Required instance fields the new profile adds and that have no value yet.
     missing_values: list[str]
@@ -233,9 +249,9 @@ def preview_profile(
     current_raw: Any,
     values: dict[str, Any],
     links: list[ObjectLink],
-    bindings: list[tuple[str, str, str | None, dict[str, Any]]],
+    bindings: list[BoundBinding],
 ) -> ProfilePreview:
-    """What taking *new_raw* over would do. *bindings* holds (binding_id, datapoint_id, datapoint_name, config).
+    """What taking *new_raw* over would do, for the instance's *bindings*.
 
     Raises ``ProfileError``/``ValidationError`` for a profile that breaks a guardrail.
     """
@@ -250,10 +266,11 @@ def preview_profile(
         for cid, cap in new.capabilities.items()
     ]
     capabilities += [_summary(cid, cap, "removed") for cid, cap in old_caps.items() if cid not in new.capabilities]
+    # The same check a binding gets when it is saved: capability, direction and parameters (review #1620).
     affected = [
-        AffectedBinding(binding_id=binding_id, datapoint_id=dp_id, datapoint_name=dp_name, capability=str(config.get("capability")))
-        for binding_id, dp_id, dp_name, config in bindings
-        if config.get("capability") not in new.capabilities
+        AffectedBinding(binding_id=binding_id, datapoint_id=dp_id, datapoint_name=dp_name, capability=str(config.get("capability")), reason=reason)
+        for binding_id, dp_id, dp_name, direction, config in bindings
+        if (reason := _misfit(config, direction, new)) is not None
     ]
     missing = [name for name, field in new.instance_fields.items() if field.required and field.default is None and values.get(name) in (None, "")]
     return ProfilePreview(
@@ -263,7 +280,9 @@ def preview_profile(
         description=new.description,
         previous_version=current.version if current else None,
         capabilities=capabilities,
-        objects=plan_objects(new, links, [config for _binding, _dp, _name, config in bindings], first_import=not links),
+        # Only an instance without a profile gets the objects preselected: an update keeps them opt-in,
+        # also when no object was ever created from the current profile (review #1620).
+        objects=plan_objects(new, links, [config for *_rest, config in bindings], first_import=current is None),
         affected_bindings=affected,
         missing_values=missing,
         dropped_values=sorted(set(values) - set(new.instance_fields)),
