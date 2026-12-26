@@ -32,11 +32,11 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import date, tzinfo
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -169,7 +169,21 @@ def check_binding(config: HttpApiBindingConfig, direction: str, profile: HttpApi
     return capability, check_values(profile.binding_fields, config.params, "params")
 
 
-_INTEGER_TEXT = re.compile(r"^\s*[+-]?\d+\s*$")
+#: Larger integer texts are refused: int() of "1e999999999" would build a billion-digit number.
+MAX_INTEGER_TEXT_DIGITS = 308
+
+
+def _integer_of_text(value: str) -> int:
+    """An integer text exactly, also written as a decimal (``"9007199254740993.0"``) or with an exponent."""
+    try:
+        number = Decimal(value.strip())
+    except InvalidOperation:
+        raise ValueError(f"{value!r} is no number") from None
+    if not number.is_finite() or number.adjusted() >= MAX_INTEGER_TEXT_DIGITS:
+        raise ValueError(f"{value!r} is no integer in range")
+    if number != number.to_integral_value():
+        raise ValueError(f"{value!r} is no integer")
+    return int(number)
 
 
 def coerce(value: Any, data_type: str) -> Any:
@@ -197,8 +211,8 @@ def coerce(value: Any, data_type: str) -> Any:
         # An integer stays exact: through float, 9007199254740993 would become ...992.
         if isinstance(value, int):
             return value
-        if isinstance(value, str) and _INTEGER_TEXT.match(value):
-            return int(value)
+        if isinstance(value, str):
+            return _integer_of_text(value)
     number = float(value)
     if data_type == "FLOAT":
         return number
@@ -396,8 +410,13 @@ class HttpApiAdapter(AdapterBase):
         assert self._cfg is not None
         return render_request(self._cfg.base_url, self._cfg.parsed_profile, capability, self._context(params, **value))
 
-    async def _send(self, rendered: RenderedRequest) -> bytes:
-        """Send *rendered* to the pinned target and return the body of a 2xx answer."""
+    async def _send(self, rendered: RenderedRequest, *, repeatable: bool) -> bytes:
+        """Send *rendered* to the pinned target and return the body of a 2xx answer.
+
+        *repeatable*: the request only reads (a poll), so it may go to the next resolved address after
+        it might have arrived. A command never does, whatever its method: devices that switch on a GET
+        exist, and a lost answer must not trigger an increment or a pulse twice.
+        """
         assert self._cfg is not None
         try:
             pinned_urls, host_headers, extensions = await asyncio.to_thread(build_pinned_url_targets, rendered.url, preserve_userinfo=False)
@@ -411,11 +430,14 @@ class HttpApiAdapter(AdapterBase):
             for url in pinned_urls:
                 try:
                     return await self._exchange(client, rendered, url, headers, extensions)
+                except httpx.DecodingError as exc:
+                    # The answer arrived, but its encoding (e.g. a broken gzip) does not decode.
+                    detail = self._mask(f"{type(exc).__name__}: {exc}")
+                    raise FetchError("httpApiUndecodable", detail, {"error": detail}) from None
                 except httpx.TransportError as exc:
                     last_error = exc
-                    # The next resolved address may answer. Only a GET is sent again after the request
-                    # may have arrived: a device can carry out a POST whose answer then gets lost.
-                    if rendered.method != "GET" and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    # The next resolved address may answer: always when the request cannot have arrived.
+                    if not repeatable and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
                         break
         detail = self._mask(f"{type(last_error).__name__}: {last_error}")
         raise FetchError("httpApiUnreachable", detail, {"error": detail})
@@ -467,7 +489,7 @@ class HttpApiAdapter(AdapterBase):
 
     async def _send_shared(self, rendered: RenderedRequest, fingerprint: str) -> bytes:
         try:
-            body = await self._send(rendered)
+            body = await self._send(rendered, repeatable=True)
         finally:
             self._in_flight.pop(fingerprint, None)
         now = _now()
@@ -479,8 +501,16 @@ class HttpApiAdapter(AdapterBase):
         interval = float(max(group.capability.interval_s or MIN_POLL_INTERVAL_S, MIN_POLL_INTERVAL_S))
         try:
             rendered = self._render(group.capability, group.params)
+            # The value and series paths depend on the same values as the request: e.g. ${instance.channel}
+            # of an optional field left empty fails here once, not on every answer (review #1618).
+            # ${date.*} always renders, so today's date stands for every later one.
+            context = self._context(group.params)
+            for text in group.capability.value_paths():
+                if text:
+                    render_text(text, context)
         except ProfileError as exc:
             await self._set_error(group.capability_id, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
+            await self._publish_bindings(group, None, "bad")
             return
         next_fetch = _now()
         cached = await self._cache.load(group.key)
@@ -643,7 +673,7 @@ class HttpApiAdapter(AdapterBase):
             # Only DEST bindings are written; check_binding rejects any other capability than a command.
             capability, params = check_binding(config, "DEST", self._cfg.parsed_profile)
             rendered = self._render(capability, params, value=value)
-            await self._send(rendered)
+            await self._send(rendered, repeatable=False)
         except (ValidationError, ProfileError, TypeError) as exc:
             error = FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))})
         except FetchError as exc:
@@ -653,6 +683,9 @@ class HttpApiAdapter(AdapterBase):
             return
         logger.warning("HTTP_API %s: command of binding %s failed: %s", self._instance_name, binding.id, error.detail)
         await self._set_error(key, error)
+        # The WriteRouter must not take the value as sent: with send_on_change it would drop the next
+        # write of the same value, even after the device answers again.
+        raise error
 
     # ------------------------------------------------------------------
     # Validation hooks of the binding API
