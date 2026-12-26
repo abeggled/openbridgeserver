@@ -1566,6 +1566,20 @@ CREATE TABLE IF NOT EXISTS http_api_response_cache (
 );
 """
 
+# Which DataPoint an HTTP_API instance created for which object of its profile (#1617).
+# No foreign key to the DataPoint or the binding: the row outlives them, so an
+# object the user deleted is known as deleted and not created again.
+_MIGRATION_V60_HTTP_API_PROFILE_OBJECTS = """
+CREATE TABLE IF NOT EXISTS http_api_profile_objects (
+    instance_id  TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    object_id    TEXT NOT NULL,
+    datapoint_id TEXT NOT NULL,
+    binding_id   TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (instance_id, object_id)
+);
+"""
+
 
 async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tuple[tuple[str, str], ...]) -> None:
     from obs.adapters.knx.group_address import sql_is_internal_ga
@@ -1644,6 +1658,7 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (58, _migration_v58_cron_dialect),
     # HTTP_API adapter (#1615): the last answer per capability survives a restart.
     (59, _MIGRATION_V59_HTTP_API_RESPONSE_CACHE),
+    (60, _MIGRATION_V60_HTTP_API_PROFILE_OBJECTS),
 ]
 
 

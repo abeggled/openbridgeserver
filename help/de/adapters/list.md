@@ -517,6 +517,8 @@ Sicherheit*.
   - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` oder `STRING`.
   - `unit`: Einheit des Werts.
   - `current_slot`: statt `value` der aktuelle Eintrag einer Zeitreihe, siehe unten.
+- **`objects`**: Vorschläge für Objekte, siehe
+  [Profile teilen und aktualisieren](#adapters-http-api-sharing).
 
 **Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}`, in einem
 Befehl `${value}` (der geschriebene Wert) und in Wertpfaden und Query-Werten
@@ -599,6 +601,102 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
   vor dem ersten Eintrag eines Tages der Fall.
 - Der Status der Instanz nennt die betroffenen Fähigkeiten. Geheime Werte erscheinen weder
   dort noch im Log oder im Support-Paket.
+
+## HTTP-API: Profile teilen und aktualisieren {#adapters-http-api-sharing}
+
+Unter **Adapter** öffnet **Profil & Objekte** an einer HTTP-API-Instanz einen Dialog mit drei
+Aufgaben: Objekte aus dem Profil anlegen, das Profil exportieren und ein anderes Profil
+importieren.
+
+### Objekte im Profil
+
+Ein Profil kann unter `objects` fertige Objekte vorschlagen. Jedes nennt eine `capability`,
+einen `name` und auf Wunsch `data_type`, `unit`, `tags`, `params` (die Werte der
+`binding_fields`), `value_formula` und `value_map`. Beim Anlegen entsteht pro Objekt ein
+Datenpunkt mit einer Verknüpfung auf die Fähigkeit; die Richtung ergibt sich aus der
+Fähigkeit.
+
+```json
+{
+  "schema": 1,
+  "name": "Shelly Pro 2",
+  "version": "1.0",
+  "author": "Beispiel",
+  "description": "Zwei Relais mit Leistungsmessung, lokale RPC-API ohne Passwort",
+  "binding_fields": {
+    "relay": { "type": "integer", "options": [0, 1], "default": 0, "label": "Kanal" }
+  },
+  "capabilities": {
+    "power": {
+      "kind": "poll",
+      "label": "Leistung",
+      "request": { "path": "/rpc/Switch.GetStatus", "query": { "id": "${binding.relay}" } },
+      "value": "apower",
+      "interval_s": 60,
+      "data_type": "FLOAT",
+      "unit": "W"
+    },
+    "switch": {
+      "kind": "command",
+      "label": "Schalten",
+      "request": { "method": "POST", "path": "/rpc/Switch.Set", "body": { "id": "${binding.relay}", "on": "${value}" } }
+    }
+  },
+  "objects": {
+    "power_1": { "capability": "power", "name": "Leistung Kanal 1", "data_type": "FLOAT", "unit": "W", "params": { "relay": 0 }, "tags": ["energie"] },
+    "power_2": { "capability": "power", "name": "Leistung Kanal 2", "data_type": "FLOAT", "unit": "W", "params": { "relay": 1 }, "tags": ["energie"] },
+    "switch_1": { "capability": "switch", "name": "Relais Kanal 1", "data_type": "BOOLEAN", "params": { "relay": 0 } },
+    "switch_2": { "capability": "switch", "name": "Relais Kanal 2", "data_type": "BOOLEAN", "params": { "relay": 1 } }
+  }
+}
+```
+
+- Beim **ersten** Anlegen sind alle Objekte vorgeschlagen.
+- OBS merkt sich, welche Objekte schon angelegt wurden. Ein vorhandenes Objekt bleibt
+  unberührt, auch wenn du es umbenannt, verschoben oder seine Verknüpfung deaktiviert hast.
+  Als vorhanden gilt auch eine Verknüpfung, die du selbst auf dieselbe Fähigkeit mit denselben
+  Parametern angelegt hast.
+- Ein **gelöschtes** Objekt kommt nur zurück, wenn du *Gelöschte Objekte wiederherstellen*
+  wählst.
+- Wer an der Instanz die Rolle `operator` hat, darf Objekte anlegen, auch ohne Admin zu sein.
+
+### Profil exportieren
+
+**Profil exportieren** lädt `<name>-<version>.json` herunter. Die Datei enthält nur das
+Profil: keine Basis-URL, keine Werte der Instanzfelder und keine Zugangsdaten. Der Export
+bricht ab, wenn
+
+- ein geheimer Wert der Instanz im Profil steht, z. B. ein Token in der Beschreibung oder fest
+  in einem Pfad. Dann den Wert entfernen und über ein geheimes Instanzfeld einsetzen,
+- die Basis-URL der Instanz im Profil steht oder
+- das Profil keinen `author` hat.
+
+Die Meldung nennt die Stelle im Profil, nie den Wert.
+
+### Profil importieren und aktualisieren
+
+**Profil importieren** liest eine JSON-Datei und zeigt vor jeder Änderung eine Vorschau. Das
+dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorschau zeigt
+
+- Name, Version und Autor, bei einem Update die bisherige Version,
+- jede Fähigkeit mit Methode, Pfad, Query-Feldern und Intervall, markiert als *Neu*,
+  *Geändert*, *Unverändert* oder *Entfällt*,
+- Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben,
+- die Objekte des Profils und
+- Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
+  Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).
+
+Ein Profil wird beim Import genauso streng geprüft wie beim Speichern der Instanz: Ein Pfad
+mit Host, ein fest eingetragenes Zugangsdatum, ein Intervall unter 60 s, unbekannte Felder
+oder ein zu großes Profil werden abgelehnt.
+
+Beim **Update** einer Instanz bleiben Basis-URL und vorhandene Werte erhalten; Werte von
+Feldern, die das neue Profil nicht mehr kennt, werden verworfen. Neue Objekte werden nur
+angeboten, nicht automatisch angelegt, auch wenn aus dem bisherigen Profil noch kein Objekt
+entstanden ist. Verknüpfungen, die das neue Profil nicht mehr annimmt, bleiben bestehen, liefern
+aber nichts mehr. Das muss vor dem Übernehmen bestätigt werden; die Vorschau nennt bei jeder den
+Grund. Fehlt die Fähigkeit, ist die Verknüpfung am Objekt danach mit **Fähigkeit fehlt** markiert. Nach dem Übernehmen startet eine
+aktive Instanz neu.
 
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}
 

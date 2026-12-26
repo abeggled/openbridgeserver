@@ -14,6 +14,10 @@ is foreign content and holds no code and no secrets:
   ``auth`` must reference one, so a literal password cannot hide there, and a
   secret field has no default.
 
+* ``objects`` proposes ready DataPoints per capability (#1617): name, type,
+  unit, tags, a value formula or map, and fixed binding parameters. Whoever
+  does not need one deletes or disables it.
+
 Everything is validated with ``extra="forbid"`` when an instance is saved and
 again when the adapter loads it.
 """
@@ -37,6 +41,9 @@ MAX_POLL_INTERVAL_S = 7 * 86400
 MAX_PROFILE_BYTES = 256 * 1024
 MAX_BODY_BYTES = 16 * 1024
 MAX_TEMPLATE_LENGTH = 2048
+MAX_OBJECTS = 128
+#: DataPoint types an object may propose (``obs.models.types``).
+ObjectDataType = Literal["BOOLEAN", "INTEGER", "FLOAT", "STRING", "DATE", "TIME", "DATETIME", "UNKNOWN"]
 
 IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
 _IDENTIFIER = re.compile(IDENTIFIER_PATTERN)
@@ -371,6 +378,31 @@ class Capability(BaseModel):
         return any(ref.startswith("date.") for text in self.value_paths() for ref in placeholders(text))
 
 
+class ProfileObject(BaseModel):
+    """A DataPoint the profile proposes, bound to one of its capabilities (#1617)."""
+
+    model_config = _STRICT
+
+    capability: str
+    name: str = Field(min_length=1, max_length=255)
+    data_type: ObjectDataType = "UNKNOWN"
+    unit: str | None = Field(default=None, max_length=32)
+    tags: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=list, max_length=20)
+    value_formula: str | None = Field(default=None, max_length=500)
+    value_map: dict[Annotated[str, Field(max_length=100)], Annotated[str, Field(max_length=255)]] | None = Field(default=None, max_length=64)
+    #: Fixed values for the profile's ``binding_fields``, e.g. relay 1 and relay 2 as two objects.
+    params: dict[str, Scalar] = Field(default_factory=dict, max_length=16)
+
+    @field_validator("value_formula")
+    @classmethod
+    def _formula(cls, formula: str | None) -> str | None:
+        from obs.core.formula import validate_formula
+
+        if formula is not None and (error := validate_formula(formula)):
+            raise ProfileError(f"value_formula: {error}")
+        return formula
+
+
 class HttpApiProfile(BaseModel):
     model_config = _STRICT
 
@@ -383,6 +415,7 @@ class HttpApiProfile(BaseModel):
     auth: Auth = Field(default_factory=AuthNone)
     binding_fields: dict[str, BindingField] = Field(default_factory=dict, max_length=16)
     capabilities: dict[str, Capability] = Field(min_length=1, max_length=64)
+    objects: dict[str, ProfileObject] = Field(default_factory=dict, max_length=MAX_OBJECTS)
 
     @field_validator("version")
     @classmethod
@@ -391,7 +424,7 @@ class HttpApiProfile(BaseModel):
             raise ProfileError("version has 1 to 32 letters, digits, '.', '_' or '-'")
         return version
 
-    @field_validator("instance_fields", "binding_fields", "capabilities")
+    @field_validator("instance_fields", "binding_fields", "capabilities", "objects")
     @classmethod
     def _identifiers(cls, entries: dict[str, Any]) -> dict[str, Any]:
         for name in entries:
@@ -422,6 +455,10 @@ class HttpApiProfile(BaseModel):
         for key, text in self._auth_templates(credentials_only=True).items():
             if text is not None and not any(ref.removeprefix("instance.") in secrets for ref in placeholders(text) if ref.startswith("instance.")):
                 raise ProfileError(f"auth.{key} must reference a secret instance field: a profile holds no credentials")
+        for name, obj in self.objects.items():
+            if obj.capability not in self.capabilities:
+                raise ProfileError(f"objects.{name}: the profile has no capability {obj.capability!r}")
+            check_values(self.binding_fields, obj.params, f"objects.{name}.params")
         if isinstance(self.auth, AuthApiKey) and self.auth.location == "path":
             in_paths = {ref.removeprefix("instance.") for c in self.capabilities.values() for ref in placeholders(c.request.path)}
             if not in_paths & secrets:

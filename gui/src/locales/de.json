@@ -1667,6 +1667,52 @@
       "kindCommand": "Befehl",
       "instanceFields": "Instanzdaten",
       "secretHint": "Geheim: wird nur hier gespeichert, nie ins Profil übernommen und in Logs ausgeblendet.",
+      "sharing": {
+        "open": "Profil & Objekte",
+        "openTitle": "Objekte aus dem Profil anlegen, Profil exportieren oder ein anderes übernehmen",
+        "modalTitle": "Profil & Objekte – {name}",
+        "objectsTitle": "Objekte",
+        "objectsHint": "Das Profil schlägt Datenpunkte mit fertiger Verknüpfung vor. Vorhandene bleiben unberührt, auch wenn du sie umbenannt oder deaktiviert hast.",
+        "noObjects": "Das Profil schlägt keine Objekte vor.",
+        "restoreMissing": "Gelöschte Objekte wiederherstellen",
+        "createObjects": "{n} Objekte anlegen",
+        "created": "{n} Objekte angelegt.",
+        "profileTitle": "Profil teilen",
+        "exportHint": "Der Export enthält nur das Profil: keine Basis-URL, keine Zugangsdaten, keine Instanzwerte.",
+        "export": "Profil exportieren",
+        "import": "Profil importieren",
+        "capabilities": "Fähigkeiten",
+        "versionUpdate": "{from} → {to}",
+        "affectedHint": "{n} Verknüpfungen passen nicht mehr zum neuen Profil. Sie bleiben bestehen, liefern aber nichts mehr.",
+        "confirmRemoved": "Verstanden, Profil trotzdem übernehmen",
+        "missingValues": "Neue Instanzdaten",
+        "apply": "Profil übernehmen und {n} Objekte anlegen",
+        "loadError": "Objekte konnten nicht geladen werden",
+        "createError": "Objekte konnten nicht angelegt werden",
+        "exportError": "Export fehlgeschlagen",
+        "previewError": "Profil konnte nicht geprüft werden",
+        "applyError": "Profil konnte nicht übernommen werden",
+        "status": {
+          "new": "Neu",
+          "exists": "Vorhanden",
+          "deleted": "Gelöscht"
+        },
+        "change": {
+          "new": "Neu",
+          "changed": "Geändert",
+          "unchanged": "Unverändert",
+          "removed": "Entfällt"
+        },
+        "error": {
+          "secretInProfile": "Export abgebrochen: ein Geheimnis der Instanz steht im Profil ({where}). Entferne es und verwende ein geheimes Instanzfeld.",
+          "baseUrlInProfile": "Export abgebrochen: die Basis-URL der Instanz steht im Profil ({where}).",
+          "authorMissing": "Export abgebrochen: das Profil braucht einen Autor.",
+          "invalidProfile": "Export abgebrochen: die Instanz hat kein gültiges Profil.",
+          "capabilitiesInUse": "Verknüpfungen passen nicht mehr zum neuen Profil. Bestätige das zuerst."
+        },
+        "capabilityMissing": "Fähigkeit fehlt",
+        "capabilityMissingTitle": "Das Profil der Instanz hat die Fähigkeit „{capability}“ nicht mehr: die Verknüpfung liefert nichts."
+      },
       "profileDraftInvalid": "Das Profil im Formular ist kein gültiges JSON. Korrigiere oder leere es, bevor du speicherst."
     }
   },

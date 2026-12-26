@@ -487,6 +487,8 @@ Every target passes the same check as the API client: a device on the local netw
   - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` or `STRING`.
   - `unit`: unit of the value.
   - `current_slot`: instead of `value`, the current entry of a time series, see below.
+- **`objects`**: proposed objects, see
+  [Share and update profiles](#adapters-http-api-sharing).
 
 **Placeholders.** The only dynamic parts are `${instance.<field>}`, `${binding.<field>}`, in a
 command `${value}` (the written value), and in value paths and query values `${date.today}`
@@ -567,6 +569,97 @@ the *Transformation* tab work as with other adapters.
   first entry of a day.
 - The instance status names the affected capabilities. Secret values appear neither there nor
   in the log or the support package.
+
+## HTTP API: share and update profiles {#adapters-http-api-sharing}
+
+Under **Adapters**, **Profile & objects** on an HTTP API instance opens a dialog for three
+tasks: creating objects from the profile, exporting the profile and importing another one.
+
+### Objects in a profile
+
+A profile can propose ready objects under `objects`. Each names a `capability`, a `name` and
+optionally `data_type`, `unit`, `tags`, `params` (the values of the `binding_fields`),
+`value_formula` and `value_map`. Creating them makes one datapoint per object with a binding to
+the capability; the direction follows from the capability.
+
+```json
+{
+  "schema": 1,
+  "name": "Shelly Pro 2",
+  "version": "1.0",
+  "author": "Example",
+  "description": "Two relays with power metering, local RPC API without password",
+  "binding_fields": {
+    "relay": { "type": "integer", "options": [0, 1], "default": 0, "label": "Channel" }
+  },
+  "capabilities": {
+    "power": {
+      "kind": "poll",
+      "label": "Power",
+      "request": { "path": "/rpc/Switch.GetStatus", "query": { "id": "${binding.relay}" } },
+      "value": "apower",
+      "interval_s": 60,
+      "data_type": "FLOAT",
+      "unit": "W"
+    },
+    "switch": {
+      "kind": "command",
+      "label": "Switch",
+      "request": { "method": "POST", "path": "/rpc/Switch.Set", "body": { "id": "${binding.relay}", "on": "${value}" } }
+    }
+  },
+  "objects": {
+    "power_1": { "capability": "power", "name": "Power channel 1", "data_type": "FLOAT", "unit": "W", "params": { "relay": 0 }, "tags": ["energy"] },
+    "power_2": { "capability": "power", "name": "Power channel 2", "data_type": "FLOAT", "unit": "W", "params": { "relay": 1 }, "tags": ["energy"] },
+    "switch_1": { "capability": "switch", "name": "Relay channel 1", "data_type": "BOOLEAN", "params": { "relay": 0 } },
+    "switch_2": { "capability": "switch", "name": "Relay channel 2", "data_type": "BOOLEAN", "params": { "relay": 1 } }
+  }
+}
+```
+
+- On the **first** creation every object is proposed.
+- OBS remembers which objects it created. An existing object stays untouched, even if you
+  renamed or moved it or disabled its binding. A binding you made yourself on the same
+  capability with the same parameters counts as existing too.
+- A **deleted** object only comes back if you choose *Restore deleted objects*.
+- A user with the `operator` role on the instance may create objects without being an admin.
+
+### Export a profile
+
+**Export profile** downloads `<name>-<version>.json`. The file holds the profile only: no base
+URL, no values of the instance fields and no credentials. The export aborts if
+
+- a secret value of the instance is in the profile, e.g. a token in the description or written
+  into a path. Remove the value and put it in through a secret instance field,
+- the instance's base URL is in the profile, or
+- the profile has no `author`.
+
+The message names the place in the profile, never the value.
+
+### Import and update a profile
+
+**Import profile** reads a JSON file and shows a preview before anything changes. Only admins
+may do this, as the profile decides what the instance sends. The preview shows
+
+- name, version and author, and for an update the previous version,
+- every capability with method, path, query fields and interval, marked *New*, *Changed*,
+  *Unchanged* or *Removed*,
+- instance fields the new profile requires that have no value yet,
+- the profile's objects, and
+- bindings the new profile no longer accepts: their capability is removed or has another
+  direction, or a parameter is no longer allowed (e.g. a channel that drops out of the options).
+
+A profile is checked as strictly on import as when the instance is saved: a path with a host,
+a hard-coded credential, an interval below 60 s, unknown fields or an oversized profile are
+refused.
+
+An **update** keeps the instance's base URL and existing values; values of fields the new
+profile no longer has are dropped. New objects are offered, not created automatically, also when
+no object was created from the previous profile yet. Bindings the new profile no longer accepts
+stay but deliver nothing. This has to be confirmed before taking the profile over; the preview
+gives the reason for each. If the capability is gone, the binding is then marked **Capability
+missing** on its object. An active
+instance restarts after the profile is taken over.
 
 ## MESSAGE: Pushover options {#adapters-message-pushover}
 

@@ -283,6 +283,10 @@
               :title="$t('adapters.homeassistant.importTitle')" data-testid="btn-ha-import">
               {{ $t('adapters.importBtn') }}
             </button>
+            <button v-if="a.adapter_type === 'HTTP_API'" @click="openHttpApiSharing(a)" class="btn-secondary btn-sm"
+              :title="$t('adapters.httpApi.sharing.openTitle')" data-testid="btn-http-api-sharing">
+              {{ $t('adapters.httpApi.sharing.open') }}
+            </button>
             <button v-if="a.adapter_type === 'ANWESENHEITSSIMULATION'" @click="openAnwesenheitSelector(a)" class="btn-secondary btn-sm"
               :title="$t('adapters.manageObjectsTitle')">
               {{ $t('adapters.manageObjects') }}
@@ -367,6 +371,10 @@
 
     <Modal v-model="haImportOpen" :title="haImportInstance ? $t('adapters.homeassistant.modalTitleFull', { name: haImportInstance.name }) : $t('adapters.homeassistant.modalTitle')" max-width="2xl" resizable>
       <HomeAssistantImport v-if="haImportInstance" :key="haImportInstance.id" :instance="haImportInstance" />
+    </Modal>
+
+    <Modal v-model="httpApiSharingOpen" :title="httpApiSharingInstance ? $t('adapters.httpApi.sharing.modalTitle', { name: httpApiSharingInstance.name }) : ''" max-width="2xl" resizable>
+      <HttpApiProfileSharing v-if="httpApiSharingInstance" :key="httpApiSharingInstance.id" :instance="httpApiSharingInstance" :is-admin="auth.isAdmin" @changed="refreshInstances()" />
     </Modal>
 
     <Modal v-model="importOpen" :title="importInstance ? $t('adapters.iobroker.modalTitleFull', { name: importInstance.name }) : $t('adapters.iobroker.modalTitle')" max-width="2xl" resizable>
@@ -468,6 +476,7 @@ import ModbusTcpConfigForm  from '@/components/adapters/ModbusTcpConfigForm.vue'
 import HttpApiConfigForm    from '@/components/adapters/HttpApiConfigForm.vue'
 import ModbusUnitCheck      from '@/components/adapters/ModbusUnitCheck.vue'
 import HomeAssistantImport  from '@/components/adapters/HomeAssistantImport.vue'
+import HttpApiProfileSharing from '@/components/adapters/HttpApiProfileSharing.vue'
 import Modal         from '@/components/ui/Modal.vue'
 import { adapterDotClass as dotClass, adapterBadgeVariant as statusBadgeVariant, adapterStatusLabel as statusLabel, adapterStatusDetailText } from '@/utils/adapterStatus'
 
@@ -571,6 +580,15 @@ const haImportInstance = ref(null)
 function openHaImport(a) {
   haImportInstance.value = a
   haImportOpen.value = true
+}
+
+// HTTP_API: objects of the profile, export and import/update (#1617)
+const httpApiSharingOpen = ref(false)
+const httpApiSharingInstance = ref(null)
+
+function openHttpApiSharing(a) {
+  httpApiSharingInstance.value = a
+  httpApiSharingOpen.value = true
 }
 
 // ioBroker Import

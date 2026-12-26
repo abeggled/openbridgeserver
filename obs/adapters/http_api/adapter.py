@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
-from obs.adapters.base import AdapterBase
+from obs.adapters.base import AdapterBase, AdapterDelegationCapability
 from obs.adapters.http_api.cache import CachedResponse, ResponseCache
 from obs.adapters.http_api.profile import (
     IDENTIFIER_PATTERN,
@@ -267,6 +267,9 @@ class PollGroup:
 @register
 class HttpApiAdapter(AdapterBase):
     adapter_type = ADAPTER_TYPE
+    # Delegated users may create the objects of a profile and link bindings (#1617);
+    # changing the profile itself stays an admin's instance configuration.
+    delegation_capabilities = frozenset({AdapterDelegationCapability.CREATE_DATAPOINT, AdapterDelegationCapability.LINK_BINDING})
     config_schema: type[BaseModel] = HttpApiAdapterConfig
     binding_config_schema: type[BaseModel] = HttpApiBindingConfig
 
