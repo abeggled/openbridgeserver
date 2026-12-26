@@ -169,6 +169,47 @@ async def test_objects_are_created_once_and_a_deleted_one_only_comes_back_on_req
     assert dp.json()["name"] == "Leistung Kanal 1"
 
 
+async def test_restoring_an_object_whose_binding_alone_was_deleted_binds_the_same_datapoint(client, auth_headers):
+    """Review #1620: logic and Visu reference the DataPoint, so a restore must not make a second one."""
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    (power,) = await _bindings(client, auth_headers, instance_id)
+    deleted = await client.delete(f"/api/v1/datapoints/{power['datapoint_id']}/bindings/{power['id']}", headers=auth_headers)
+    assert deleted.status_code == 204, deleted.text
+
+    plan = (await client.post(f"{BASE}/{instance_id}/http-api/objects-preview", json={}, headers=auth_headers)).json()
+    candidate = next(item for item in plan["objects"] if item["object_id"] == "power_0")
+    assert (candidate["status"], candidate["datapoint_id"]) == ("deleted", power["datapoint_id"])
+
+    async def datapoint_count():
+        return (await client.get("/api/v1/datapoints/?page_size=1", headers=auth_headers)).json()["total"]
+
+    before = await datapoint_count()
+    restored = await _create_objects(client, auth_headers, instance_id, objects=[], restore_missing=True)
+    assert restored["created"] == 1 and restored["errors"] == []
+    assert await datapoint_count() == before
+    (again,) = await _bindings(client, auth_headers, instance_id)
+    assert again["datapoint_id"] == power["datapoint_id"]
+    assert again["config"] == power["config"] and again["value_formula"] == "x / 1"
+
+
+async def test_a_restore_onto_a_datapoint_the_binding_refuses_leaves_the_datapoint(client, auth_headers, monkeypatch):
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    (power,) = await _bindings(client, auth_headers, instance_id)
+    await client.delete(f"/api/v1/datapoints/{power['datapoint_id']}/bindings/{power['id']}", headers=auth_headers)
+
+    from obs.api.v1 import bindings as bindings_api
+
+    async def refuse(*_args, **_kw):
+        raise RuntimeError("refused")
+
+    monkeypatch.setattr(bindings_api, "create_binding", refuse)
+    restored = await _create_objects(client, auth_headers, instance_id, restore_missing=True)
+    assert restored["created"] == 0 and restored["errors"] == ["power_0: refused"]
+    assert (await client.get(f"/api/v1/datapoints/{power['datapoint_id']}", headers=auth_headers)).status_code == 200
+
+
 async def test_parallel_imports_create_every_object_once(client, auth_headers):
     instance_id = await _instance(client, auth_headers)
     results = await asyncio.gather(*(client.post(f"{BASE}/{instance_id}/http-api/objects", json={}, headers=auth_headers) for _ in range(3)))

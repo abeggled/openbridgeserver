@@ -516,7 +516,8 @@ entry whose **slot** holds the current time. For this, a `poll` capability has a
 ```
 
 - **`series`**: path to the list or object of entries. Up to four paths in a list are read one
-  after another, e.g. Tibber's `today` and `tomorrow`.
+  after another, e.g. Tibber's `today` and `tomorrow`. If one of them is missing from the answer,
+  the others count; it is an error only when none is there.
 - **`value`**: path within the entry. Empty means the entry itself.
 - **`slot`**, in one of three forms:
 
@@ -621,7 +622,9 @@ the capability; the direction follows from the capability.
 - OBS remembers which objects it created. An existing object stays untouched, even if you
   renamed or moved it or disabled its binding. A binding you made yourself on the same
   capability with the same parameters counts as existing too.
-- A **deleted** object only comes back if you choose *Restore deleted objects*.
+- A **deleted** object only comes back if you choose *Restore deleted objects*. If only its
+  binding was deleted, the existing DataPoint gets it back; logic and Visu that use it keep
+  working.
 - A user with the `operator` role on the instance may create objects without being an admin.
 
 ### Export a profile
@@ -644,10 +647,13 @@ may do this, as the profile decides what the instance sends. The preview shows
 - name, version and author, and for an update the previous version,
 - every capability with method, path, query fields and interval, marked *New*, *Changed*,
   *Unchanged* or *Removed*,
-- instance fields the new profile requires that have no value yet,
+- instance fields the new profile requires that have no value yet, or whose stored value it no
+  longer accepts (e.g. text in a field that is now a number),
 - the profile's objects, and
 - bindings the new profile no longer accepts: their capability is removed or has another
   direction, or a parameter is no longer allowed (e.g. a channel that drops out of the options).
+  Likewise bindings whose target moves because they leave a parameter to its default and the new
+  profile has another default.
 
 A profile is checked as strictly on import as when the instance is saved: a path with a host,
 a hard-coded credential, an interval below 60 s, unknown fields or an oversized profile are

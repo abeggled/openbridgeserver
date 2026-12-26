@@ -91,12 +91,20 @@ def _field(entry: Any, path: str) -> Any:
 
 
 def _parts(data: Any, paths: list[str]) -> list[Any]:
+    """The series at *paths* that the answer holds; an error only when it holds none of them.
+
+    A missing one is no error as long as another is there: at midnight ``days.${date.tomorrow}`` moves
+    on to a day the stored answer does not have yet, while ``days.${date.today}`` still holds the
+    current slot (review #1619).
+    """
     parts = []
     for path in paths:
         try:
             parts.append(extract_json_path(data, path))
         except (KeyError, IndexError, TypeError, ValueError):
-            raise SeriesError(f"No series at {path!r}") from None
+            continue
+    if not parts:
+        raise SeriesError(f"No series at {' or '.join(repr(path) for path in paths)}")
     return parts
 
 

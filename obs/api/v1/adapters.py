@@ -1470,6 +1470,9 @@ class _ImportSpec:
     config: dict[str, Any]
     #: More fields of the binding, e.g. value_formula and value_map of an HTTP_API object.
     binding: dict[str, Any] = dataclass_field(default_factory=dict)
+    #: An existing DataPoint that only gets the binding again (a restored HTTP_API object whose
+    #: binding alone was deleted): logic and Visu that reference it keep working.
+    existing_datapoint_id: str | None = None
 
 
 async def _create_imported_objects(
@@ -1500,6 +1503,21 @@ async def _create_imported_objects(
         for spec in specs:
             dp = None
             try:
+                if spec.existing_datapoint_id is not None:
+                    # Not created here, so a failing binding leaves it alone
+                    binding = await create_binding(
+                        uuid.UUID(spec.existing_datapoint_id),
+                        AdapterBindingCreate(
+                            adapter_instance_id=instance_id, direction=spec.direction, config=spec.config, enabled=True, **spec.binding
+                        ),
+                        principal,
+                        db,
+                    )
+                    created += 1
+                    # Binding a DataPoint again only happens for a restore, which records the new binding
+                    assert on_created is not None
+                    await on_created(spec, spec.existing_datapoint_id, str(binding.id))
+                    continue
                 dp = await registry.create(
                     DataPointCreate(
                         name=spec.name,
@@ -1990,14 +2008,20 @@ async def _ensure_http_api_profile_authority(db: Database, principal: Principal,
 
 async def _http_api_links(db: Database, instance_id: str) -> list[http_api_sharing.ObjectLink]:
     rows = await db.fetchall(
-        """SELECT o.object_id, o.datapoint_id, o.binding_id, b.id AS bound
-           FROM http_api_profile_objects o LEFT JOIN adapter_bindings b ON b.id = o.binding_id
+        """SELECT o.object_id, o.datapoint_id, o.binding_id, b.id AS bound, d.id AS dp
+           FROM http_api_profile_objects o
+           LEFT JOIN adapter_bindings b ON b.id = o.binding_id
+           LEFT JOIN datapoints d ON d.id = o.datapoint_id
            WHERE o.instance_id=?""",
         (instance_id,),
     )
     return [
         http_api_sharing.ObjectLink(
-            object_id=row["object_id"], datapoint_id=row["datapoint_id"], binding_id=row["binding_id"], binding_exists=row["bound"] is not None
+            object_id=row["object_id"],
+            datapoint_id=row["datapoint_id"],
+            binding_id=row["binding_id"],
+            binding_exists=row["bound"] is not None,
+            datapoint_exists=row["dp"] is not None,
         )
         for row in rows
     ]
@@ -2035,6 +2059,7 @@ async def _create_http_api_objects(
             item.direction,
             item.config,
             {"value_formula": item.value_formula, "value_map": item.value_map},
+            existing_datapoint_id=item.datapoint_id if item.status == "deleted" else None,
         )
         for item in candidates
     ]
