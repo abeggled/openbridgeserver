@@ -558,7 +558,9 @@ Zeiten dürfen ISO 8601 mit oder ohne Offset sein oder Epoch in Sekunden oder Mi
 Zeit ohne Offset gilt in der Zeitzone aus *Einstellungen*; nach einer Änderung dort die Instanz
 neu starten. Eine Dauer ist ISO 8601 (`PT15M`, `PT1H`, `P1D`) oder eine Zahl von Sekunden. Der
 Start gehört zum Slot, das Ende nicht. Beim letzten Schlüssel der Form `keys` beginnt kein Slot
-mehr.
+mehr. Bei mehreren Objekten (z. B. `["today", "tomorrow"]`) zählt jedes für sich: Sein letzter
+Schlüssel reicht nur dann bis zum ersten des nächsten Objekts, wenn die Lücke dazwischen höchstens
+so gross ist wie sein eigener letzter Schritt. Eine grössere Lücke bleibt eine Lücke.
 
 Zeigt `value` statt auf einen einzelnen Wert auf eine Liste oder ein Objekt, z. B.
 `result.watts`, wird die ganze Zeitreihe als JSON geliefert. Dafür eignet sich ein Objekt vom

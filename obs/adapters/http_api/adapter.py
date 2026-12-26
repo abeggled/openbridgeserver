@@ -509,6 +509,10 @@ class HttpApiAdapter(AdapterBase):
             except FetchError as exc:
                 failures += 1
                 logger.warning("HTTP_API %s: %s failed: %s", self._instance_name, group.capability_id, exc.detail)
+                if boundary is not None and boundary <= wake:
+                    # The fetch was due at a slot boundary too: the stored answer still knows the new slot.
+                    # Delivered first, so the failure below stays the status.
+                    await self._deliver(group, max(_now(), boundary))
                 await self._set_error(group.capability_id, exc)
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
                     delay = max(interval, exc.retry_after or 0.0)
