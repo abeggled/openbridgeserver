@@ -542,6 +542,10 @@ the *Transformation* tab work as with other adapters.
 ### Polling, cache and errors
 
 - Bindings on the same capability with the same parameters share **one** request.
+- When several capabilities send the same request at the same time, e.g. several values of a
+  device's status file, OBS sends it only **once** and reads every value from that answer.
+- An instance sends **one request after the other**, never several at once. Small devices on
+  the local network often refuse a second connection while the first is open.
 - The last answer of every capability is stored and **survives a restart**. After a start, OBS
   first delivers the stored value and asks again only when the interval has passed. A restart
   thus spends none of the API's quota.
