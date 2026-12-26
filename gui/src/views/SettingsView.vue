@@ -2947,6 +2947,8 @@ async function doKnxImport() {
     if (data.skipped_system > 0) msg += t('settings.importexport.knxImportResultSkippedSystem', { n: data.skipped_system })
     // Same for a GA that a binding already uses as its state GA (#1313).
     if (data.skipped_state > 0) msg += t('settings.importexport.knxImportResultSkippedState', { n: data.skipped_state })
+    // And for a DPT of the project that another binding of the object rules out.
+    if (data.kept_dpt > 0) msg += t('settings.importexport.knxImportResultKeptDpt', { n: data.kept_dpt })
     if (data.locations > 0) msg += t('settings.importexport.knxImportResultLocations', { n: data.locations })
     if (data.trades   > 0) msg += t('settings.importexport.knxImportResultTrades',    { n: data.trades })
     knxResult.value = { ok: true, text: msg, hierarchies: Array.isArray(data.hierarchies) ? data.hierarchies : [] }

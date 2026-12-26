@@ -455,6 +455,20 @@ describe('SettingsView KNX project import', () => {
     wrapper.unmount()
   })
 
+  it('names the bindings that keep their DPT because of another binding', async () => {
+    knxprojApi.import.mockResolvedValueOnce({
+      data: { imported: 3, created: 0, updated: 3, skipped_system: 0, skipped_state: 0, kept_dpt: 1, locations: 0, trades: 0, hierarchies: [] },
+    })
+    const wrapper = await mountSettingsView()
+    await openImportExportTab(wrapper)
+    await selectKnxProjectFile(wrapper)
+    await findKnxImportButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('1 mit bisherigem DPT (eine andere Verknüpfung des Objekts lässt den neuen Datentyp nicht zu)')
+    wrapper.unmount()
+  })
+
   it.each([false, true])('takes over names of existing objects only when asked to (%s)', async (checked) => {
     adapterApi.listInstances.mockResolvedValueOnce({
       data: [{ id: 'knx-1', name: 'KNX Main', adapter_type: 'KNX' }],

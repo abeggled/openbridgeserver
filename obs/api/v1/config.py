@@ -1052,7 +1052,8 @@ async def import_config(
             result.errors.append(f"AdapterInstance {ai.id}: {exc}")
 
     # --- Bindings ---
-    restored_instances = {ai.id for ai in instances_to_upsert}
+    # (instance, group address) of every KNX binding written → whether its address or DPT changed (#1313)
+    restored_gas: dict[tuple[str | None, str], bool] = {}
     for b_data in body.bindings:
         try:
             b_id = b_data.id
@@ -1062,7 +1063,6 @@ async def import_config(
             )
             effective_adapter_type = existing_binding["adapter_type"] if existing_binding is not None else b_data.adapter_type
             effective_instance_id = existing_binding["adapter_instance_id"] if existing_binding is not None else b_data.adapter_instance_id
-            restored_instances.add(effective_instance_id)
             formula = (b_data.value_formula or "").strip() or None
             if formula:
                 err = validate_formula(formula)
@@ -1165,6 +1165,11 @@ async def import_config(
                         ),
                     )
                     result.bindings_created += 1
+            if effective_adapter_type.upper() == "KNX":
+                before = _json_config(existing_binding["config"]) if existing_binding else {}
+                changed = any(before.get(key) != stored_config.get(key) for key in ("group_address", "dpt_id"))
+                ga_key = (effective_instance_id, normalize_ga(stored_config["group_address"]))
+                restored_gas[ga_key] = restored_gas.get(ga_key, False) or changed
         except Exception as exc:
             logger.exception(f"Binding {b_data.id} failed")
             result.errors.append(f"Binding {b_data.id}: {exc}")
@@ -1242,19 +1247,27 @@ async def import_config(
             result.errors.append(f"KNX GA merge note {conflict.address}: {exc}")
 
     # --- DPTs of the last .knxproj import (#1313) ---
-    # They belong to the bindings: an instance whose bindings the document brings back must not
-    # keep the state of a later project import. Older exports have none, which means unknown.
-    for instance_id in restored_instances:
-        await db.execute_and_commit("DELETE FROM knx_imported_dpts WHERE adapter_instance_id=?", (instance_id,))
+    # They belong to the bindings: one the document brings back must not be compared with a
+    # later project import. So the document's DPT replaces the stored one for the addresses of
+    # those bindings; without one (older or partial documents) it is unknown if the binding
+    # changed. Addresses whose bindings the document leaves alone keep theirs.
+    imported_dpts: dict[tuple[str | None, str], str] = {}
     for imported in body.knx_imported_dpts:
         try:
+            imported_dpts[(imported.adapter_instance_id, normalize_ga(imported.address))] = imported.dpt
+        except ValueError as exc:
+            result.errors.append(f"KNX imported DPT {imported.address}: {exc}")
+    for ga_key, changed in restored_gas.items():
+        if changed or ga_key in imported_dpts:
+            await db.execute_and_commit("DELETE FROM knx_imported_dpts WHERE adapter_instance_id=? AND address=?", ga_key)
+    for (instance_id, address), dpt in imported_dpts.items():
+        try:
             await db.execute_and_commit(
-                "INSERT OR REPLACE INTO knx_imported_dpts (adapter_instance_id, address, dpt) VALUES (?, ?, ?)",
-                (imported.adapter_instance_id, normalize_ga(imported.address), imported.dpt),
+                "INSERT OR IGNORE INTO knx_imported_dpts (adapter_instance_id, address, dpt) VALUES (?, ?, ?)", (instance_id, address, dpt)
             )
         except Exception as exc:
-            logger.exception(f"KNX imported DPT {imported.address} failed")
-            result.errors.append(f"KNX imported DPT {imported.address}: {exc}")
+            logger.exception(f"KNX imported DPT {address} failed")
+            result.errors.append(f"KNX imported DPT {address}: {exc}")
 
     # --- Logic Graphs ---
     imported_graph_ids: list[str] = []

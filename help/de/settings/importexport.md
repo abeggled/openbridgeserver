@@ -67,7 +67,8 @@ Lesen/Schreiben, nur Lesen (von Adapter) oder nur Schreiben (auf Adapter).
 Ein erneuter Import behält, was du an bestehenden Objekten und Verknüpfungen eingestellt hast:
 Name, Richtung, Rückmelde-GA, Leseeinstellungen und Umrechnungen. Die gewählte Richtung gilt nur
 für neu angelegte Objekte. Der DPT folgt dem Projekt, auch wenn du ihn von Hand geändert hast; Datentyp und Einheit ändern sich nur, wenn
-sich dabei der DPT der Verknüpfung ändert, zu der sie gehören, und alle anderen Verknüpfungen des Objekts den neuen Datentyp zulassen. Nennt das Projekt keinen DPT, bleibt der bestehende.
+sich dabei der DPT der Verknüpfung ändert, zu der sie gehören. Lässt eine andere Verknüpfung des Objekts den neuen Datentyp nicht zu (z. B. ein Modbus-Textregister), bleiben
+DPT, Datentyp und Einheit unverändert; das Ergebnis nennt die Anzahl. Nennt das Projekt keinen DPT, bleibt der bestehende.
 Mit „Namen bestehender Objekte aus dem Projekt übernehmen" (standardmäßig aus) ersetzt der Import
 auch die Namen. Für eine Gruppenadresse, die eine Verknüpfung dieser Adapter-Instanz bereits als
 Rückmelde-GA nutzt, wird kein eigenes Objekt angelegt. Das gilt auch, wenn diese Verknüpfung

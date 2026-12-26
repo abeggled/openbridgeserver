@@ -68,6 +68,42 @@ async def test_type_follows_the_binding_it_came_from(db, current, bindings, chan
     assert all(update[3] in changed for update in updates)
 
 
+DPTS = {"DPT1.001": BOOLEAN, "DPT5.010": ("INTEGER", None), "DPT9.001": CELSIUS}
+
+
+@pytest.mark.parametrize(
+    ("current", "bindings", "changed", "expected"),
+    [
+        pytest.param(BOOLEAN, [("DEST", 1, "DPT1.001"), ("SOURCE", 1, "DPT1.001")], ("DPT5.010", "DPT9.001"), CELSIUS, id="reading-wins"),
+        pytest.param(BOOLEAN, [("DEST", 1, "DPT1.001"), ("BOTH", 1, "DPT1.001")], ("DPT5.010", "DPT9.001"), CELSIUS, id="both-directions-read"),
+        pytest.param(BOOLEAN, [("DEST", 1, "DPT1.001"), ("SOURCE", 0, "DPT1.001")], ("DPT5.010", "DPT9.001"), DPTS["DPT5.010"], id="disabled"),
+        pytest.param(BOOLEAN, [("DEST", 1, "DPT1.001"), ("SOURCE", 1, "DPT1.001")], (None, "DPT9.001"), CELSIUS, id="only-reading-changed"),
+        pytest.param(BOOLEAN, [("DEST", 1, "DPT1.001"), ("SOURCE", 1, "DPT1.001")], ("DPT9.001", None), None, id="only-writing-changed"),
+        pytest.param(("FLOAT", "%"), [("DEST", 1, "DPT5.001"), ("SOURCE", 1, "DPT9.001")], ("DPT1.001", "DPT5.010"), DPTS["DPT5.010"], id="unit"),
+        pytest.param(CELSIUS, [("DEST", 1, "DPT9.001"), ("SOURCE", 1, "DPT1.001")], ("DPT5.010", "DPT1.001"), DPTS["DPT5.010"], id="type-first"),
+        pytest.param(("UNKNOWN", None), [("DEST", 1, None), ("SOURCE", 1, None)], ("DPT5.010", "DPT9.001"), CELSIUS, id="untyped"),
+    ],
+)
+async def test_type_follows_the_reading_binding_among_equally_fitting_ones(db, current, bindings, changed, expected):
+    """The values a reading binding receives must fit the DataPoint, or OBS drops them."""
+    await db.execute_and_commit(
+        "INSERT INTO datapoints (id, name, data_type, unit, tags, mqtt_topic, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("dp", "dp", *current, "[]", "dp/dp/value", NOW, NOW),
+    )
+    for index, (direction, enabled, dpt) in enumerate(bindings):
+        config = {"group_address": f"1/1/{index}", **({"dpt_id": dpt} if dpt else {})}
+        await db.execute_and_commit(
+            """INSERT INTO adapter_bindings
+               (id, datapoint_id, adapter_type, adapter_instance_id, direction, config, enabled, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (str(index), "dp", "KNX", "knx", direction, json.dumps(config), enabled, NOW, NOW),
+        )
+
+    updates = await _type_updates(db, "knx", {str(index): dpt for index, dpt in enumerate(changed) if dpt})
+
+    assert [update[:2] for update in updates] == ([expected] if expected else [])
+
+
 @pytest.mark.parametrize(
     ("project", "previous", "stored", "expected"),
     [
@@ -116,7 +152,7 @@ async def test_two_bindings_on_one_address(db, monkeypatch, project, previous, s
         await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', '1/1/1', ?)", (previous,))
     result = await _bulk_import_datapoints([record], "knx", "SOURCE", db, NOW)
 
-    assert result == (0, 1, 0, 0)
+    assert result == (0, 1, 0, 0, 0)
     rows = await db.fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings ORDER BY id")
     assert tuple(row["dpt"] for row in rows) == expected
     remembered = await db.fetchall("SELECT adapter_instance_id, dpt FROM knx_imported_dpts ORDER BY adapter_instance_id")
@@ -175,14 +211,17 @@ async def test_empty_dpt_is_not_the_default(db, monkeypatch, empty):
 
 
 @pytest.mark.parametrize(
-    ("current", "stored", "project"),
+    ("current", "stored", "project", "kept"),
     [
-        pytest.param("STRING", "DPT16.001", "DPT5.001", id="changed"),
-        pytest.param("UNKNOWN", "DPT5.001", "DPT5.001", id="filled-in"),
+        pytest.param("STRING", "DPT16.001", "DPT5.001", 1, id="changed"),
+        pytest.param("UNKNOWN", "DPT5.001", "DPT5.001", 0, id="filled-in"),
     ],
 )
-async def test_type_stays_if_another_binding_cannot_take_the_new_one(db, monkeypatch, caplog, current, stored, project):
-    """The DataPoint PATCH rejects the same change with 422: a Modbus text register needs a STRING object."""
+async def test_type_and_dpt_stay_if_another_binding_cannot_take_the_new_one(db, monkeypatch, caplog, current, stored, project, kept):
+    """The DataPoint PATCH rejects the same change with 422: a Modbus text register needs a STRING object.
+
+    With the new DPT the KNX binding could no longer encode the texts.
+    """
     import obs.adapters.modbus_tcp.adapter  # noqa: F401 — registers the adapter
 
     await _one_binding(db, monkeypatch, data_type=current, unit=None, dpt=stored)
@@ -194,10 +233,14 @@ async def test_type_stays_if_another_binding_cannot_take_the_new_one(db, monkeyp
         (json.dumps(text), NOW, NOW),
     )
 
-    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt=project)], "knx", "SOURCE", db, NOW)
+    records = [SimpleNamespace(address="1/1/1", name="GA", dpt=project)]
+    for _ in range(2):
+        assert await _bulk_import_datapoints(records, "knx", "SOURCE", db, NOW) == (0, 1, 0, 0, kept)
 
-    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": project}, ("By hand", current, None))
-    assert "Datentyp des DataPoints dp bleibt" in caplog.text
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": stored}, ("By hand", current, None))
+    assert "Datentyp und DPT des DataPoints dp bleiben" in caplog.text
+    # Not taken over, so not remembered either: the next import still sees the change
+    assert len(await db.fetchall("SELECT dpt FROM knx_imported_dpts")) == 1 - kept
 
 
 async def test_project_without_dpt_keeps_the_remembered_one(db, monkeypatch):
