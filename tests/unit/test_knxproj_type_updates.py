@@ -37,7 +37,7 @@ async def db():
         pytest.param(("UNKNOWN", ""), {"a": ("knx", None)}, "a", BOOLEAN, id="single-without-dpt"),
         pytest.param(CELSIUS, {"a": ("knx", "DPT9.001"), "b": ("knx", "DPT5.001")}, "a", BOOLEAN, id="origin-changed"),
         pytest.param(CELSIUS, {"a": ("knx", "DPT9.001"), "b": ("knx", "DPT5.001")}, "b", None, id="other-changed"),
-        pytest.param(CELSIUS, {"a": ("knx", "DPT9.001"), "b": ("knx", "DPT9.001")}, "b", None, id="twin-unchanged"),
+        pytest.param(CELSIUS, {"a": ("knx", "DPT9.001"), "b": ("knx", "DPT9.001")}, "b", BOOLEAN, id="twin-no-longer-fits"),
         pytest.param(("FLOAT", "K"), {"a": ("knx", "DPT9.001"), "b": ("knx", "DPT9.001")}, "ab", BOOLEAN, id="all-changed-unit-by-hand"),
         pytest.param(("FLOAT", "K"), {"a": ("knx", "DPT9.001"), "b": ("knx", "DPT5.010")}, "a", BOOLEAN, id="fits-by-type-alone"),
         pytest.param(CELSIUS, {"a": ("knx", "DPT5.010"), "b": ("mqtt", None)}, "a", None, id="type-from-mqtt"),
@@ -412,8 +412,7 @@ async def test_type_and_dpt_stay_if_another_binding_cannot_take_the_new_one(db, 
     ("direction", "stored", "project", "kept"),
     [
         pytest.param("DEST", "DPT16.001", "DPT5.001", 1, id="write-only"),
-        pytest.param("BOTH", "DPT16.001", "DPT5.001", 1, id="both"),
-        pytest.param("SOURCE", "DPT16.001", "DPT5.001", 0, id="read-only-has-to-decode-the-new-one"),
+        pytest.param("DEST", "DPT1.001", "DPT5.001", 1, id="switch"),
         pytest.param("DEST", "DPT5.010", "DPT5.001", 0, id="no-texts-before-either"),
         pytest.param("DEST", "DPT16.001", "DPT16.000", 0, id="still-text"),
     ],
@@ -430,6 +429,62 @@ async def test_writing_binding_of_a_text_fed_by_another_one_keeps_its_dpt(db, mo
 
     assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": stored if kept else project}, ("By hand", "STRING", None))
     assert len(await db.fetchall("SELECT dpt FROM knx_imported_dpts")) == 1 - kept
+
+
+@pytest.mark.parametrize("direction", ["SOURCE", "BOTH"])
+@pytest.mark.parametrize(
+    ("current", "stored", "project", "expected"),
+    [
+        pytest.param(("STRING", None), "DPT16.001", "DPT5.001", PERCENT, id="values-no-longer-fit"),
+        pytest.param(PERCENT, "DPT5.001", "DPT5.010", PERCENT, id="float-takes-ints"),
+    ],
+)
+async def test_reading_binding_follows_the_project_beside_an_unchanged_one(db, monkeypatch, direction, current, stored, project, expected):
+    """With the old DPT it would decode the telegrams wrongly, with the old type OBS would drop them."""
+    await _one_binding(db, monkeypatch, data_type=current[0], unit=current[1], dpt=stored)
+    await db.execute_and_commit("UPDATE adapter_bindings SET direction=?", (direction,))
+    await _add_binding(db, "r", datapoint="dp", address="1/1/2", dpt=stored, direction="SOURCE")
+
+    result = await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt=project)], "knx", "SOURCE", db, NOW)
+
+    assert result == (0, 1, 0, 0, 0)
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": project}, ("By hand", *expected))
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["filled-in", "changed"])
+@pytest.mark.parametrize(
+    ("write_only", "reader", "expected"),
+    [
+        pytest.param("DPT1.001", {"dpt": "DPT5.001"}, PERCENT, id="reader-decides"),
+        pytest.param("DPT5.001", {"dpt": "DPT5.010"}, PERCENT, id="float-takes-ints"),
+        pytest.param("DPT1.001", {"dpt": "DPT99.999"}, ("UNKNOWN", None), id="reader-with-unknown-dpt"),
+        pytest.param("DPT1.001", {"dpt": None, "instance": "mqtt"}, ("UNKNOWN", None), id="reader-of-another-adapter"),
+        pytest.param("DPT16.001", {"dpt": "DPT1.001", "value_map": RUN}, ("STRING", None), id="reader-map-fits"),
+        pytest.param("DPT1.001", {"dpt": "DPT1.001", "value_map": RUN}, ("UNKNOWN", None), id="reader-map-does-not-fit"),
+        pytest.param("DPT5.001", {"dpt": "DPT5.010", "formula": "x / 2"}, PERCENT, id="reader-formula-fits"),
+        pytest.param("DPT5.010", {"dpt": "DPT5.010", "formula": "x // 2"}, ("UNKNOWN", None), id="reader-formula-may-give-a-float"),
+    ],
+)
+async def test_missing_type_has_to_fit_every_reading_binding(db, monkeypatch, stored, write_only, reader, expected):
+    await _one_binding(db, monkeypatch, data_type="UNKNOWN", unit=None, dpt=write_only if stored else "DPT7.001")
+    await _add_binding(db, "r", datapoint="dp", address="1/1/2", direction="SOURCE", **reader)
+
+    records = [SimpleNamespace(address="1/1/1", name="GA", dpt=write_only)]
+    if reader["dpt"]:
+        records.append(SimpleNamespace(address="1/1/2", name="GA", dpt=reader["dpt"]))
+    await _bulk_import_datapoints(records, "knx", "SOURCE", db, NOW)
+
+    assert (await _stored(db))[1] == ("By hand", *expected)
+
+
+async def test_missing_type_comes_from_a_reading_binding_beside_another_adapter(db, monkeypatch):
+    await _one_binding(db, monkeypatch, data_type="UNKNOWN", unit=None, dpt="DPT5.001")
+    await db.execute_and_commit("UPDATE adapter_bindings SET direction='SOURCE'")
+    await _add_binding(db, "r", datapoint="dp", instance="mqtt", dpt=None, direction="SOURCE")
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT5.001")], "knx", "SOURCE", db, NOW)
+
+    assert (await _stored(db))[1] == ("By hand", *PERCENT)
 
 
 async def test_project_without_dpt_keeps_the_remembered_one(db, monkeypatch):

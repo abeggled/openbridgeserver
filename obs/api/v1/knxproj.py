@@ -266,6 +266,43 @@ def _conversion_keeps_type(binding: Any, current: str, dpt: str | None) -> bool:
     return (new == "INTEGER" and current in ("FLOAT", "UNKNOWN")) or not _formula_fits(formula, dpt, new)
 
 
+def _holds(data_type: str, value_type: str) -> bool:
+    """Whether a DataPoint of ``data_type`` takes the values of ``value_type``: FLOAT takes ints too."""
+    return data_type == value_type or (data_type, value_type) == ("FLOAT", "INTEGER")
+
+
+async def _fits_all_readers(db: Database, dp_id: str, data_type: str, binding_id: str, changed: dict[str, str]) -> bool:
+    """Whether a DataPoint without a known type may take ``data_type`` from the binding ``binding_id``.
+
+    UNKNOWN takes any value. A type that does not fit what another enabled reading binding
+    delivers would make OBS drop values, so it stays UNKNOWN then. The values of another
+    adapter or an unknown DPT say nothing: beside them only a reading binding sets the type.
+    """
+    rows = await db.fetchall(
+        """SELECT id, direction, value_map, value_formula, UPPER(adapter_type)='KNX' AS is_knx,
+                  CASE WHEN json_type(config, '$.dpt_id') IS NULL THEN ? ELSE json_extract(config, '$.dpt_id') END AS dpt_id
+           FROM adapter_bindings WHERE datapoint_id=? AND enabled AND direction IN ('SOURCE', 'BOTH')""",
+        (_default_dpt(), dp_id),
+    )
+    reads_itself = any(row["id"] == binding_id for row in rows)
+    for row in rows:
+        dpt = changed.get(row["id"], row["dpt_id"])
+        value_map, value_type = _value_map(row["value_map"]), _type_of_dpt(dpt)[0]
+        if row["id"] == binding_id:
+            continue  # _conversion_keeps_type() has checked it
+        if not row["is_knx"] or value_type == "UNKNOWN":
+            fits = reads_itself
+        elif value_map:
+            fits = _map_fits(value_map, row["direction"], data_type)
+        elif row["value_formula"]:
+            fits = data_type != "INTEGER" and _formula_fits(row["value_formula"], dpt, data_type)
+        else:
+            fits = _holds(data_type, value_type)
+        if not fits:
+            return False
+    return True
+
+
 async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[str, str]) -> list[tuple[str, str | None, str, str]]:
     """(data type, unit, DataPoint id, binding id) for DataPoints whose bindings get another DPT (binding id → DPT).
 
@@ -278,7 +315,8 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
     3. a write-only or disabled KNX binding whose stored DPT fits the type.
     4. any other one.
 
-    Among equals one that fits the unit too wins, then an unchanged one, so the type stays.
+    Among equals one that fits the unit too wins. Then a changed reading one wins if its new
+    values no longer fit the type, then an unchanged one, so the type stays.
     It also stays if the values of the binding's map or formula fit it, but not the new one. A DataPoint
     without a known type takes the new one, if possible of a reading binding (#1313).
     """
@@ -312,7 +350,14 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
                 order = 2
             else:
                 order = int(same_type)
-            rank = (order, reads, converted or (same_type and unit == (row["unit"] or None)), not is_changed)
+            outgrown = (
+                order == 3
+                and is_changed
+                and not converted
+                and not _holds(row["data_type"], _type_of_dpt(changed[row["id"]])[0])
+                and not _conversion_keeps_type(row, row["data_type"], changed[row["id"]])
+            )
+            rank = (order, reads, converted or (same_type and unit == (row["unit"] or None)), outgrown, not is_changed)
         if row["datapoint_id"] not in origins or rank > origins[row["datapoint_id"]][0]:
             origins[row["datapoint_id"]] = (rank, row, converted)
     updates = []
@@ -623,13 +668,15 @@ async def _import_into_instance(
         dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if c.address not in overtaken}
 
         # Verträgt ein anderes Binding den neuen Datentyp nicht, bleibt der bisherige. Der DPT
-        # bleibt nur, wenn dieses Binding mit dem neuen die Texte nicht mehr übertragen könnte.
+        # bleibt nur bei einem rein schreibenden Binding, das mit dem neuen die Texte nicht mehr
+        # übertragen könnte. Ein lesendes folgt dem Projekt: Mit dem alten DPT würde es die
+        # Telegramme falsch dekodieren.
         rejected = await _rejected_types(db, {(c.dp_id, _type_of_dpt(c.dpt)[0]) for c in dpt_changes.values()} | {(t[3], t[0]) for t in type_fills})
         type_fills = [t for t in type_fills if (t[3], t[0]) not in rejected]
         kept = {
             binding_id: c
             for binding_id, c in dpt_changes.items()
-            if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and _loses_texts(c.replaced, c.dpt)
+            if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and stored[binding_id]["direction"] == "DEST" and _loses_texts(c.replaced, c.dpt)
         }
         dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
 
@@ -640,14 +687,18 @@ async def _import_into_instance(
 
         type_updates = [t for t in type_updates if (t[2], t[0]) not in rejected]
 
+        # Ein fehlender Datentyp muss zu allen aktiven lesenden Bindings passen
+        new_dpts = {binding_id: c.dpt for binding_id, c in dpt_changes.items()}
+        type_fills = [t for t in type_fills if await _fits_all_readers(db, t[3], t[0], t[4], new_dpts)]
+        type_updates = [t for t in type_updates if stored[t[3]]["data_type"] != "UNKNOWN" or await _fits_all_readers(db, t[2], t[0], t[3], new_dpts)]
+
         # Bleibt der DataPoint aus einem anderen Grund Text, etwa weil ein anderes Binding ihn
-        # liefert, behält ein schreibendes Binding seinen DPT ebenso. Ein nur lesendes folgt dem
-        # Projekt: Mit dem alten DPT würde es die Telegramme falsch dekodieren.
+        # liefert, behält ein rein schreibendes Binding seinen DPT ebenso.
         new_types = {t[2]: t[0] for t in type_updates}
         for binding_id, c in dpt_changes.items():
             binding = stored[binding_id]
             stays_text = new_types.get(c.dp_id, binding["data_type"]) == "STRING"
-            if stays_text and binding["direction"] != "SOURCE" and _loses_texts(c.replaced, c.dpt):
+            if stays_text and binding["direction"] == "DEST" and _loses_texts(c.replaced, c.dpt):
                 kept[binding_id] = c
         dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
         for binding_id, c in kept.items():
