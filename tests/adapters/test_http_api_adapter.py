@@ -24,7 +24,7 @@ from obs.adapters.http_api.adapter import (
     secret_value_fields,
 )
 from obs.adapters.http_api.cache import CachedResponse, ResponseCache
-from obs.adapters.http_api.profile import ProfileError, parse_profile
+from obs.adapters.http_api.profile import MAX_POLL_INTERVAL_S, ProfileError, parse_profile
 from obs.core.event_bus import ORIGIN_HTTP_API_CAPABILITY, AdapterStatusEvent, DataValueEvent
 from tests.adapters.conftest import make_binding
 
@@ -282,6 +282,23 @@ async def test_backoff_never_exceeds_the_interval(mock_bus, server, sleeps):
     assert delays == [60.0, 120.0, 120.0, 120.0, 120.0, 120.0]
 
 
+async def test_the_backoff_exponent_is_capped_before_the_power(mock_bus, server, sleeps, monkeypatch):
+    """2 ** 1024 overflows a float: after 1024 failures in a row the loop must not die (review #1618)."""
+    server(httpx.Response(503))
+    monkeypatch.setattr(http_api, "BACKOFF_MAX_EXPONENT", 2)
+    delays = sleeps(5)
+    cfg = config()
+    cfg["profile"]["capabilities"]["price"]["interval_s"] = 3600
+    adapter = await started(mock_bus, cfg)
+    with pytest.raises(Stop):
+        await adapter._poll_loop(group_of(adapter))
+    assert delays == [60.0, 120.0, 240.0, 240.0, 240.0]
+
+
+def test_the_capped_backoff_still_reaches_the_longest_interval():
+    assert http_api.BACKOFF_BASE_S * 2**http_api.BACKOFF_MAX_EXPONENT >= MAX_POLL_INTERVAL_S
+
+
 async def test_a_rate_limit_waits_for_retry_after_and_at_least_the_interval(mock_bus, server, sleeps):
     server(httpx.Response(429, headers={"retry-after": "7200"}), httpx.Response(429, headers={"retry-after": "5"}), httpx.Response(429), ok())
     delays = sleeps(4)
@@ -341,6 +358,33 @@ async def test_a_text_answer_is_the_value(mock_bus, server, sleeps):
     with pytest.raises(Stop):
         await adapter._poll_loop(group)
     assert values(mock_bus)[0].value == "Firmware 1.2"
+
+
+async def test_a_text_answer_that_is_no_number_marks_the_value_bad_and_polling_goes_on(mock_bus, server, monkeypatch):
+    server(httpx.Response(200, content=b"temporarily unavailable"), httpx.Response(200, content=b"42"))
+    clock = [1000.0]
+    slept = []
+
+    async def sleep(delay):
+        # Time passes only here, so the second poll gets no shared answer of the first
+        if slept:  # the second poll is done
+            raise Stop
+        slept.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
+    monkeypatch.setattr(http_api, "_sleep", sleep)
+    cfg = config()
+    cfg["profile"]["capabilities"] = {
+        "count": {"kind": "poll", "request": {"path": "/count"}, "response": "text", "data_type": "INTEGER", "interval_s": 60}
+    }
+    adapter = await started(mock_bus, cfg)
+    group = group_of(adapter, "count")
+    group.bindings.append(make_binding({"capability": "count"}))
+    with pytest.raises(Stop):
+        await adapter._poll_loop(group)
+    assert [(event.value, event.quality) for event in values(mock_bus)] == [(None, "bad"), (42, "good")]
+    assert "count" not in adapter._errors
 
 
 async def test_each_binding_transforms_the_shared_value(mock_bus, server, sleeps):
@@ -421,6 +465,37 @@ async def test_the_next_resolved_address_is_tried(mock_bus, monkeypatch, sleeps)
         await adapter._poll_loop(group)
     assert seen == ["192.0.2.1", "192.0.2.2"]
     assert values(mock_bus)[0].value == 0.2734
+
+
+@pytest.mark.parametrize(
+    ("error", "hosts", "code"),
+    [
+        # Not connected: the POST cannot have arrived, the next address gets it.
+        (httpx.ConnectError("down"), ["192.0.2.1", "192.0.2.2"], None),
+        # Sent, answer lost: the device may have carried it out, so it is not sent twice (review #1618).
+        (httpx.ReadTimeout("lost"), ["192.0.2.1"], "httpApiUnreachable"),
+    ],
+)
+async def test_a_command_goes_to_the_next_address_only_when_it_cannot_have_arrived(mock_bus, monkeypatch, error, hosts, code):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.host)
+        if request.url.host == "192.0.2.1":
+            raise error
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(http_api, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(
+        http_api,
+        "build_pinned_url_targets",
+        lambda url, **kw: (["https://192.0.2.1/relay/1", "https://192.0.2.2/relay/1"], {"Host": "api.example"}, {}),
+    )
+    adapter = await started(mock_bus)
+    await adapter.write(make_binding({"capability": "relay", "params": {"relay": 1}}, direction="DEST"), True)
+    assert seen == hosts
+    assert (adapter._errors["command:relay"].code if code else adapter._errors) == (code or {})
 
 
 async def test_the_client_never_follows_redirects_and_verifies_tls(mock_bus, monkeypatch, sleeps):
@@ -749,6 +824,10 @@ async def test_a_command_with_a_non_dict_config_is_reported(mock_bus, server):
         (3, "FLOAT", 3.0),
         (4.0, "INTEGER", 4),
         ("7", "INTEGER", 7),
+        ("4.0", "INTEGER", 4),
+        # Exact: through float these would lose their last digit (review #1618)
+        (9007199254740993, "INTEGER", 9007199254740993),
+        (" -9007199254740993 ", "INTEGER", -9007199254740993),
     ],
 )
 def test_coerce(value, data_type, expected):

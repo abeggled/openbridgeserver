@@ -1712,7 +1712,8 @@
         },
         "capabilityMissing": "Fähigkeit fehlt",
         "capabilityMissingTitle": "Das Profil der Instanz hat die Fähigkeit „{capability}“ nicht mehr: die Verknüpfung liefert nichts."
-      }
+      },
+      "profileDraftInvalid": "Das Profil im Formular ist kein gültiges JSON. Korrigiere oder leere es, bevor du speicherst."
     }
   },
   "history": {

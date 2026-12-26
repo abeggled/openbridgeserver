@@ -1712,7 +1712,8 @@
         },
         "capabilityMissing": "Capability missing",
         "capabilityMissingTitle": "The instance's profile no longer has the capability \"{capability}\": the binding delivers nothing."
-      }
+      },
+      "profileDraftInvalid": "The profile in the form is no valid JSON. Fix or clear it before you save."
     }
   },
   "history": {

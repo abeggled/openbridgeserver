@@ -107,13 +107,14 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
 
 const props = defineProps({
   modelValue: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['update:modelValue'])
+// `invalid`: the visible profile draft is no JSON, so the view must not save the stored profile instead.
+const emit = defineEmits(['update:modelValue', 'invalid'])
 
 function stringify(profile) {
   return profile ? JSON.stringify(profile, null, 2) : ''
@@ -121,6 +122,8 @@ function stringify(profile) {
 
 const profileText = ref(stringify(props.modelValue.profile))
 const parseError = ref('')
+watch(parseError, (error) => emit('invalid', Boolean(error)))
+onUnmounted(() => emit('invalid', false))
 
 // An edit panel opened later brings its stored profile along.
 watch(() => props.modelValue.profile, profile => {
