@@ -1555,20 +1555,23 @@ async def _migration_v57_knx_health(conn: aiosqlite.Connection) -> None:
     await _create_internal_ga_triggers(conn, _KNX_HEALTH_GA_COLUMNS)
 
 
-async def _migration_v59_knx_imported_dpts(conn: aiosqlite.Connection) -> None:
-    """Remember per adapter instance which DPT its last .knxproj import named (#1313).
+async def _migration_v60_knx_imported_dpts(conn: aiosqlite.Connection) -> None:
+    """Remember per KNX binding which DPT the last .knxproj import named for its address (#1313).
 
     The re-import needs it to tell a DPT corrected in the project from one set by hand.
     ``knx_group_addresses`` cannot say so: it is shared by all instances and also filled
     by imports that create no objects. For the same reason it does not seed this table;
-    until the first import into an instance no previous DPT is known.
+    until the first import into an instance no previous DPT is known. The state belongs to
+    the binding, not to the address: a config import may bring back one of several bindings
+    of an address. ``address`` tells whether the binding has been moved since.
     """
+    # Development databases have the table of the unreleased V59, one row per address
+    await conn.execute("DROP TABLE IF EXISTS knx_imported_dpts")
     await conn.execute(
-        """CREATE TABLE IF NOT EXISTS knx_imported_dpts (
-               adapter_instance_id TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
-               address             TEXT NOT NULL,
-               dpt                 TEXT NOT NULL,
-               PRIMARY KEY (adapter_instance_id, address)
+        """CREATE TABLE knx_imported_dpts (
+               binding_id TEXT NOT NULL PRIMARY KEY REFERENCES adapter_bindings(id) ON DELETE CASCADE,
+               address    TEXT NOT NULL,
+               dpt        TEXT NOT NULL
            )"""
     )
     await _create_internal_ga_triggers(conn, (("knx_imported_dpts", "address"),))
@@ -1649,7 +1652,8 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (56, _migration_v56_knx_internal_group_addresses),
     (57, _migration_v57_knx_health),
     (58, _migration_v58_cron_dialect),
-    (59, _migration_v59_knx_imported_dpts),
+    # V59 only existed on the development branch of #1313 and is skipped like V30/V31.
+    (60, _migration_v60_knx_imported_dpts),
 ]
 
 

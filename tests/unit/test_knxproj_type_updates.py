@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from obs.api.v1.knxproj import _bulk_import_datapoints, _running_imports, _type_updates
+from obs.api.v1.knxproj import _bulk_import_datapoints, _loses_texts, _running_imports, _type_updates
 from obs.db.database import Database
 
 NOW = "2026-12-26T00:00:00+00:00"
@@ -147,16 +147,114 @@ async def test_two_bindings_on_one_address(db, monkeypatch, project, previous, s
     record = SimpleNamespace(address="1/1/1", name="GA", dpt=project)
     # Was der Katalog oder der Import in eine andere Instanz nennt, zählt nicht
     await db.execute_and_commit("INSERT INTO knx_group_addresses (address, dpt) VALUES ('1/1/1', 'DPT7.001')")
-    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx-2', '1/1/1', 'DPT7.001')")
-    if previous:
-        await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', '1/1/1', ?)", (previous,))
+    await _add_binding(db, "x", instance="knx-2", datapoint="dp0", address="1/1/1", dpt="DPT5.001")
+    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('x', '1/1/1', 'DPT7.001')")
+    for binding in ("b0", "b1") if previous else ():
+        await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES (?, '1/1/1', ?)", (binding, previous))
     result = await _bulk_import_datapoints([record], "knx", "SOURCE", db, NOW)
 
     assert result == (0, 1, 0, 0, 0)
-    rows = await db.fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings ORDER BY id")
+    rows = await db.fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings WHERE adapter_instance_id='knx' ORDER BY id")
     assert tuple(row["dpt"] for row in rows) == expected
-    remembered = await db.fetchall("SELECT adapter_instance_id, dpt FROM knx_imported_dpts ORDER BY adapter_instance_id")
-    assert [tuple(row) for row in remembered] == [("knx", project), ("knx-2", "DPT7.001")]
+    remembered = await db.fetchall("SELECT binding_id, dpt FROM knx_imported_dpts ORDER BY binding_id")
+    assert [tuple(row) for row in remembered] == [("b0", project), ("b1", project), ("x", "DPT7.001")]
+
+
+async def _add_binding(db, key, *, datapoint, dpt, instance="knx", address="1/1/1", direction="DEST", value_map=None, formula=None) -> None:
+    config = {"group_address": address, "dpt_id": dpt} if instance != "mqtt" else {"topic": "t"}
+    await db.execute_and_commit(
+        """INSERT INTO adapter_bindings
+           (id, datapoint_id, adapter_type, adapter_instance_id, direction, config, enabled, value_map, value_formula, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,1,?,?,?,?)""",
+        (
+            key,
+            datapoint,
+            "MQTT" if instance == "mqtt" else "KNX",
+            instance,
+            direction,
+            json.dumps(config),
+            json.dumps(value_map) if value_map else None,
+            formula,
+            NOW,
+            NOW,
+        ),
+    )
+
+
+async def test_previous_dpt_counts_per_binding_and_address(db, monkeypatch):
+    """A config import may bring back one binding of an address, and a binding may move."""
+    await _one_binding(db, monkeypatch, data_type="FLOAT", unit="%", dpt="DPT5.001")
+    for key in ("unknown", "moved", "manual"):
+        await _add_binding(db, key, datapoint="dp", dpt="DPT5.010" if key == "manual" else "DPT5.001")
+    for key, address, dpt in (("b", "1/1/1", "DPT5.001"), ("moved", "1/1/2", "DPT5.001"), ("manual", "1/1/1", "DPT5.010")):
+        await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES (?,?,?)", (key, address, dpt))
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT5.010")], "knx", "SOURCE", db, NOW)
+
+    rows = await db.fetchall("SELECT id, json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings")
+    assert {row["id"]: row["dpt"] for row in rows} == {"b": "DPT5.010", "unknown": "DPT5.001", "moved": "DPT5.001", "manual": "DPT5.010"}
+    remembered = {tuple(row) for row in await db.fetchall("SELECT * FROM knx_imported_dpts")}
+    assert remembered == {(key, "1/1/1", "DPT5.010") for key in ("b", "unknown", "moved", "manual")}
+
+
+RUN = {"true": "RUN", "false": "STOP"}
+PERCENT = ("FLOAT", "%")
+
+
+@pytest.mark.parametrize(
+    ("current", "write_only", "reading", "changed", "expected"),
+    [
+        pytest.param(("STRING", None), ("DPT16.001", {"RUN": "50"}), ("DPT1.001", RUN, None), "w", None, id="read-map-makes-the-type"),
+        pytest.param(("STRING", None), ("DPT16.001", None), ("DPT1.001", RUN, None), "wr", None, id="read-map-with-new-dpt"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, "x * 100"), "w", None, id="read-formula-makes-the-type"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, None), "w", PERCENT, id="read-without-conversion"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", RUN, None), "w", PERCENT, id="read-map-does-not-fit-the-type"),
+        pytest.param(BOOLEAN, ("DPT16.001", None), ("DPT1.001", {"true": "0", "false": "1"}, None), "r", PERCENT, id="read-map-fits-the-new-type"),
+        pytest.param(("STRING", None), ("DPT16.001", {"RUN": "50"}), None, "w", None, id="written-values-do-not-fit"),
+        pytest.param(("STRING", None), ("DPT16.001", {"1": "RUN"}), None, "w", PERCENT, id="written-values-fit"),
+        pytest.param(("STRING", None), ("DPT16.001", None), "mqtt", "w", None, id="other-adapter-reads"),
+        pytest.param(("UNKNOWN", None), ("DPT1.001", {"RUN": "1"}), None, "w", None, id="untyped-with-map"),
+    ],
+)
+async def test_type_fits_what_the_bindings_exchange(db, current, write_only, reading, changed, expected):
+    """OBS drops values that do not fit the type, also those a value map or formula produced from a telegram."""
+    await db.execute_and_commit(
+        "INSERT INTO datapoints (id, name, data_type, unit, tags, mqtt_topic, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("dp", "dp", *current, "[]", "dp/dp/value", NOW, NOW),
+    )
+    await _add_binding(db, "w", datapoint="dp", dpt=write_only[0], value_map=write_only[1])
+    if reading == "mqtt":
+        await _add_binding(db, "r", datapoint="dp", instance="mqtt", dpt=None, direction="SOURCE")
+    elif reading:
+        dpt, value_map, formula = reading
+        await _add_binding(db, "r", datapoint="dp", address="1/1/2", dpt=dpt, direction="SOURCE", value_map=value_map, formula=formula)
+
+    updates = await _type_updates(db, "knx", dict.fromkeys(changed, "DPT5.001"))
+
+    assert [update[:2] for update in updates] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize(("value_map", "expected"), [(None, BOOLEAN), ({"RUN": "1"}, ("UNKNOWN", None))])
+async def test_missing_type_is_filled_in_only_if_the_mapped_values_fit(db, monkeypatch, value_map, expected):
+    await _one_binding(db, monkeypatch, data_type="UNKNOWN", unit=None, dpt="DPT1.001")
+    await db.execute_and_commit("UPDATE adapter_bindings SET value_map=?", (json.dumps(value_map) if value_map else None,))
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT1.001")], "knx", "SOURCE", db, NOW)
+
+    assert (await _stored(db))[1] == ("By hand", *expected)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "sent", "lost"),
+    [
+        ("DPT16.001", "DPT5.001", (), True),
+        ("DPT16.001", "DPT5.001", ("50", "0"), False),
+        ("DPT16.001", "DPT5.001", ("50", "OFF"), True),
+        ("DPT5.010", "DPT5.001", ("OFF",), False),
+    ],
+)
+def test_only_what_the_binding_really_sends_can_be_lost(old, new, sent, lost):
+    assert _loses_texts(old, new, sent) is lost
 
 
 async def _one_binding(db, monkeypatch, *, data_type: str, unit: str | None, dpt: str | None) -> None:
@@ -319,20 +417,22 @@ async def test_import_overtaken_by_another_one_leaves_its_result_alone(db, monke
     assert second == (0, 1, 0, 0, 0)
     dpts = await fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings WHERE adapter_instance_id='knx' ORDER BY id")
     assert [row["dpt"] for row in dpts] == ["DPT5.010", "DPT1.001"]
-    remembered = await fetchall("SELECT address, dpt FROM knx_imported_dpts WHERE adapter_instance_id='knx' ORDER BY address")
+    remembered = await fetchall("SELECT address, dpt FROM knx_imported_dpts WHERE binding_id IN ('b', 'b2') ORDER BY address")
     assert [tuple(row) for row in remembered] == [("1/1/1", "DPT5.010"), ("1/1/2", "DPT1.001")]
     assert _running_imports == {}
 
 
-async def test_remembered_dpts_go_with_their_instance_and_hold_internal_addresses(db):
-    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', '1/1/1', 'DPT5.001')")
+async def test_remembered_dpts_go_with_their_binding_and_hold_internal_addresses(db, monkeypatch):
+    await _one_binding(db, monkeypatch, data_type="FLOAT", unit="%", dpt="DPT5.001")
+    await _add_binding(db, "b2", datapoint="dp", dpt="DPT5.001")
+    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('b', '1/1/1', 'DPT5.001')")
     for raw in ("2305", "1/257"):
         with pytest.raises(sqlite3.IntegrityError, match="#1296"):
-            await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', ?, 'DPT5.001')", (raw,))
+            await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('b2', ?, 'DPT5.001')", (raw,))
         with pytest.raises(sqlite3.IntegrityError, match="#1296"):
             await db.execute_and_commit("UPDATE knx_imported_dpts SET address=?", (raw,))
 
-    await db.execute_and_commit("DELETE FROM adapter_instances WHERE id='knx'")
+    await db.execute_and_commit("DELETE FROM adapter_bindings WHERE id='b'")
 
     assert await db.fetchall("SELECT * FROM knx_imported_dpts") == []
 
