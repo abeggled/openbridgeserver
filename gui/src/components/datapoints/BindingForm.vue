@@ -18,7 +18,7 @@
     <!-- ── TAB: Verbindung ── -->
     <div v-show="activeTab === 'conn'" class="flex flex-col gap-4">
 
-      <div class="grid gap-4" :class="DIRECTION_LOCKED_TYPES.includes(selectedAdapterType) ? 'grid-cols-1' : 'grid-cols-2'">
+      <div class="grid gap-4" :class="directionSelectHidden ? 'grid-cols-1' : 'grid-cols-2'">
         <div class="form-group">
           <label class="label">{{ $t('adapters.bindingForm.adapterInstanceLabel') }}</label>
           <div v-if="props.initial" class="input bg-slate-100 dark:bg-slate-800/50 text-slate-400 cursor-not-allowed">
@@ -31,7 +31,7 @@
             </optgroup>
           </select>
         </div>
-        <div v-if="!DIRECTION_LOCKED_TYPES.includes(selectedAdapterType)" class="form-group">
+        <div v-if="!directionSelectHidden" class="form-group">
           <label class="label">{{ $t('adapters.bindingForm.directionLabel') }}</label>
           <select
             v-model="form.direction"
@@ -206,6 +206,13 @@
           @rotate-token="rotateWebhookToken"
         />
 
+      <!-- HTTP_API (#1615): the capability decides the direction -->
+      <BindingFormHttpApi
+        v-if="selectedAdapterType === 'HTTP_API'"
+          :cfg="cfg"
+          :selected-instance="selectedInstance"
+        />
+
       <div v-if="!selectedAdapterType && !props.initial" class="p-3 bg-slate-100/80 dark:bg-slate-800/40 rounded-lg text-sm text-slate-500 text-center">
         {{ $t('adapters.bindingForm.selectAdapterInstanceFirst') }}
       </div>
@@ -354,6 +361,8 @@ import BindingFormPresenceSimulation from '@/components/datapoints/binding-form/
 import BindingFormSnmp from '@/components/datapoints/binding-form/BindingFormSnmp.vue'
 import BindingFormMessage from '@/components/datapoints/binding-form/BindingFormMessage.vue'
 import BindingFormWebhook from '@/components/datapoints/binding-form/BindingFormWebhook.vue'
+import BindingFormHttpApi from '@/components/datapoints/binding-form/BindingFormHttpApi.vue'
+import { httpApiDirection, httpApiParams } from '@/utils/httpApiProfile.js'
 import { timerValueDefault, validateTimerValue } from '@/utils/timerValue'
 import { normalizeEntries } from '@/utils/ipAllowlist'
 import { hasPushoverTarget, normalizePriority, normalizePushoverOptions, pushoverOptionErrors, sendsNotification } from '@/utils/pushoverOptions'
@@ -478,6 +487,9 @@ const cfg = reactive({
   send_on_change: true,
   archive_id: '',
   archive_strategy: 'send_only',
+  // HTTP_API
+  capability: '',
+  params: {},
   // WEBHOOK
   slug: '',
   methods: ['GET'],
@@ -634,6 +646,9 @@ const currentInstanceName = computed(() => {
 
 const selectedInstanceId = computed(() => props.initial?.adapter_instance_id || form.adapter_instance_id)
 const selectedInstance = computed(() => allInstances.value.find(i => String(i.id) === String(selectedInstanceId.value)) ?? null)
+const httpApiProfile = computed(() => selectedInstance.value?.config?.profile ?? null)
+// HTTP_API derives its direction from the capability, so it has no direction select.
+const directionSelectHidden = computed(() => DIRECTION_LOCKED_TYPES.includes(selectedAdapterType.value) || selectedAdapterType.value === 'HTTP_API')
 
 const visibleTabs = computed(() => {
   const tabs = [{ id: 'conn', label: t('logic.nodeConfig.tabs.connection'), badge: false }]
@@ -1126,6 +1141,12 @@ watch(modbusReadOnly, readOnly => {
   }
 })
 
+// HTTP_API: a poll reads, a command writes (#1615).
+watch(() => cfg.capability, capability => {
+  if (selectedAdapterType.value !== 'HTTP_API') return
+  form.direction = httpApiDirection(httpApiProfile.value, capability) ?? form.direction
+})
+
 // Force direction to SOURCE for adapters that observe values instead of writing.
 watch(selectedAdapterType, type => {
   if (type === 'ZEITSCHALTUHR' || type === 'MESSAGE' || type === 'WEBHOOK') form.direction = 'SOURCE'
@@ -1457,6 +1478,9 @@ function buildConfig() {
       c.json_key = cfg.json_key.trim()
     return c
   }
+  if (type === 'HTTP_API') {
+    return { capability: cfg.capability, params: httpApiParams(httpApiProfile.value, cfg.params) }
+  }
   if (type === 'WEBHOOK') {
     const c = {
       slug: cfg.slug.trim().toLowerCase(),
@@ -1590,7 +1614,9 @@ async function submit() {
         error.value = t(valueErrorKey); saving.value = false; return
       }
     }
-    const effectiveDirection = ['ANWESENHEITSSIMULATION', 'MESSAGE', 'WEBHOOK'].includes(selectedAdapterType.value) ? 'SOURCE' : form.direction
+    const effectiveDirection = ['ANWESENHEITSSIMULATION', 'MESSAGE', 'WEBHOOK'].includes(selectedAdapterType.value)
+      ? 'SOURCE'
+      : (selectedAdapterType.value === 'HTTP_API' && httpApiDirection(httpApiProfile.value, cfg.capability)) || form.direction
     const throttleMs = form.throttle_value > 0
       ? Math.round(form.throttle_value * THROTTLE_FACTORS[form.throttle_unit]) : null
     let resolvedValueMap = null

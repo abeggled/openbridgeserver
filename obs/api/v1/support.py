@@ -455,6 +455,11 @@ async def _build_adapter_info(db: Database) -> list[dict[str, Any]]:
         adapter_type = row["adapter_type"]
         cls = adapter_registry.get_class(adapter_type)
         config = _adapter_config_or_placeholder(row["config"])
+        if adapter_type == "HTTP_API":
+            # Its secrets sit under names the profile chooses, which key matching would miss (#1615).
+            from obs.adapters.http_api.adapter import redact_secret_values
+
+            config = redact_secret_values(config, "[REDACTED]")
         tps = tps_by_instance.get(row["id"], 0.0)
         result.append(
             {

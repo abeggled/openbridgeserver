@@ -297,6 +297,17 @@ def _has_direction_check(adapter_type: str) -> bool:
     return getattr(get_class(adapter_type), "validate_binding_direction", None) is not None
 
 
+def _has_instance_check(adapter_type: str) -> bool:
+    """Whether the adapter checks a binding against its instance's configuration (#1615)."""
+    from obs.adapters.registry import get_class
+
+    return getattr(get_class(adapter_type), "validate_binding_for_instance", None) is not None
+
+
+def _needs_instance_config(adapter_type: str) -> bool:
+    return adapter_type == "MESSAGE" or _has_instance_check(adapter_type)
+
+
 def _validate_adapter_binding(
     adapter_type: str,
     direction: str,
@@ -331,6 +342,9 @@ def _validate_adapter_binding(
             direction_check = getattr(cls, "validate_binding_direction", None)
             if direction_check is not None:
                 direction_check(binding_config, direction)
+            instance_check = getattr(cls, "validate_binding_for_instance", None)
+            if instance_check is not None and instance_config is not None:
+                instance_check(binding_config, direction, instance_config)
         except Exception as exc:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -673,7 +687,7 @@ async def create_binding(
         body.direction,
         config,
         enabled=body.enabled,
-        instance_config=_json_config(instance_row["config"]) if adapter_type == "MESSAGE" else None,
+        instance_config=_json_config(instance_row["config"]) if _needs_instance_config(adapter_type) else None,
     )
     _ensure_system_datapoint_binding_allowed(dp_id, adapter_type, body.direction)
     _validate_timer_output_value(adapter_type, config, dp_id)
@@ -813,10 +827,10 @@ async def _update_binding_once(
     value_map_new = updates.get("value_map", json.loads(row["value_map"]) if row["value_map"] else None)
     value_map_json = json.dumps(value_map_new) if value_map_new else None
     instance_config: dict[str, Any] | None = None
-    if row["adapter_type"] == "MESSAGE" and row["adapter_instance_id"]:
+    if _needs_instance_config(row["adapter_type"]) and row["adapter_instance_id"]:
         instance_row = await db.fetchone("SELECT config FROM adapter_instances WHERE id=?", (row["adapter_instance_id"],))
         if instance_row is None:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "MESSAGE adapter instance not found")
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{row['adapter_type']} adapter instance not found")
         instance_config = _json_config(instance_row["config"])
 
     _validate_adapter_binding(
@@ -826,7 +840,7 @@ async def _update_binding_once(
         validate_schema="config" in updates
         or (row["adapter_type"] == "MESSAGE" and "enabled" in updates)
         # a direction change must still fit the binding's config (e.g. a read-only HA profile)
-        or ("direction" in updates and _has_direction_check(row["adapter_type"])),
+        or ("direction" in updates and (_has_direction_check(row["adapter_type"]) or _has_instance_check(row["adapter_type"]))),
         enabled=bool(enabled),
         instance_config=instance_config,
     )

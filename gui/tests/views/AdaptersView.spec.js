@@ -222,6 +222,91 @@ describe('AdaptersView — MODBUS_TCP config form', () => {
   })
 })
 
+describe('AdaptersView — HTTP_API config form', () => {
+  const HTTP_API_SCHEMA = {
+    type: 'object',
+    properties: { base_url: { type: 'string' }, verify_tls: { type: 'boolean', default: true }, profile: { type: 'object' } },
+  }
+  const PROFILE = { schema: 1, name: 'Tibber', version: '1', capabilities: { price: { kind: 'poll', request: { path: '/p' }, interval_s: 900 } } }
+
+  it('renders the HTTP_API form for new instances', async () => {
+    adapterApiMock.schema.mockResolvedValue({ data: HTTP_API_SCHEMA })
+    const { wrapper } = await mountAdapters({ types: ['HTTP_API'] })
+    await wrapper.find('[data-testid="btn-new-instance"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="select-adapter-type"]').setValue('HTTP_API')
+    await flushPromises()
+
+    const form = wrapper.findComponent({ name: 'HttpApiConfigForm' })
+    expect(form.exists()).toBe(true)
+    form.vm.$emit('update:modelValue', { base_url: 'https://api.tibber.com', verify_tls: true, profile: PROFILE })
+    await flushPromises()
+    expect(form.props('modelValue').base_url).toBe('https://api.tibber.com')
+  })
+
+  it('renders the HTTP_API form when editing an instance', async () => {
+    adapterApiMock.schema.mockResolvedValue({ data: HTTP_API_SCHEMA })
+    const { wrapper } = await mountAdapters({
+      instances: [makeInstance({ id: 9, adapter_type: 'HTTP_API', name: 'Tibber', config: { base_url: 'https://api.tibber.com', profile: PROFILE, values: {} } })],
+    })
+    await wrapper.find('[data-testid="btn-expand-9"]').trigger('click')
+    await flushPromises()
+
+    const form = wrapper.findComponent({ name: 'HttpApiConfigForm' })
+    expect(form.exists()).toBe(true)
+    expect(wrapper.find('[data-testid="http-api-profile-summary"]').text()).toContain('Tibber')
+  })
+
+  // Review #1618: an invalid visible draft must not save the stored profile and report success.
+  it('blocks saving an instance while its edited profile JSON is invalid', async () => {
+    adapterApiMock.schema.mockResolvedValue({ data: HTTP_API_SCHEMA })
+    const instance = makeInstance({ id: 9, adapter_type: 'HTTP_API', name: 'Tibber', config: { base_url: 'https://api.tibber.com', profile: PROFILE, values: {} } })
+    adapterApiMock.listInstances.mockResolvedValue({ data: [instance] })
+    const { wrapper } = await mountAdapters({ instances: [instance] })
+    await wrapper.find('[data-testid="btn-expand-9"]').trigger('click')
+    await flushPromises()
+    const save = () => wrapper.findAll('button').find(b => b.text() === 'Speichern').trigger('click')
+
+    await wrapper.find('[data-testid="http-api-profile"]').setValue('{"schema":')
+    await save()
+    await flushPromises()
+    expect(adapterApiMock.updateInstance).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Das Profil im Formular ist kein gültiges JSON')
+
+    await wrapper.find('[data-testid="http-api-profile"]').setValue(JSON.stringify(PROFILE))
+    await save()
+    await flushPromises()
+    expect(adapterApiMock.updateInstance).toHaveBeenCalledWith(9, expect.objectContaining({ config: expect.objectContaining({ profile: PROFILE }) }))
+  })
+
+  it('blocks creating an instance while its profile JSON is invalid', async () => {
+    adapterApiMock.schema.mockResolvedValue({ data: HTTP_API_SCHEMA })
+    const { wrapper } = await mountAdapters({ types: ['HTTP_API'] })
+    const { useAdapterStore } = await import('@/stores/adapters')
+    const createSpy = vi.spyOn(useAdapterStore(), 'createInstance').mockResolvedValue(makeInstance({ id: 99, adapter_type: 'HTTP_API' }))
+    await wrapper.find('[data-testid="btn-new-instance"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="select-adapter-type"]').setValue('HTTP_API')
+    await flushPromises()
+    await wrapper.find('[data-testid="input-instance-name"]').setValue('Tibber')
+
+    await wrapper.find('[data-testid="http-api-profile"]').setValue('not json')
+    await wrapper.find('[data-testid="btn-save-instance"]').trigger('click')
+    await flushPromises()
+    expect(createSpy).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Das Profil im Formular ist kein gültiges JSON')
+
+    // Leaving the form (another type) drops the mark with it
+    await wrapper.find('[data-testid="select-adapter-type"]').setValue('')
+    await flushPromises()
+    await wrapper.find('[data-testid="select-adapter-type"]').setValue('HTTP_API')
+    await flushPromises()
+    await wrapper.find('[data-testid="btn-save-instance"]').trigger('click')
+    await flushPromises()
+    expect(createSpy).toHaveBeenCalledWith('HTTP_API', 'Tibber', expect.any(Object))
+  })
+})
+
 // ─── Demo mode ───────────────────────────────────────────────────────────────
 
 describe('AdaptersView — demo mode', () => {

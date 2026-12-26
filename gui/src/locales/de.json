@@ -835,7 +835,14 @@
         "boolean": "Boolean (on/off)",
         "number": "Zahl",
         "string": "Text"
-      }
+      },
+      "httpApiSection": "HTTP-API",
+      "httpApiNoProfile": "Die Instanz hat kein gültiges Profil.",
+      "httpApiCapability": "Fähigkeit",
+      "httpApiSelectCapability": "Fähigkeit wählen…",
+      "httpApiPollHint": "Liest alle {seconds} s; Richtung: Lesen.",
+      "httpApiCommandHint": "Sendet den geschriebenen Wert; Richtung: Schreiben.",
+      "httpApiDefault": "Standard ({value})"
     },
     "knx": {
       "scan": {
@@ -1414,7 +1421,11 @@
       "streamSourceNoHost": "Kein Host konfiguriert",
       "streamSourceConnected": "Verbunden",
       "streamSourceDisconnected": "Getrennt",
-      "streamSourceUnreachable": "Nicht erreichbar: {error}"
+      "streamSourceUnreachable": "Nicht erreichbar: {error}",
+      "httpApiInvalidConfig": "Ungültiges Profil oder ungültige Instanzdaten",
+      "httpApiCapabilityErrors": "{count} Fähigkeit(en) mit Fehler: {capabilities} — {error}",
+      "httpApiBindingIssues": "{count} ungültige Verknüpfung(en): {examples}",
+      "httpApiReady": "Profil {profile} {version}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter-Typ '{type}' nicht registriert",
@@ -1641,6 +1652,22 @@
         "silent": "Keine Antwort von Unit-ID: {units}",
         "untested": "Nicht geprüft, Unit-ID: {units}"
       }
+    },
+    "httpApi": {
+      "baseUrl": "Basis-URL",
+      "baseUrlHint": "Ziel aller Anfragen, z. B. https://api.tibber.com. Das Profil hängt nur Pfade an; ein Gerät im lokalen Netz braucht einen Eintrag in der URL Target Allowlist.",
+      "verifyTls": "TLS-Zertifikat prüfen",
+      "profile": "Profil",
+      "loadFile": "Datei laden",
+      "profilePlaceholder": "Profil als JSON einfügen",
+      "profileInvalidJson": "Kein gültiges JSON: {error}",
+      "profileHint": "Das Profil beschreibt Anmeldung, Anfragen und Werte. Der Server prüft es beim Speichern.",
+      "author": "von {author}",
+      "kindPoll": "Lesen",
+      "kindCommand": "Befehl",
+      "instanceFields": "Instanzdaten",
+      "secretHint": "Geheim: wird nur hier gespeichert, nie ins Profil übernommen und in Logs ausgeblendet.",
+      "profileDraftInvalid": "Das Profil im Formular ist kein gültiges JSON. Korrigiere oder leere es, bevor du speicherst."
     }
   },
   "history": {

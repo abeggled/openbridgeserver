@@ -1,0 +1,573 @@
+"""HTTP_API adapter (#1615, RFC #1503): HTTP APIs described by a declarative profile.
+
+An instance is a profile plus instance data (``base_url``, credentials). A
+binding names a capability of the profile:
+
+* ``poll`` reads a value, direction ``SOURCE``. Bindings on the same capability
+  with the same parameters share one request; polls that send the same request
+  at the same time share one answer, e.g. several values of one status file.
+* ``command`` sends a request when its DataPoint is written, direction ``DEST``.
+
+Guardrails of the RFC:
+
+* The host comes from the instance only; redirects are not followed and every
+  target passes ``obs/security/url_targets.py`` with a pinned address.
+* Every poll interval is at least ``MIN_POLL_INTERVAL_S``; errors back off,
+  ``429`` respects ``Retry-After``; answers are limited in size and time.
+* An instance sends one request at a time: small devices on the local network
+  often refuse a second connection while one is open.
+* Secrets of the instance never reach a log line or a status text.
+* The last answer of every poll is cached across restarts, so a restart does not
+  spend the target's rate limit.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
+
+from obs.adapters.base import AdapterBase
+from obs.adapters.http_api.cache import CachedResponse, ResponseCache
+from obs.adapters.http_api.profile import (
+    IDENTIFIER_PATTERN,
+    MIN_POLL_INTERVAL_S,
+    Capability,
+    HttpApiProfile,
+    ProfileError,
+    Scalar,
+    check_values,
+    parse_profile,
+)
+from obs.adapters.http_api.render import Context, RenderedRequest, mask, render_request, render_value_path, secret_values
+from obs.adapters.registry import register
+from obs.core.event_bus import ORIGIN_HTTP_API_CAPABILITY, DataValueEvent, EventOrigin, endpoint_address
+from obs.core.json_path import extract_json_path
+from obs.security.url_targets import UrlTargetBlockedError, build_pinned_url_targets
+
+logger = logging.getLogger(__name__)
+
+ADAPTER_TYPE = "HTTP_API"
+HTTP_TIMEOUT_S = 15.0
+MAX_RESPONSE_BYTES = 1_000_000
+BACKOFF_BASE_S = 60.0
+#: 60 s · 2**16 is far beyond the longest poll interval, so the backoff ends at the interval anyway.
+BACKOFF_MAX_EXPONENT = 16
+MAX_RETRY_AFTER_S = 86400.0
+# A poll whose request was answered this recently takes that answer instead of sending it again.
+SHARED_ANSWER_WINDOW_S = 5.0
+
+# Module seams: tests run the loop without waiting and against a mock transport.
+_sleep = asyncio.sleep
+_now = time.time
+_client_factory = httpx.AsyncClient
+
+
+class HttpApiAdapterConfig(BaseModel):
+    base_url: str = Field(min_length=1, max_length=512)
+    verify_tls: bool = True
+    profile: dict[str, Any]
+    values: dict[str, Scalar | None] = Field(default_factory=dict)
+
+    _parsed: HttpApiProfile = PrivateAttr()
+    _values: dict[str, Any] = PrivateAttr()
+
+    @field_validator("base_url")
+    @classmethod
+    def _base_url(cls, url: str) -> str:
+        url = url.strip()
+        try:
+            parts = urlsplit(url)
+            parts.port  # noqa: B018 - raises on an invalid port
+        except ValueError as exc:
+            raise ValueError(f"Invalid base URL: {exc}") from None
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("The base URL starts with http:// or https:// and names a host")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("Credentials go into the instance fields, not into the base URL")
+        if parts.query or parts.fragment:
+            raise ValueError("The base URL has no query or fragment")
+        return url.rstrip("/")
+
+    @model_validator(mode="after")
+    def _profile_and_values(self) -> HttpApiAdapterConfig:
+        self._parsed = parse_profile(self.profile)
+        self._values = check_values(self._parsed.instance_fields, self.values, "values")
+        return self
+
+    @property
+    def parsed_profile(self) -> HttpApiProfile:
+        return self._parsed
+
+    @property
+    def resolved_values(self) -> dict[str, Any]:
+        """Instance values with the profile's defaults filled in."""
+        return self._values
+
+
+class HttpApiBindingConfig(BaseModel):
+    capability: str = Field(pattern=IDENTIFIER_PATTERN)
+    params: dict[str, Scalar | None] = Field(default_factory=dict)
+
+
+def secret_value_fields(config: dict[str, Any]) -> set[str]:
+    """Names in ``config["values"]`` the stored profile marks secret; empty for an unreadable profile."""
+    profile = config.get("profile")
+    fields = profile.get("instance_fields") if isinstance(profile, dict) else None
+    if not isinstance(fields, dict):
+        return set()
+    return {name for name, spec in fields.items() if isinstance(spec, dict) and spec.get("secret") is True}
+
+
+def redact_secret_values(config: dict[str, Any], replacement: str) -> dict[str, Any]:
+    """*config* with every secret instance value replaced; the profile says which are secret."""
+    from obs.api.v1.redaction import redact_sensitive_fields
+
+    values = config.get("values")
+    if not isinstance(values, dict):
+        return dict(config)
+    return {**config, "values": redact_sensitive_fields(values, secret_value_fields(config), replacement)}
+
+
+def check_binding(config: HttpApiBindingConfig, direction: str, profile: HttpApiProfile) -> tuple[Capability, dict[str, Any]]:
+    """The capability a binding names, fitting its direction, and its resolved parameters."""
+    capability = profile.capabilities.get(config.capability)
+    if capability is None:
+        raise ProfileError(f"The profile has no capability {config.capability!r}")
+    expected = "SOURCE" if capability.kind == "poll" else "DEST"
+    if direction != expected:
+        raise ProfileError(f"{config.capability!r} is a {capability.kind}: direction {expected}")
+    return capability, check_values(profile.binding_fields, config.params, "params")
+
+
+_INTEGER_TEXT = re.compile(r"^\s*[+-]?\d+\s*$")
+
+
+def coerce(value: Any, data_type: str) -> Any:
+    """The extracted value as the capability's data type; ``auto`` keeps the JSON value."""
+    if data_type == "auto" or value is None:
+        return value
+    if data_type == "STRING":
+        return value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+    if isinstance(value, (dict, list)):
+        raise TypeError(f"A JSON {type(value).__name__} is no {data_type}")
+    if data_type == "BOOLEAN":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        text = str(value).strip().lower()
+        if text in ("true", "on", "1", "yes"):
+            return True
+        if text in ("false", "off", "0", "no"):
+            return False
+        raise ValueError(f"{value!r} is no boolean")
+    if isinstance(value, bool):
+        raise TypeError(f"{value!r} is no number")
+    if data_type == "INTEGER":
+        # An integer stays exact: through float, 9007199254740993 would become ...992.
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and _INTEGER_TEXT.match(value):
+            return int(value)
+    number = float(value)
+    if data_type == "FLOAT":
+        return number
+    if not number.is_integer():
+        raise ValueError(f"{value!r} is no integer")
+    return int(number)
+
+
+class FetchError(Exception):
+    """A request or its answer failed; ``code`` is the key under ``adapters.statusDetail``."""
+
+    def __init__(self, code: str, detail: str, params: dict[str, Any] | None = None, *, retry_after: float | None = None) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.params = params or {}
+        self.retry_after = retry_after
+
+
+def _retry_after(header: str | None) -> float | None:
+    if not header:
+        return None
+    header = header.strip()
+    if header.isdigit():
+        seconds = float(header)
+    else:
+        try:
+            seconds = parsedate_to_datetime(header).timestamp() - _now()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_S)
+
+
+@dataclass
+class PollGroup:
+    """All bindings on one capability with the same parameters: one request for all of them."""
+
+    capability_id: str
+    capability: Capability
+    params: dict[str, Any]
+    bindings: list[Any] = field(default_factory=list)
+    value: Any = None
+
+    @property
+    def key(self) -> str:
+        params = json.dumps(self.params, sort_keys=True, separators=(",", ":"))
+        return f"{self.capability_id}:{hashlib.sha256(params.encode()).hexdigest()[:16]}"
+
+
+@register
+class HttpApiAdapter(AdapterBase):
+    adapter_type = ADAPTER_TYPE
+    config_schema: type[BaseModel] = HttpApiAdapterConfig
+    binding_config_schema: type[BaseModel] = HttpApiBindingConfig
+
+    def __init__(self, event_bus: Any, config: dict | None = None, **kwargs: Any) -> None:
+        super().__init__(event_bus, config, **kwargs)
+        self._cfg: HttpApiAdapterConfig | None = None
+        self._config_error = ""
+        try:
+            self._cfg = HttpApiAdapterConfig(**(config or {}))
+        except (ValidationError, ProfileError, TypeError) as exc:
+            self._config_error = str(exc)
+        self._secrets = secret_values(self._cfg.parsed_profile, self._cfg.resolved_values) if self._cfg else []
+        self._cache = ResponseCache(str(self._instance_id) if self._instance_id else None)
+        self._tasks: list[asyncio.Task] = []
+        self._groups: dict[str, PollGroup] = {}
+        self._errors: dict[str, FetchError] = {}
+        self._binding_issues: list[str] = []
+        self._running = False
+        # One request at a time per instance; polls with the same request share one answer.
+        self._request_lock = asyncio.Lock()
+        self._in_flight: dict[str, asyncio.Task[bytes]] = {}
+        self._recent: dict[str, tuple[float, bytes]] = {}
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def connect(self) -> None:
+        if self._cfg is None:
+            logger.error("HTTP_API %s: invalid profile or configuration: %s", self._instance_name, self._mask(self._config_error))
+            await self._publish_status(False, self._mask(self._config_error), "error", code="httpApiInvalidConfig")
+            return
+        self._running = True
+        await self._refresh_status()
+
+    async def disconnect(self) -> None:
+        self._running = False
+        await self._stop_tasks()
+        await self._publish_status(False, "Getrennt", code="disconnected")
+
+    async def _stop_tasks(self) -> None:
+        tasks, self._tasks = [*self._tasks, *self._in_flight.values()], []
+        for task in tasks:
+            task.cancel()
+        # A shared request may end in a FetchError before it sees the cancellation; nobody waits for it any more.
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _on_bindings_reloaded(self) -> None:
+        await self._stop_tasks()
+        self._groups = {}
+        self._errors = {}
+        self._binding_issues = []
+        if self._cfg is None or not self._running:
+            return
+        profile = self._cfg.parsed_profile
+        for binding in self._bindings:
+            try:
+                config = HttpApiBindingConfig(**binding.config)
+                capability, params = check_binding(config, binding.direction, profile)
+            except (ValidationError, ProfileError, TypeError) as exc:
+                self._binding_issues.append(f"{binding.id}: {exc}")
+                logger.warning("HTTP_API %s: binding %s skipped: %s", self._instance_name, binding.id, exc)
+                continue
+            if capability.kind != "poll":
+                continue
+            group = PollGroup(config.capability, capability, params)
+            self._groups.setdefault(group.key, group).bindings.append(binding)
+        for group in self._groups.values():
+            self._tasks.append(asyncio.create_task(self._poll_loop(group), name=f"http-api-poll-{group.key}"))
+        await self._refresh_status()
+
+    # ------------------------------------------------------------------
+    # Status
+    # ------------------------------------------------------------------
+
+    def _mask(self, text: str) -> str:
+        return mask(text, self._secrets)
+
+    async def _set_error(self, key: str, error: FetchError | None) -> None:
+        before = self._errors.pop(key, None)
+        if error is not None:
+            self._errors[key] = error
+        if (before.code if before else None) != (error.code if error else None):
+            await self._refresh_status()
+
+    async def _refresh_status(self) -> None:
+        if not self._running:
+            return
+        if self._errors:
+            names = ", ".join(sorted(self._errors))
+            first = self._errors[min(self._errors)]
+            await self._publish_status(
+                True,
+                f"{len(self._errors)} Fähigkeit(en) mit Fehler: {names} — {first.detail}",
+                "warning",
+                code="httpApiCapabilityErrors",
+                params={"count": len(self._errors), "capabilities": names, "error": first.detail},
+            )
+        elif self._binding_issues:
+            await self._publish_status(
+                True,
+                f"{len(self._binding_issues)} ungültige Verknüpfung(en)",
+                "warning",
+                code="httpApiBindingIssues",
+                params={"count": len(self._binding_issues), "examples": "; ".join(self._binding_issues[:3])},
+            )
+        else:
+            profile = self._cfg.parsed_profile if self._cfg else None
+            name = profile.name if profile else ""
+            version = profile.version if profile else ""
+            await self._publish_status(True, f"Profil {name} {version}", code="httpApiReady", params={"profile": name, "version": version})
+
+    # ------------------------------------------------------------------
+    # HTTP
+    # ------------------------------------------------------------------
+
+    def _render(self, capability: Capability, params: dict[str, Any], **value: Any) -> RenderedRequest:
+        assert self._cfg is not None
+        context = Context(self._cfg.resolved_values, params, **value)
+        return render_request(self._cfg.base_url, self._cfg.parsed_profile, capability, context)
+
+    async def _send(self, rendered: RenderedRequest) -> bytes:
+        """Send *rendered* to the pinned target and return the body of a 2xx answer."""
+        assert self._cfg is not None
+        try:
+            pinned_urls, host_headers, extensions = await asyncio.to_thread(build_pinned_url_targets, rendered.url, preserve_userinfo=False)
+        except UrlTargetBlockedError as exc:
+            raise FetchError("httpApiTargetBlocked", self._mask(exc.decision.reason), {"host": exc.decision.host}) from None
+        except ValueError as exc:
+            raise FetchError("httpApiTargetBlocked", self._mask(str(exc)), {"host": urlsplit(rendered.url).hostname or ""}) from None
+        headers = {**rendered.headers, **host_headers}
+        last_error: Exception | None = None
+        async with self._request_lock, _client_factory(verify=self._cfg.verify_tls, timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
+            for url in pinned_urls:
+                try:
+                    return await self._exchange(client, rendered, url, headers, extensions)
+                except httpx.TransportError as exc:
+                    last_error = exc
+                    # The next resolved address may answer. Only a GET is sent again after the request
+                    # may have arrived: a device can carry out a POST whose answer then gets lost.
+                    if rendered.method != "GET" and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        break
+        detail = self._mask(f"{type(last_error).__name__}: {last_error}")
+        raise FetchError("httpApiUnreachable", detail, {"error": detail})
+
+    async def _exchange(self, client: Any, rendered: RenderedRequest, url: str, headers: dict[str, str], extensions: dict[str, str]) -> bytes:
+        async with client.stream(
+            rendered.method,
+            url,
+            params=rendered.query,
+            headers=headers,
+            content=rendered.content,
+            auth=rendered.basic_auth,
+            extensions=extensions,
+        ) as response:
+            status = response.status_code
+            if status == 429:
+                raise FetchError("httpApiRateLimited", "HTTP 429", {"status": status}, retry_after=_retry_after(response.headers.get("retry-after")))
+            if 300 <= status < 400:
+                raise FetchError("httpApiRedirect", f"HTTP {status}: redirects are not followed", {"status": status})
+            if status in (401, 403):
+                raise FetchError("httpApiUnauthorized", f"HTTP {status}", {"status": status})
+            if not 200 <= status < 300:
+                raise FetchError("httpApiHttpError", f"HTTP {status}", {"status": status})
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+                raise FetchError("httpApiResponseTooLarge", f"> {MAX_RESPONSE_BYTES} bytes", {"limit": MAX_RESPONSE_BYTES})
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise FetchError("httpApiResponseTooLarge", f"> {MAX_RESPONSE_BYTES} bytes", {"limit": MAX_RESPONSE_BYTES})
+            return bytes(body)
+
+    # ------------------------------------------------------------------
+    # Poll
+    # ------------------------------------------------------------------
+
+    async def _fetch(self, rendered: RenderedRequest, fingerprint: str) -> bytes:
+        """The answer to a poll's request: polls sending the same request at the same time share one."""
+        recent = self._recent.get(fingerprint)
+        if recent is not None and _now() - recent[0] < SHARED_ANSWER_WINDOW_S:
+            return recent[1]
+        task = self._in_flight.get(fingerprint)
+        if task is None:
+            task = asyncio.create_task(self._send_shared(rendered, fingerprint), name=f"http-api-fetch-{fingerprint[:16]}")
+            self._in_flight[fingerprint] = task
+        # Shielded: a poll that stops must not cancel the request the other polls wait for.
+        return await asyncio.shield(task)
+
+    async def _send_shared(self, rendered: RenderedRequest, fingerprint: str) -> bytes:
+        try:
+            body = await self._send(rendered)
+        finally:
+            self._in_flight.pop(fingerprint, None)
+        now = _now()
+        self._recent = {key: entry for key, entry in self._recent.items() if now - entry[0] < SHARED_ANSWER_WINDOW_S}
+        self._recent[fingerprint] = (now, body)
+        return body
+
+    async def _poll_loop(self, group: PollGroup) -> None:
+        interval = float(max(group.capability.interval_s or MIN_POLL_INTERVAL_S, MIN_POLL_INTERVAL_S))
+        try:
+            rendered = self._render(group.capability, group.params)
+        except ProfileError as exc:
+            await self._set_error(group.capability_id, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
+            return
+        fingerprint = rendered.fingerprint()
+        delay = 0.0
+        cached = await self._cache.load(group.key)
+        if cached is not None and cached.fingerprint == fingerprint:
+            await self._deliver(group, cached.body)
+            delay = min(max(0.0, interval - (_now() - cached.fetched_at)), interval)
+        failures = 0
+        while True:
+            if delay > 0:
+                await _sleep(delay)
+            try:
+                body = await self._fetch(rendered, fingerprint)
+            except FetchError as exc:
+                failures += 1
+                logger.warning("HTTP_API %s: %s failed: %s", self._instance_name, group.capability_id, exc.detail)
+                await self._set_error(group.capability_id, exc)
+                if exc.retry_after is not None or exc.code == "httpApiRateLimited":
+                    delay = max(interval, exc.retry_after or 0.0)
+                else:
+                    # Capped before the power: 2 ** 1024 no longer fits a float.
+                    delay = min(interval, BACKOFF_BASE_S * 2 ** min(failures - 1, BACKOFF_MAX_EXPONENT))
+                continue
+            failures = 0
+            await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
+            await self._deliver(group, body)
+            delay = interval
+
+    def _evaluate(self, group: PollGroup, body: bytes) -> Any:
+        capability = group.capability
+        if capability.response == "text":
+            try:
+                return coerce(body.decode("utf-8", errors="replace"), capability.data_type)
+            except (TypeError, ValueError) as exc:
+                raise FetchError("httpApiValueType", str(exc), {"path": "", "type": capability.data_type}) from None
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            raise FetchError("httpApiInvalidJson", "The answer is no JSON") from None
+        assert self._cfg is not None
+        path = render_value_path(capability, Context(self._cfg.resolved_values, group.params))
+        try:
+            raw = extract_json_path(data, path)
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise FetchError("httpApiValueNotFound", f"No value at {path!r}", {"path": path}) from None
+        try:
+            return coerce(raw, capability.data_type)
+        except (TypeError, ValueError) as exc:
+            raise FetchError("httpApiValueType", str(exc), {"path": path, "type": capability.data_type}) from None
+
+    async def _deliver(self, group: PollGroup, body: bytes) -> None:
+        try:
+            value = self._evaluate(group, body)
+        except FetchError as exc:
+            await self._set_error(group.capability_id, exc)
+            group.value = None
+            await self._publish_bindings(group, None, "bad")
+            return
+        await self._set_error(group.capability_id, None)
+        group.value = value
+        await self._publish_bindings(group, value, "good")
+
+    async def _publish_bindings(self, group: PollGroup, value: Any, quality: str) -> None:
+        assert self._cfg is not None
+        origin = EventOrigin(kind=ORIGIN_HTTP_API_CAPABILITY, address=endpoint_address(urlsplit(self._cfg.base_url).netloc, group.capability_id))
+        for binding in group.bindings:
+            # The shared transformations never raise: a failing formula keeps the value and logs it.
+            binding_value = self._transform(binding, value) if quality == "good" else value
+            await self._bus.publish(
+                DataValueEvent(
+                    datapoint_id=binding.datapoint_id,
+                    value=binding_value,
+                    quality=quality,
+                    source_adapter=self.adapter_type,
+                    binding_id=binding.id,
+                    origin=origin,
+                )
+            )
+
+    @staticmethod
+    def _transform(binding: Any, value: Any) -> Any:
+        if binding.value_formula:
+            from obs.core.formula import apply_formula
+
+            value = apply_formula(binding.value_formula, value)
+        if binding.value_map:
+            from obs.core.transformation import apply_value_map
+
+            value = apply_value_map(value, binding.value_map)
+        return value
+
+    # ------------------------------------------------------------------
+    # Read / Write
+    # ------------------------------------------------------------------
+
+    async def read(self, binding: Any) -> Any:
+        for group in self._groups.values():
+            if any(member.id == binding.id for member in group.bindings):
+                return group.value
+        return None
+
+    async def write(self, binding: Any, value: Any) -> None:
+        if self._cfg is None:
+            return
+        key = f"command:{binding.config.get('capability', '?') if isinstance(binding.config, dict) else '?'}"
+        try:
+            config = HttpApiBindingConfig(**binding.config)
+            # Only DEST bindings are written; check_binding rejects any other capability than a command.
+            capability, params = check_binding(config, "DEST", self._cfg.parsed_profile)
+            rendered = self._render(capability, params, value=value)
+            await self._send(rendered)
+        except (ValidationError, ProfileError, TypeError) as exc:
+            error = FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))})
+        except FetchError as exc:
+            error = exc
+        else:
+            await self._set_error(key, None)
+            return
+        logger.warning("HTTP_API %s: command of binding %s failed: %s", self._instance_name, binding.id, error.detail)
+        await self._set_error(key, error)
+
+    # ------------------------------------------------------------------
+    # Validation hooks of the binding API
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def validate_binding_for_instance(binding_config: HttpApiBindingConfig, direction: str, instance_config: dict[str, Any]) -> None:
+        """The capability exists in the instance's profile, fits the direction and gets valid parameters."""
+        try:
+            profile = parse_profile(instance_config.get("profile"))
+        except (ValidationError, ProfileError) as exc:
+            raise ValueError(f"The instance has no valid profile: {exc}") from None
+        check_binding(binding_config, direction, profile)

@@ -42,6 +42,8 @@ EXPECTED_USER_BINDING_DELEGATION = {
     # Camera stream sources have no bindings in phase 1 of #1479.
     "GO2RTC": False,
     "HOME_ASSISTANT": False,
+    # Commands go out with the instance's credentials to a foreign service (#1615).
+    "HTTP_API": False,
     "IOBROKER": True,
     "KNX": False,
     "MESSAGE": False,
