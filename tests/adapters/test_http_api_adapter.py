@@ -398,6 +398,46 @@ async def test_a_request_that_cannot_be_rendered_stops_its_loop(mock_bus, server
     assert adapter._errors["price"].code == "httpApiInvalidRequest"
 
 
+async def test_a_value_path_that_cannot_be_rendered_sends_nothing_and_marks_the_value_bad(mock_bus, server):
+    """Review #1618: ${instance.channel} of an optional field left empty must not end the poll unseen."""
+    api = server(ok())
+    cfg = config()
+    cfg["profile"]["instance_fields"]["channel"] = {"required": False}
+    cfg["profile"]["capabilities"]["price"]["value"] = "${instance.channel}.total"
+    adapter = await started(mock_bus, cfg)
+    group = group_of(adapter)
+    group.bindings.append(make_binding({"capability": "price"}))
+    await adapter._poll_loop(group)
+    assert api.requests == []
+    assert adapter._errors["price"].code == "httpApiInvalidRequest"
+    assert [(event.value, event.quality) for event in values(mock_bus)] == [(None, "bad")]
+
+
+async def test_an_answer_that_does_not_decode_marks_the_value_bad_and_polling_goes_on(mock_bus, server, monkeypatch):
+    """Review #1618: a broken gzip answer raised httpx.DecodingError past the error path."""
+    # A stream, not content=: the Response would decode content= at once, in the test
+    server(httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"no gzip")), ok())
+    clock = [1000.0]
+    slept = []
+
+    async def sleep(delay):
+        if slept:
+            raise Stop
+        slept.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
+    monkeypatch.setattr(http_api, "_sleep", sleep)
+    adapter = await started(mock_bus)
+    group = group_of(adapter)
+    group.bindings.append(make_binding({"capability": "price"}))
+    with pytest.raises(Stop):
+        await adapter._poll_loop(group)
+    assert slept == [http_api.BACKOFF_BASE_S]  # the failure went through the backoff
+    assert [event.quality for event in values(mock_bus)] == ["good"]
+    assert "price" not in adapter._errors
+
+
 async def test_a_blocked_target_is_never_contacted(mock_bus, monkeypatch, sleeps):
     """The real URL guard: a loopback target that is not allowlisted is refused."""
     sleeps(1)
@@ -480,9 +520,61 @@ async def test_a_command_goes_to_the_next_address_only_when_it_cannot_have_arriv
         lambda url, **kw: (["https://192.0.2.1/relay/1", "https://192.0.2.2/relay/1"], {"Host": "api.example"}, {}),
     )
     adapter = await started(mock_bus)
-    await adapter.write(make_binding({"capability": "relay", "params": {"relay": 1}}, direction="DEST"), True)
+    binding = make_binding({"capability": "relay", "params": {"relay": 1}}, direction="DEST")
+    if code:
+        with pytest.raises(FetchError):
+            await adapter.write(binding, True)
+    else:
+        await adapter.write(binding, True)
     assert seen == hosts
     assert (adapter._errors["command:relay"].code if code else adapter._errors) == (code or {})
+
+
+async def test_a_get_command_is_not_sent_twice_either(mock_bus, monkeypatch):
+    """Review #1618: a device that switches on a GET must not get it again after a lost answer."""
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.host))
+        raise httpx.ReadTimeout("lost")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(http_api, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(
+        http_api,
+        "build_pinned_url_targets",
+        lambda url, **kw: ([url.replace("api.example", "192.0.2.1"), url.replace("api.example", "192.0.2.2")], {}, {}),
+    )
+    cfg = config()
+    cfg["profile"]["capabilities"]["relay"]["request"] = {"method": "GET", "path": "/relay/${binding.relay}", "query": {"on": "${value}"}}
+    adapter = await started(mock_bus, cfg)
+    with pytest.raises(FetchError):
+        await adapter.write(make_binding({"capability": "relay", "params": {"relay": 1}}, direction="DEST"), True)
+    assert seen == [("GET", "192.0.2.1")]
+
+
+async def test_a_poll_tries_the_next_address_after_a_lost_answer(mock_bus, monkeypatch, sleeps):
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.host)
+        if request.url.host == "192.0.2.1":
+            raise httpx.ReadTimeout("lost")
+        return httpx.Response(200, json={"data": {"price": 0.3}})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(http_api, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(
+        http_api,
+        "build_pinned_url_targets",
+        lambda url, **kw: ([url.replace("api.example", "192.0.2.1"), url.replace("api.example", "192.0.2.2")], {}, {}),
+    )
+    sleeps(1)
+    adapter = await started(mock_bus)
+    group = group_of(adapter, "price")
+    with pytest.raises(Stop):
+        await adapter._poll_loop(group)
+    assert seen == ["192.0.2.1", "192.0.2.2"]
 
 
 async def test_the_client_never_follows_redirects_and_verifies_tls(mock_bus, monkeypatch, sleeps):
@@ -633,7 +725,7 @@ async def test_a_failed_shared_request_fails_every_waiting_poll(mock_bus, device
     adapter = await started(mock_bus, status_file_config(a="/data.jsn"))
     rendered = adapter._render(adapter._cfg.parsed_profile.capabilities["a"], {})
 
-    async def refuse(_rendered):
+    async def refuse(_rendered, **_kw):
         await api.release.wait()
         raise FetchError("httpApiUnreachable", "ConnectError: All connection attempts failed")
 
@@ -667,7 +759,7 @@ async def test_stopping_cancels_a_shared_request_and_tolerates_its_failure(mock_
     waiter = asyncio.create_task(adapter._fetch(hanging, "hanging"))
     await until(lambda: api.requests)
 
-    async def fails_on_cancel(_rendered):
+    async def fails_on_cancel(_rendered, **_kw):
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -766,7 +858,10 @@ async def test_a_failed_command_shows_in_the_status_and_recovers(mock_bus, serve
     server(httpx.Response(500), httpx.Response(204))
     adapter = await started(mock_bus)
     binding = make_binding({"capability": "relay", "params": {"relay": 1}}, direction="DEST")
-    await adapter.write(binding, False)
+    # The failure reaches the WriteRouter too, so it does not take the value as sent (review #1618)
+    with pytest.raises(FetchError) as failed:
+        await adapter.write(binding, False)
+    assert failed.value.code == "httpApiHttpError"
     assert adapter._errors["command:relay"].code == "httpApiHttpError"
     await adapter.write(binding, False)
     assert adapter._errors == {}
@@ -779,7 +874,8 @@ async def test_a_failed_command_shows_in_the_status_and_recovers(mock_bus, serve
 async def test_an_invalid_command_binding_sends_nothing(mock_bus, server, binding_config):
     api = server(httpx.Response(204))
     adapter = await started(mock_bus)
-    await adapter.write(make_binding(binding_config, direction="DEST"), 1)
+    with pytest.raises(FetchError):
+        await adapter.write(make_binding(binding_config, direction="DEST"), 1)
     assert api.requests == []
     assert next(iter(adapter._errors.values())).code == "httpApiInvalidRequest"
 
@@ -789,7 +885,8 @@ async def test_a_command_with_a_non_dict_config_is_reported(mock_bus, server):
     adapter = await started(mock_bus)
     binding = make_binding({}, direction="DEST")
     binding.config = None
-    await adapter.write(binding, 1)
+    with pytest.raises(FetchError):
+        await adapter.write(binding, 1)
     assert "command:?" in adapter._errors
 
 
@@ -815,13 +912,30 @@ async def test_a_command_with_a_non_dict_config_is_reported(mock_bus, server):
         # Exact: through float these would lose their last digit (review #1618)
         (9007199254740993, "INTEGER", 9007199254740993),
         (" -9007199254740993 ", "INTEGER", -9007199254740993),
+        # Integer texts written as a decimal or with an exponent stay exact too (review #1618)
+        ("9007199254740993.0", "INTEGER", 9007199254740993),
+        ("1e3", "INTEGER", 1000),
+        ("-0.0", "INTEGER", 0),
     ],
 )
 def test_coerce(value, data_type, expected):
     assert coerce(value, data_type) == expected
 
 
-@pytest.mark.parametrize(("value", "data_type"), [([1], "FLOAT"), ("maybe", "BOOLEAN"), (True, "FLOAT"), (1.5, "INTEGER"), ("x", "INTEGER")])
+@pytest.mark.parametrize(
+    ("value", "data_type"),
+    [
+        ([1], "FLOAT"),
+        ("maybe", "BOOLEAN"),
+        (True, "FLOAT"),
+        (1.5, "INTEGER"),
+        ("x", "INTEGER"),
+        ("4.5", "INTEGER"),
+        ("nan", "INTEGER"),
+        ("inf", "INTEGER"),
+        ("1e999999999", "INTEGER"),  # refused before int() builds a billion digits
+    ],
+)
 def test_coerce_rejects(value, data_type):
     with pytest.raises((TypeError, ValueError)):
         coerce(value, data_type)
