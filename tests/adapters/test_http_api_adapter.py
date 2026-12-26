@@ -439,6 +439,188 @@ async def test_the_client_never_follows_redirects_and_verifies_tls(mock_bus, mon
     assert seen == {"verify": False, "timeout": http_api.HTTP_TIMEOUT_S, "follow_redirects": False}
 
 
+# ── one request at a time, shared answers ─────────────────────────────────
+
+
+def status_file_config(**paths):
+    """A device with a status file: several capabilities read values of the same answer."""
+    capabilities = {
+        name: {"kind": "poll", "request": {"path": path}, "value": name, "interval_s": 60, "data_type": "INTEGER"} for name, path in paths.items()
+    }
+    capabilities["relay"] = {"kind": "command", "request": {"method": "POST", "path": "/relay", "body": {"on": "${value}"}}}
+    cfg = config(base_url="http://device.local")
+    cfg["profile"] = {"schema": 1, "name": "Device", "version": "1", "capabilities": capabilities}
+    cfg["values"] = {}
+    return cfg
+
+
+class Device:
+    """An async mock device that holds each answer until released and counts open connections."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.requests: list[str] = []
+        self.open = 0
+        self.most_open = 0
+        self.release = asyncio.Event()
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request.url.path)
+        self.open += 1
+        self.most_open = max(self.most_open, self.open)
+        try:
+            await self.release.wait()
+        finally:
+            self.open -= 1
+        return httpx.Response(200, json=self.payload)
+
+
+@pytest.fixture
+def device(monkeypatch):
+    def install(payload):
+        handler = Device(payload)
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(http_api, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+        monkeypatch.setattr(http_api, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
+        return handler
+
+    return install
+
+
+async def until(condition):
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition not reached")
+
+
+async def test_capabilities_reading_one_status_file_share_one_request(mock_bus, device, monkeypatch):
+    """The AC THOR case: ten values of one data.jsn need one request, not ten (a busy device refuses the rest)."""
+    api = device({"a": 1, "b": 2, "c": 3})
+    gate = asyncio.Event()
+
+    async def hold(_delay):
+        await gate.wait()
+
+    monkeypatch.setattr(http_api, "_sleep", hold)
+    adapter = await started(mock_bus, status_file_config(a="/data.jsn", b="/data.jsn", c="/data.jsn"))
+    await adapter.reload_bindings([make_binding({"capability": name}) for name in "abc"])
+    await until(lambda: api.requests)
+    await asyncio.sleep(0.02)
+    assert api.requests == ["/data.jsn"]  # the other two wait for this answer
+    api.release.set()
+    await until(lambda: len(values(mock_bus)) == 3)
+    assert api.requests == ["/data.jsn"]
+    assert sorted(event.value for event in values(mock_bus)) == [1, 2, 3]
+    assert adapter._in_flight == {}
+    await adapter.disconnect()
+
+
+async def test_an_instance_sends_one_request_at_a_time(mock_bus, device, monkeypatch):
+    """Different requests and a command wait for each other instead of opening a second connection."""
+    api = device({"a": 1, "b": 2})
+    gate = asyncio.Event()
+
+    async def hold(_delay):
+        await gate.wait()
+
+    monkeypatch.setattr(http_api, "_sleep", hold)
+    adapter = await started(mock_bus, status_file_config(a="/a.jsn", b="/b.jsn"))
+    await adapter.reload_bindings([make_binding({"capability": "a"}), make_binding({"capability": "b"})])
+    command = asyncio.create_task(adapter.write(make_binding({"capability": "relay"}, direction="DEST"), True))
+    await until(lambda: api.requests)
+    await asyncio.sleep(0.02)
+    assert len(api.requests) == 1  # the others wait for the open connection
+    api.release.set()
+    await command
+    await until(lambda: len(values(mock_bus)) == 2)
+    assert sorted(api.requests) == ["/a.jsn", "/b.jsn", "/relay"]
+    assert api.most_open == 1
+    await adapter.disconnect()
+
+
+async def test_a_poll_shortly_after_a_shared_answer_takes_it(mock_bus, server, monkeypatch):
+    api = server(ok(), ok({"other": 1}))
+    clock = [1000.0]
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
+    adapter = await started(mock_bus)
+    rendered = adapter._render(adapter._cfg.parsed_profile.capabilities["price"], {})
+    fingerprint = rendered.fingerprint()
+    first = await adapter._fetch(rendered, fingerprint)
+    clock[0] += http_api.SHARED_ANSWER_WINDOW_S - 1
+    assert await adapter._fetch(rendered, fingerprint) == first
+    assert len(api.requests) == 1
+    clock[0] += 1  # the window has passed: a request of its own
+    assert await adapter._fetch(rendered, fingerprint) == b'{"other":1}'
+    assert len(api.requests) == 2
+
+
+async def test_old_shared_answers_are_dropped(mock_bus, server, monkeypatch):
+    server(ok())
+    monkeypatch.setattr(http_api, "_now", lambda: 1000.0)
+    adapter = await started(mock_bus)
+    adapter._recent = {"old": (1000.0 - http_api.SHARED_ANSWER_WINDOW_S, b"x"), "young": (999.0, b"y")}
+    rendered = adapter._render(adapter._cfg.parsed_profile.capabilities["price"], {})
+    await adapter._fetch(rendered, "fp")
+    assert sorted(adapter._recent) == ["fp", "young"]
+
+
+async def test_a_failed_shared_request_fails_every_waiting_poll(mock_bus, device, monkeypatch):
+    api = device({})
+    adapter = await started(mock_bus, status_file_config(a="/data.jsn"))
+    rendered = adapter._render(adapter._cfg.parsed_profile.capabilities["a"], {})
+
+    async def refuse(_rendered):
+        await api.release.wait()
+        raise FetchError("httpApiUnreachable", "ConnectError: All connection attempts failed")
+
+    monkeypatch.setattr(adapter, "_send", refuse)
+    waiting = [asyncio.create_task(adapter._fetch(rendered, "fp")) for _ in range(3)]
+    await until(lambda: "fp" in adapter._in_flight)
+    api.release.set()
+    results = await asyncio.gather(*waiting, return_exceptions=True)
+    assert all(isinstance(result, FetchError) and result.code == "httpApiUnreachable" for result in results)
+    assert adapter._in_flight == {} and adapter._recent == {}  # a failure is never shared later
+
+
+async def test_a_stopping_poll_does_not_cancel_the_shared_request(mock_bus, device):
+    api = device({"a": 1})
+    adapter = await started(mock_bus, status_file_config(a="/data.jsn"))
+    rendered = adapter._render(adapter._cfg.parsed_profile.capabilities["a"], {})
+    leaving, staying = (asyncio.create_task(adapter._fetch(rendered, "fp")) for _ in range(2))
+    await until(lambda: api.requests)
+    leaving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leaving
+    api.release.set()
+    assert json.loads(await staying) == {"a": 1}
+
+
+async def test_stopping_cancels_a_shared_request_and_tolerates_its_failure(mock_bus, device, monkeypatch):
+    api = device({"a": 1})
+    adapter = await started(mock_bus, status_file_config(a="/data.jsn", b="/b.jsn"))
+    capabilities = adapter._cfg.parsed_profile.capabilities
+    hanging = adapter._render(capabilities["a"], {})
+    waiter = asyncio.create_task(adapter._fetch(hanging, "hanging"))
+    await until(lambda: api.requests)
+
+    async def fails_on_cancel(_rendered):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise FetchError("httpApiUnreachable", "gone") from None
+
+    monkeypatch.setattr(adapter, "_send", fails_on_cancel)
+    failing = asyncio.create_task(adapter._fetch(adapter._render(capabilities["b"], {}), "failing"))
+    await until(lambda: len(adapter._in_flight) == 2)
+    await adapter._stop_tasks()
+    assert adapter._in_flight == {}
+    waiter.cancel()
+    failing.cancel()
+    await asyncio.gather(waiter, failing, return_exceptions=True)
+
+
 # ── status ────────────────────────────────────────────────────────────────
 
 

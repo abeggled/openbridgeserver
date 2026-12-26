@@ -575,6 +575,11 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
 ### Abfragen, Zwischenspeicher und Fehler
 
 - Verknüpfungen auf dieselbe Fähigkeit mit denselben Parametern teilen sich **eine** Anfrage.
+- Fragen mehrere Fähigkeiten zur selben Zeit dieselbe Anfrage ab, etwa mehrere Werte aus
+  einer Statusdatei eines Geräts, schickt OBS sie nur **einmal** und liest alle Werte aus
+  derselben Antwort.
+- Eine Instanz schickt **eine Anfrage nach der anderen**, nie mehrere gleichzeitig. Kleine
+  Geräte im lokalen Netz lehnen eine zweite Verbindung oft ab, solange die erste offen ist.
 - Die letzte Antwort jeder Fähigkeit wird gespeichert und **übersteht einen Neustart**. Nach
   dem Start liefert OBS zuerst den gespeicherten Wert und fragt erst nach Ablauf des
   Intervalls neu ab. So verbraucht ein Neustart kein Kontingent der API.
