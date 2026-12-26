@@ -256,8 +256,12 @@ async def test_importing_a_profile_into_an_instance(client, auth_headers):
 
     without_token = await client.post(f"{BASE}/{instance_id}/http-api/profile", json={"profile": _profile()}, headers=auth_headers)
     assert without_token.status_code == 422 and "token is required" in without_token.text
+    # The instance has a profile already: its objects are offered, none is preselected (review #1620)
+    assert [(item["object_id"], item["proposed"]) for item in body["objects"]] == [("power_0", False), ("switch_0", False)]
     applied = await client.post(
-        f"{BASE}/{instance_id}/http-api/profile", json={"profile": _profile(), "values": {"token": SECRET}}, headers=auth_headers
+        f"{BASE}/{instance_id}/http-api/profile",
+        json={"profile": _profile(), "values": {"token": SECRET}, "objects": ["power_0", "switch_0"]},
+        headers=auth_headers,
     )
     assert applied.status_code == 200, applied.text
     assert applied.json()["created"] == 2
@@ -308,6 +312,37 @@ async def test_an_update_offers_new_objects_and_guards_used_capabilities(client,
     assert offered["created"] == 1
 
 
+async def test_an_update_without_object_links_creates_nothing_unchosen(client, auth_headers):
+    """Review #1620: no object was ever created from version 1; the update to 2 must not create one on its own."""
+    instance_id = await _instance(client, auth_headers, profile=_profile(objects={}))
+    preview = (
+        await client.post(f"{BASE}/{instance_id}/http-api/profile-preview", json={"profile": _profile(version="2.0")}, headers=auth_headers)
+    ).json()
+    assert [item["proposed"] for item in preview["objects"]] == [False, False]
+    applied = await client.post(f"{BASE}/{instance_id}/http-api/profile", json={"profile": _profile(version="2.0")}, headers=auth_headers)
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["created"] == 0
+    assert await _bindings(client, auth_headers, instance_id) == []
+
+
+async def test_an_update_that_refuses_a_binding_s_parameters_needs_a_confirmation(client, auth_headers):
+    """Review #1620: the capability stays, but relay=0 drops out of the options."""
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    update = _profile(version="2.0", binding_fields={"relay": {"type": "integer", "options": [1], "default": 1}}, objects={})
+
+    preview = (await client.post(f"{BASE}/{instance_id}/http-api/profile-preview", json={"profile": update}, headers=auth_headers)).json()
+    assert [(item["capability"], item["reason"]) for item in preview["affected_bindings"]] == [("power", "params.relay: not one of the options")]
+    assert preview["capabilities"][0]["change"] == "unchanged"
+
+    refused = await client.post(f"{BASE}/{instance_id}/http-api/profile", json={"profile": update}, headers=auth_headers)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "capabilitiesInUse"
+    applied = await client.post(
+        f"{BASE}/{instance_id}/http-api/profile", json={"profile": update, "confirm_removed_capabilities": True}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+
+
 async def test_an_enabled_instance_restarts_with_the_new_profile(client, auth_headers):
     instance_id = await _instance(client, auth_headers)
     assert (await client.patch(f"{BASE}/{instance_id}", json={"enabled": True}, headers=auth_headers)).status_code == 200
@@ -331,7 +366,9 @@ async def test_round_trip_export_import_on_a_second_instance(client, auth_header
     minimal = {"schema": 1, "name": "Neu", "version": "0", "capabilities": {"x": {"kind": "poll", "request": {"path": "/x"}, "interval_s": 60}}}
     second = await _instance(client, auth_headers, profile=minimal, values={})
     applied = await client.post(
-        f"{BASE}/{second}/http-api/profile", json={"profile": exported, "values": {"token": "other-token"}}, headers=auth_headers
+        f"{BASE}/{second}/http-api/profile",
+        json={"profile": exported, "values": {"token": "other-token"}, "objects": ["power_0", "switch_0"]},
+        headers=auth_headers,
     )
     assert applied.status_code == 200, applied.text
 

@@ -102,7 +102,7 @@
         </div>
         <input
           v-else
-          :type="field.secret ? 'password' : (field.type === 'string' ? 'text' : 'number')"
+          :type="fieldInputType(field)"
           :step="field.type === 'integer' ? '1' : 'any'"
           :value="values[field.name] ?? ''"
           class="input"
@@ -122,6 +122,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
 import HttpApiProfileCatalog from '@/components/adapters/HttpApiProfileCatalog.vue'
+import { fieldInputType, fieldValue } from './httpApiFields'
 
 const props = defineProps({
   modelValue: { type: Object, default: () => ({}) },
@@ -196,11 +197,7 @@ function onProfileText(text, source = undefined) {
 }
 
 function setValue(field, raw) {
-  let value = raw
-  if (field.type === 'integer' || field.type === 'number') {
-    value = raw === '' ? null : Number(raw)
-  }
-  patch({ values: { ...values.value, [field.name]: value } })
+  patch({ values: { ...values.value, [field.name]: fieldValue(field, raw) } })
 }
 
 const catalogOpen = ref(false)
