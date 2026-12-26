@@ -8,6 +8,11 @@ const api = vi.hoisted(() => ({
   httpApiExportProfile: vi.fn(),
   httpApiProfilePreview: vi.fn(),
   httpApiApplyProfile: vi.fn(),
+  httpApiFixtures: vi.fn(),
+  httpApiCatalog: vi.fn(),
+  httpApiCatalogEntry: vi.fn(),
+  httpApiCatalogSettings: vi.fn(),
+  httpApiSaveCatalogSettings: vi.fn(),
 }))
 vi.mock('@/api/client', () => ({ adapterApi: api }))
 
@@ -280,5 +285,91 @@ describe('HttpApiProfileSharing import and update', () => {
     await input.trigger('change')
     await flushPromises()
     expect(api.httpApiProfilePreview).not.toHaveBeenCalled()
+  })
+})
+
+describe('HttpApiProfileSharing test data (#1627)', () => {
+  const FIXTURES = { schema: 1, timezone: 'Europe/Zurich', answers: [{ capability: 'power', params: {}, fetched_at: '2026-12-26T14:40:00+01:00', body: { apower: 12 } }] }
+
+  it('shows the trimmed test data and what has no answer yet, then downloads it', async () => {
+    api.httpApiFixtures.mockResolvedValue({ data: { fixtures: FIXTURES, missing: ['energy', 'temp'] } })
+    const createObjectURL = vi.fn(() => 'blob:x')
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const wrapper = await mountIt({ isAdmin: false })
+    await wrapper.find('[data-testid="http-api-fixtures"]').trigger('click')
+    await flushPromises()
+    const shown = wrapper.find('[data-testid="http-api-fixtures-preview"]')
+    expect(shown.text()).toContain('"apower": 12')
+    expect(wrapper.find('[data-testid="http-api-fixtures-missing"]').text()).toContain('energy, temp')
+    await wrapper.find('[data-testid="http-api-fixtures-download"]').trigger('click')
+    expect(click).toHaveBeenCalled()
+    expect(JSON.parse(await createObjectURL.mock.calls[0][0].text())).toEqual(FIXTURES)
+    await wrapper.find('[data-testid="http-api-fixtures-close"]').trigger('click')
+    expect(wrapper.find('[data-testid="http-api-fixtures-preview"]').exists()).toBe(false)
+    vi.unstubAllGlobals()
+  })
+
+  it('cannot download test data without an answer', async () => {
+    api.httpApiFixtures.mockResolvedValue({ data: { fixtures: { ...FIXTURES, answers: [] }, missing: [] } })
+    const wrapper = await mountIt()
+    await wrapper.find('[data-testid="http-api-fixtures"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="http-api-fixtures-missing"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="http-api-fixtures-download"]').element.disabled).toBe(true)
+  })
+
+  it('names a secret that stops the export', async () => {
+    api.httpApiFixtures.mockRejectedValue(Object.assign(new Error('x'), {
+      response: { data: { detail: { code: 'secretInFixtures', message: 'm', params: { where: 'answers[0].body.token' } } } },
+    }))
+    const wrapper = await mountIt()
+    await wrapper.find('[data-testid="http-api-fixtures"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="http-api-profile-error"]').text()).toContain('answers[0].body.token')
+  })
+})
+
+describe('HttpApiProfileSharing catalog (#1627)', () => {
+  beforeEach(() => {
+    api.httpApiCatalog.mockResolvedValue({ data: { enabled: true, url: 'https://c/index.json', entries: [] } })
+    api.httpApiCatalogSettings.mockResolvedValue({ data: { enabled: true, url: 'https://c/index.json' } })
+  })
+
+  it('offers the catalog only to admins', async () => {
+    expect((await mountIt({ isAdmin: false })).find('[data-testid="http-api-catalog-open"]').exists()).toBe(false)
+    const wrapper = await mountIt()
+    await wrapper.find('[data-testid="http-api-catalog-open"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="http-api-catalog"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="http-api-catalog-open"]').trigger('click')
+    expect(wrapper.find('[data-testid="http-api-catalog"]').exists()).toBe(false)
+  })
+
+  it('previews a catalog profile and takes it over with its source', async () => {
+    const source = { id: 'acme/shelly', sha256: 'b'.repeat(64) }
+    api.httpApiProfilePreview.mockResolvedValue({ data: preview({ affected_bindings: [], missing_values: [] }) })
+    api.httpApiApplyProfile.mockResolvedValue({ data: { preview: preview(), created: 0, errors: [] } })
+    const wrapper = await mountIt()
+    await wrapper.find('[data-testid="http-api-catalog-open"]').trigger('click')
+    await flushPromises()
+    wrapper.findComponent({ name: 'HttpApiProfileCatalog' }).vm.$emit('pick', { profile: PROFILE, source })
+    await flushPromises()
+    expect(api.httpApiProfilePreview).toHaveBeenCalledWith('inst-1', { profile: PROFILE })
+    expect(wrapper.find('[data-testid="http-api-preview-from-catalog"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="http-api-apply"]').trigger('click')
+    await flushPromises()
+    expect(api.httpApiApplyProfile.mock.calls[0][1]).toMatchObject({ profile: PROFILE, catalog: source })
+  })
+
+  it('takes a file over without a catalog source', async () => {
+    api.httpApiProfilePreview.mockResolvedValue({ data: preview({ affected_bindings: [], missing_values: [] }) })
+    api.httpApiApplyProfile.mockResolvedValue({ data: { preview: preview(), created: 0, errors: [] } })
+    const wrapper = await mountIt()
+    await choose(wrapper, JSON.stringify(PROFILE))
+    expect(wrapper.find('[data-testid="http-api-preview-from-catalog"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="http-api-apply"]').trigger('click')
+    await flushPromises()
+    expect(api.httpApiApplyProfile.mock.calls[0][1]).not.toHaveProperty('catalog')
   })
 })

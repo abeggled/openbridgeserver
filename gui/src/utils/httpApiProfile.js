@@ -40,3 +40,16 @@ export function httpApiParams(profile, params) {
   }
   return out
 }
+
+// The text of a failed sharing or catalog request (#1617, #1627): a known code under
+// adapters.httpApi.sharing.error, else the server's message, else the fallback key.
+export function httpApiErrorText(e, t, fallbackKey) {
+  const detail = e?.response?.data?.detail
+  if (detail && typeof detail === 'object' && !Array.isArray(detail) && detail.code) {
+    const key = `adapters.httpApi.sharing.error.${detail.code}`
+    const text = t(key, detail.params || {})
+    return text === key ? detail.message : text
+  }
+  if (Array.isArray(detail)) return detail.map(d => d?.msg ?? String(d)).join('; ') || t(fallbackKey)
+  return typeof detail === 'string' && detail ? detail : t(fallbackKey)
+}

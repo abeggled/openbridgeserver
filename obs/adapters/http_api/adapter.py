@@ -46,10 +46,12 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 
 from obs.adapters.base import AdapterBase, AdapterDelegationCapability
 from obs.adapters.http_api.cache import CachedResponse, ResponseCache
+from obs.adapters.http_api.catalog import ProfileOrigin
 from obs.adapters.http_api.profile import (
     IDENTIFIER_PATTERN,
     MIN_POLL_INTERVAL_S,
     Capability,
+    CurrentSlot,
     HttpApiProfile,
     ProfileError,
     Scalar,
@@ -94,6 +96,8 @@ class HttpApiAdapterConfig(BaseModel):
     verify_tls: bool = True
     profile: dict[str, Any]
     values: dict[str, Scalar | None] = Field(default_factory=dict)
+    #: The catalog entry the profile was taken from (#1627); None for a profile from a file or typed in.
+    profile_origin: ProfileOrigin | None = None
 
     _parsed: HttpApiProfile = PrivateAttr()
     _values: dict[str, Any] = PrivateAttr()
@@ -231,6 +235,56 @@ def _retry_after(header: str | None) -> float | None:
         except (TypeError, ValueError, OverflowError):
             return None
     return min(max(seconds, 0.0), MAX_RETRY_AFTER_S)
+
+
+def parse_answer(capability: Capability, body: bytes) -> Any:
+    """The answer as the capability reads it: the text itself, or the parsed JSON."""
+    if capability.response == "text":
+        return body.decode("utf-8", errors="replace")
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        raise FetchError("httpApiInvalidJson", "The answer is no JSON") from None
+
+
+def series_slots(selector: CurrentSlot, data: Any, context: Context, tz: tzinfo) -> list[Slot]:
+    """The slots of the series a ``current_slot`` capability reads (#1616)."""
+    spec = selector.slot
+    rendered_spec = spec.model_copy(
+        update={name: render_text(path, context) for name in ("start", "end", "duration_field") if (path := getattr(spec, name))}
+    )
+    try:
+        return read_slots(data, [render_text(path, context) for path in selector.series_paths()], rendered_spec, tz)
+    except SeriesError as exc:
+        raise FetchError("httpApiSeriesInvalid", str(exc), {"error": str(exc)}) from None
+
+
+def value_at(capability: Capability, data: Any, context: Context, slots: list[Slot], now: float) -> Any:
+    """The value a parsed answer gives at *now*; *slots* are its series' slots, if it reads one."""
+    if capability.response == "text":
+        return coerce(data, capability.data_type)
+    if capability.current_slot is not None:
+        slot = current_slot(slots, now)
+        if slot is None:
+            raise FetchError("httpApiNoCurrentData", "No entry of the series covers the current time: no current data")
+        data, path = slot.entry, render_text(capability.current_slot.value, context)
+    else:
+        path = render_text(capability.value, context)
+    try:
+        raw = extract_json_path(data, path)
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise FetchError("httpApiValueNotFound", f"No value at {path!r}", {"path": path}) from None
+    try:
+        return coerce(raw, capability.data_type)
+    except (TypeError, ValueError) as exc:
+        raise FetchError("httpApiValueType", str(exc), {"path": path, "type": capability.data_type}) from None
+
+
+def evaluate_answer(capability: Capability, body: bytes, context: Context, tz: tzinfo, now: float) -> Any:
+    """The value an answer gives at *now*, as a poll would deliver it; raises ``FetchError``."""
+    data = parse_answer(capability, body)
+    slots = series_slots(capability.current_slot, data, context, tz) if capability.current_slot is not None else []
+    return value_at(capability, data, context, slots, now)
 
 
 @dataclass
@@ -521,43 +575,15 @@ class HttpApiAdapter(AdapterBase):
 
     def _evaluate(self, group: PollGroup, body: bytes, now: float) -> Any:
         capability = group.capability
-        if capability.response == "text":
-            return coerce(body.decode("utf-8", errors="replace"), capability.data_type)
-        try:
-            data = json.loads(body)
-        except (ValueError, RecursionError):
-            raise FetchError("httpApiInvalidJson", "The answer is no JSON") from None
+        data = parse_answer(capability, body)
         context = self._context(group.params, now)
         if capability.current_slot is not None:
-            data, path = self._current_entry(group, data, context, now)
-        else:
-            path = render_text(capability.value, context)
-        try:
-            raw = extract_json_path(data, path)
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise FetchError("httpApiValueNotFound", f"No value at {path!r}", {"path": path}) from None
-        try:
-            return coerce(raw, capability.data_type)
-        except (TypeError, ValueError) as exc:
-            raise FetchError("httpApiValueType", str(exc), {"path": path, "type": capability.data_type}) from None
-
-    def _current_entry(self, group: PollGroup, data: Any, context: Context, now: float) -> tuple[Any, str]:
-        """The entry whose slot holds now, and the rendered value path within it."""
-        selector = group.capability.current_slot
-        assert selector is not None
-        spec = selector.slot
-        rendered_spec = spec.model_copy(
-            update={name: render_text(path, context) for name in ("start", "end", "duration_field") if (path := getattr(spec, name))}
-        )
-        try:
-            group.slots = read_slots(data, [render_text(path, context) for path in selector.series_paths()], rendered_spec, self._tz)
-        except SeriesError as exc:
-            group.slots = []
-            raise FetchError("httpApiSeriesInvalid", str(exc), {"error": str(exc)}) from None
-        slot = current_slot(group.slots, now)
-        if slot is None:
-            raise FetchError("httpApiNoCurrentData", "No entry of the series covers the current time: no current data")
-        return slot.entry, render_text(selector.value, context)
+            try:
+                group.slots = series_slots(capability.current_slot, data, context, self._tz)
+            except FetchError:
+                group.slots = []
+                raise
+        return value_at(capability, data, context, group.slots, now)
 
     async def _deliver(self, group: PollGroup, now: float | None = None) -> None:
         assert group.body is not None

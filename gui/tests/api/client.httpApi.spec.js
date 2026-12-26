@@ -43,3 +43,25 @@ describe('adapterApi HTTP_API sharing routes (#1617)', () => {
     ])
   })
 })
+
+describe('adapterApi HTTP_API catalog routes (#1627)', () => {
+  it('calls the catalog, entry, test data and settings routes', async () => {
+    const { adapterApi } = await import('@/api/client')
+
+    await adapterApi.httpApiFixtures('i-1')
+    await adapterApi.httpApiCatalog('i-1')
+    await adapterApi.httpApiCatalog('i-1', true)
+    await adapterApi.httpApiCatalogEntry('i-1', 'my-pv/ac-thor-9s')
+    await adapterApi.httpApiCatalogSettings()
+    await adapterApi.httpApiSaveCatalogSettings({ enabled: false, url: 'https://x/index.json' })
+
+    expect(api.get.mock.calls).toEqual([
+      ['/adapters/instances/i-1/http-api/fixtures'],
+      ['/adapters/instances/i-1/http-api/catalog', { params: {} }],
+      ['/adapters/instances/i-1/http-api/catalog', { params: { refresh: true } }],
+      ['/adapters/instances/i-1/http-api/catalog-entry', { params: { id: 'my-pv/ac-thor-9s' } }],
+      ['/adapters/http-api/catalog-settings'],
+    ])
+    expect(api.put).toHaveBeenCalledWith('/adapters/http-api/catalog-settings', { enabled: false, url: 'https://x/index.json' })
+  })
+})

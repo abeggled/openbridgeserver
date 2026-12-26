@@ -1,0 +1,267 @@
+"""Test data for shared HTTP_API profiles (#1627, RFC #1503 decision 5).
+
+A profile in the community repository brings recorded answers of its device,
+so its CI can check that every object finds its value. Such an answer is
+private by nature: a device's status file holds its serial number, its IP
+addresses, the name of the wireless network. So OBS never hands out an answer
+as it came, only **trimmed to the values the profile reads**:
+
+* a ``value`` path keeps exactly that value;
+* a ``current_slot`` series keeps its entries, each with only the value and
+  slot fields the profile reads;
+* a text answer is the value itself.
+
+Like the profile export, it refuses when the value of a secret instance field or
+the base URL still sits in the result.
+
+``fixtures.json``::
+
+    {"schema": 1, "timezone": "Europe/Zurich",
+     "answers": [{"capability": "power", "params": {}, "fetched_at": "2026-12-26T14:40:00+01:00", "body": {...}}]}
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from collections.abc import Callable
+from datetime import datetime, tzinfo
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from obs.adapters.http_api.adapter import FetchError, HttpApiAdapterConfig, HttpApiBindingConfig, PollGroup, check_binding, evaluate_answer
+from obs.adapters.http_api.cache import CachedResponse
+from obs.adapters.http_api.profile import Capability, HttpApiProfile, ProfileError, Scalar, check_values
+from obs.adapters.http_api.render import Context, render_text, secret_values
+from obs.adapters.http_api.series import local_date
+from obs.adapters.http_api.sharing import ExportError, json_texts
+from obs.core.json_path import extract_json_path
+
+FIXTURES_SCHEMA_VERSION = 1
+MAX_FIXTURES_BYTES = 2_000_000
+_BRACKET_INDEX = re.compile(r"\[(\d+)\]")
+_STRICT = ConfigDict(extra="forbid")
+
+
+class Answer(BaseModel):
+    model_config = _STRICT
+
+    capability: str
+    params: dict[str, Scalar | None] = Field(default_factory=dict)
+    fetched_at: AwareDatetime
+    body: Any
+
+
+class Fixtures(BaseModel):
+    model_config = _STRICT
+
+    schema_: Literal[1] = Field(alias="schema")
+    timezone: str
+    answers: list[Answer] = Field(max_length=256)
+
+    @field_validator("timezone")
+    @classmethod
+    def _zone(cls, name: str) -> str:
+        try:
+            ZoneInfo(name)
+        except (KeyError, ValueError) as exc:  # ZoneInfoNotFoundError is a KeyError
+            raise ValueError(f"Unknown time zone {name!r}") from exc
+        return name
+
+
+class FixturesExport(BaseModel):
+    fixtures: dict[str, Any]
+    #: Capabilities of the profile's objects and bindings without a stored answer yet.
+    missing: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Trimming
+# ---------------------------------------------------------------------------
+
+
+def _parts(path: str) -> list[str]:
+    return [part for part in _BRACKET_INDEX.sub(r".\1", path).split(".") if part]
+
+
+def _take(source: Any, parts: list[str], target: Any, leaf: Callable[[Any], Any] = copy.deepcopy) -> Any:
+    """*target* with the value at *parts* of *source* added, in the shape of *source*; a missing path adds nothing.
+
+    In a list the other items become ``null``, so an index still points to its item.
+    """
+    if not parts:
+        return leaf(source)
+    key, rest = parts[0], parts[1:]
+    if isinstance(source, dict):
+        if key not in source:
+            return target
+        base = target if isinstance(target, dict) else {}
+        base[key] = _take(source[key], rest, base.get(key), leaf)
+        return base
+    if isinstance(source, list) and key.isdigit() and int(key) < len(source):
+        base = target if isinstance(target, list) else [None] * len(source)
+        base[int(key)] = _take(source[int(key)], rest, base[int(key)], leaf)
+        return base
+    return target
+
+
+def _keep(source: Any, path: str, target: Any, leaf: Callable[[Any], Any] = copy.deepcopy) -> Any:
+    """*target* with the value at *path* of *source*, if there is one: a missing path leaves no empty step behind."""
+    try:
+        extract_json_path(source, path)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return target
+    return _take(source, _parts(path), target, leaf)
+
+
+def _trim_entry(entry: Any, paths: list[str]) -> Any:
+    result: Any = None
+    for path in paths:
+        result = _keep(entry, path, result)
+    return result
+
+
+def trim_answer(capability: Capability, data: Any, context: Context) -> Any:
+    """Only what *capability* reads of the parsed answer *data*."""
+    if capability.response == "text":
+        return data
+    selector = capability.current_slot
+    if selector is None:
+        return _keep(data, render_text(capability.value, context), None)
+    entry_paths = [render_text(path, context) for path in (selector.value, *selector.slot.paths())]
+
+    def series(container: Any) -> Any:
+        if isinstance(container, list):
+            return [_trim_entry(entry, entry_paths) for entry in container]
+        if isinstance(container, dict):
+            return {key: _trim_entry(entry, entry_paths) for key, entry in container.items()}
+        return copy.deepcopy(container)
+
+    result: Any = None
+    for path in selector.series_paths():
+        result = _keep(data, render_text(path, context), result, series)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+
+
+def _groups(profile: HttpApiProfile, bindings: list[tuple[str, dict[str, Any]]]) -> list[PollGroup]:
+    """Every capability with parameters that the instance polls or one of its objects would poll."""
+    groups: dict[str, PollGroup] = {}
+    for obj in profile.objects.values():
+        capability = profile.capabilities[obj.capability]
+        if capability.kind == "poll":
+            group = PollGroup(obj.capability, capability, check_values(profile.binding_fields, dict(obj.params), "params"))
+            groups.setdefault(group.key, group)
+    for direction, config in bindings:
+        try:
+            binding = HttpApiBindingConfig(**config)
+            capability, params = check_binding(binding, direction, profile)
+        except (ValidationError, ProfileError, TypeError):
+            continue  # the adapter skips it as well
+        if capability.kind == "poll":
+            group = PollGroup(binding.capability, capability, params)
+            groups.setdefault(group.key, group)
+    return list(groups.values())
+
+
+def export_fixtures(
+    config: dict[str, Any], bindings: list[tuple[str, dict[str, Any]]], cached: dict[str, CachedResponse], tz: tzinfo
+) -> FixturesExport:
+    """The instance's last answers, trimmed; *bindings* are (direction, config), *cached* is keyed like the poll groups."""
+    try:
+        parsed = HttpApiAdapterConfig(**config)
+    except (ValidationError, ProfileError, TypeError) as exc:
+        raise ExportError("invalidProfile", f"The instance has no valid profile: {exc}") from None
+    profile = parsed.parsed_profile
+    answers, missing = [], []
+    for group in _groups(profile, bindings):
+        entry = cached.get(group.key)
+        if entry is None:
+            missing.append(group.capability_id)
+            continue
+        context = Context(parsed.resolved_values, group.params, today=local_date(entry.fetched_at, tz))
+        if group.capability.response == "text":
+            data: Any = entry.body.decode("utf-8", errors="replace")
+        else:
+            try:
+                data = json.loads(entry.body)
+            except (ValueError, RecursionError):
+                missing.append(group.capability_id)
+                continue
+        answers.append(
+            {
+                "capability": group.capability_id,
+                "params": group.params,
+                "fetched_at": datetime.fromtimestamp(entry.fetched_at, tz).isoformat(timespec="seconds"),
+                "body": trim_answer(group.capability, data, context),
+            }
+        )
+    answers.sort(key=lambda answer: (answer["capability"], json.dumps(answer["params"], sort_keys=True)))
+    fixtures = {"schema": FIXTURES_SCHEMA_VERSION, "timezone": str(getattr(tz, "key", tz)), "answers": answers}
+    secrets = secret_values(profile, parsed.resolved_values)
+    base_url = parsed.base_url.lower()
+    for where, text in json_texts(answers, "answers"):
+        if any(secret in text for secret in secrets):
+            raise ExportError("secretInFixtures", f"{where} contains the value of a secret instance field", {"where": where})
+        if base_url in text.lower():
+            raise ExportError("baseUrlInFixtures", f"{where} contains the base URL of the instance", {"where": where})
+    return FixturesExport(fixtures=fixtures, missing=sorted(set(missing)))
+
+
+# ---------------------------------------------------------------------------
+# Check
+# ---------------------------------------------------------------------------
+
+
+def _body_bytes(capability: Capability, body: Any) -> bytes:
+    if capability.response == "text":
+        return (body if isinstance(body, str) else json.dumps(body)).encode()
+    return json.dumps(body).encode()
+
+
+def check_fixtures(profile: HttpApiProfile, raw: Any) -> tuple[list[str], list[str]]:
+    """(checked, problems): every answer must give a value, and every object of a poll needs an answer.
+
+    Instance values are not known here: a value path may only use instance fields with a default.
+    """
+    try:
+        fixtures = Fixtures.model_validate(raw)
+    except ValidationError as exc:
+        return [], [f"fixtures: {exc}"]
+    tz = ZoneInfo(fixtures.timezone)
+    defaults = {name: field.default for name, field in profile.instance_fields.items() if field.default is not None}
+    checked: list[str] = []
+    problems: list[str] = []
+    answered: set[tuple[str, str]] = set()
+    for number, answer in enumerate(fixtures.answers):
+        where = f"answers[{number}] {answer.capability}"
+        capability = profile.capabilities.get(answer.capability)
+        if capability is None or capability.kind != "poll":
+            problems.append(f"{where}: the profile has no poll {answer.capability!r}")
+            continue
+        try:
+            params = check_values(profile.binding_fields, dict(answer.params), "params")
+            now = answer.fetched_at.timestamp()
+            value = evaluate_answer(capability, _body_bytes(capability, answer.body), Context(defaults, params, today=local_date(now, tz)), tz, now)
+        except FetchError as exc:
+            problems.append(f"{where}: {exc.detail}")
+            continue
+        except (ProfileError, TypeError, ValueError) as exc:
+            problems.append(f"{where}: {exc}")
+            continue
+        answered.add((answer.capability, json.dumps(params, sort_keys=True)))
+        checked.append(f"{where} = {value!r}")
+    for object_id, obj in profile.objects.items():
+        if profile.capabilities[obj.capability].kind != "poll":
+            continue
+        params = check_values(profile.binding_fields, dict(obj.params), "params")
+        if (obj.capability, json.dumps(params, sort_keys=True)) not in answered:
+            problems.append(f"objects.{object_id}: no answer of {obj.capability!r} with these parameters gives a value")
+    return checked, problems

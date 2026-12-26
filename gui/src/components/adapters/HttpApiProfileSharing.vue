@@ -32,18 +32,42 @@
           <Spinner v-if="busy === 'export'" size="xs" color="slate" />
           {{ $t('adapters.httpApi.sharing.export') }}
         </button>
+        <button class="btn-secondary btn-sm" :disabled="busy !== null" data-testid="http-api-fixtures" @click="loadFixtures">
+          <Spinner v-if="busy === 'fixtures'" size="xs" color="slate" />
+          {{ $t('adapters.httpApi.fixtures.export') }}
+        </button>
         <template v-if="isAdmin">
           <button class="btn-secondary btn-sm" :disabled="busy !== null" data-testid="http-api-import" @click="fileInput?.click()">
             {{ $t('adapters.httpApi.sharing.import') }}
           </button>
           <input ref="fileInput" type="file" accept=".json,application/json" class="hidden" data-testid="http-api-import-file" @change="onFile" />
+          <button class="btn-secondary btn-sm" :disabled="busy !== null" data-testid="http-api-catalog-open" @click="catalogOpen = !catalogOpen">
+            {{ $t('adapters.httpApi.catalog.open') }}
+          </button>
         </template>
+      </div>
+      <HttpApiProfileCatalog v-if="isAdmin && catalogOpen" :instance="instance" @pick="onCatalogPick" />
+
+      <!-- Test data for a shared profile: only what the profile reads -->
+      <div v-if="fixtures" class="flex flex-col gap-2 border border-slate-200 dark:border-slate-700 rounded-lg p-3" data-testid="http-api-fixtures-preview">
+        <p class="text-xs text-slate-500">{{ $t('adapters.httpApi.fixtures.hint') }}</p>
+        <p v-if="fixtures.missing.length" class="text-xs text-amber-600 dark:text-amber-400" data-testid="http-api-fixtures-missing">
+          {{ $t('adapters.httpApi.fixtures.missing', { capabilities: fixtures.missing.join(', ') }) }}
+        </p>
+        <pre class="text-xs font-mono bg-slate-100/80 dark:bg-slate-800/40 rounded p-2 max-h-60 overflow-auto">{{ fixturesText }}</pre>
+        <div class="flex items-center gap-3">
+          <button class="btn-secondary btn-sm" data-testid="http-api-fixtures-close" @click="fixtures = null">{{ $t('common.cancel') }}</button>
+          <button class="btn-primary btn-sm ml-auto" :disabled="!fixtures.fixtures.answers.length" data-testid="http-api-fixtures-download" @click="downloadFixtures">
+            {{ $t('adapters.httpApi.fixtures.download') }}
+          </button>
+        </div>
       </div>
       <div v-if="profileError" class="p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-400" data-testid="http-api-profile-error">{{ profileError }}</div>
 
       <!-- Preview of an import or update -->
       <div v-if="preview" class="flex flex-col gap-3 border border-slate-200 dark:border-slate-700 rounded-lg p-3" data-testid="http-api-preview">
         <div class="text-sm">
+          <Badge v-if="candidateSource" variant="info" size="xs" class="mr-1" data-testid="http-api-preview-from-catalog">{{ $t('adapters.httpApi.catalog.fromCatalog') }}</Badge>
           <span class="font-medium">{{ preview.name }}</span>
           <span class="text-slate-500"> {{ versionText }}</span>
           <span v-if="preview.author" class="text-slate-500"> · {{ $t('adapters.httpApi.author', { author: preview.author }) }}</span>
@@ -108,6 +132,8 @@ import { adapterApi } from '@/api/client'
 import Badge from '@/components/ui/Badge.vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
 import Spinner from '@/components/ui/Spinner.vue'
+import HttpApiProfileCatalog from '@/components/adapters/HttpApiProfileCatalog.vue'
+import { httpApiErrorText } from '@/utils/httpApiProfile'
 
 const props = defineProps({
   instance: { type: Object, required: true },
@@ -165,15 +191,7 @@ const Result = defineComponent({
 const busy = ref(null)
 const fileInput = ref(null)
 
-function errorText(e, fallbackKey) {
-  const detail = e?.response?.data?.detail
-  if (detail && typeof detail === 'object' && !Array.isArray(detail) && detail.code) {
-    const key = `adapters.httpApi.sharing.error.${detail.code}`
-    return t(key, detail.params || {}) === key ? detail.message : t(key, detail.params || {})
-  }
-  if (Array.isArray(detail)) return detail.map(d => d?.msg ?? String(d)).join('; ') || t(fallbackKey)
-  return typeof detail === 'string' && detail ? detail : t(fallbackKey)
-}
+const errorText = (e, fallbackKey) => httpApiErrorText(e, t, fallbackKey)
 
 const hasDeleted = list => list.some(o => o.status === 'deleted')
 const proposedOf = list => list.filter(o => o.proposed).map(o => o.object_id)
@@ -226,17 +244,21 @@ function fileName(profile) {
   return `${stem}.json`
 }
 
+function download(data, name) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
 async function exportProfile() {
   busy.value = 'export'
   profileError.value = null
   try {
     const { data } = await adapterApi.httpApiExportProfile(props.instance.id)
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = fileName(data)
-    link.click()
-    URL.revokeObjectURL(url)
+    download(data, fileName(data))
   } catch (e) {
     profileError.value = errorText(e, 'adapters.httpApi.sharing.exportError')
   } finally {
@@ -244,8 +266,34 @@ async function exportProfile() {
   }
 }
 
+// ── test data ───────────────────────────────────────────────────────────
+const fixtures = ref(null)
+// Only shown with test data loaded.
+const fixturesText = computed(() => JSON.stringify(fixtures.value.fixtures, null, 2))
+
+async function loadFixtures() {
+  busy.value = 'fixtures'
+  profileError.value = null
+  fixtures.value = null
+  try {
+    const { data } = await adapterApi.httpApiFixtures(props.instance.id)
+    fixtures.value = data
+  } catch (e) {
+    profileError.value = errorText(e, 'adapters.httpApi.fixtures.error')
+  } finally {
+    busy.value = null
+  }
+}
+
+function downloadFixtures() {
+  download(fixtures.value.fixtures, 'fixtures.json')
+}
+
 // ── import / update ─────────────────────────────────────────────────────
+const catalogOpen = ref(false)
 const candidate = ref(null)
+// The catalog entry the candidate came from; null for a file.
+const candidateSource = ref(null)
 const preview = ref(null)
 const values = reactive({})
 const previewChoice = ref([])
@@ -271,6 +319,7 @@ function requestText(c) {
 
 function resetPreview() {
   candidate.value = null
+  candidateSource.value = null
   preview.value = null
   confirmRemoved.value = false
   previewRestore.value = false
@@ -292,10 +341,15 @@ async function onFile(event) {
     profileError.value = t('adapters.httpApi.profileInvalidJson', { error: e.message })
     return
   }
+  await startPreview(parsed, null)
+}
+
+async function startPreview(profile, source) {
   busy.value = 'preview'
   try {
-    const { data } = await adapterApi.httpApiProfilePreview(props.instance.id, { profile: parsed })
-    candidate.value = parsed
+    const { data } = await adapterApi.httpApiProfilePreview(props.instance.id, { profile })
+    candidate.value = profile
+    candidateSource.value = source
     preview.value = data
     previewChoice.value = proposedOf(data.objects)
   } catch (e) {
@@ -303,6 +357,13 @@ async function onFile(event) {
   } finally {
     busy.value = null
   }
+}
+
+async function onCatalogPick({ profile, source }) {
+  resetPreview()
+  applyResult.value = null
+  profileError.value = null
+  await startPreview(profile, source)
 }
 
 async function apply() {
@@ -316,6 +377,7 @@ async function apply() {
       restore_missing: previewRestore.value,
       confirm_removed_capabilities: confirmRemoved.value,
     }
+    if (candidateSource.value) body.catalog = candidateSource.value
     const { data } = await adapterApi.httpApiApplyProfile(props.instance.id, body)
     applyResult.value = data
     resetPreview()
