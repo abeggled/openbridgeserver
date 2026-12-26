@@ -62,3 +62,9 @@ update_check:
   enabled: true
   repository: abeggled/openbridgeserver
   api_url: https://api.github.com
+
+# Anonymous usage statistics (Settings → Usage statistics in the Admin UI).
+# Off until an administrator agrees in the Admin UI. enabled: false switches
+# them off for good: nothing is sent and the Admin UI does not ask.
+# telemetry:
+#   enabled: false

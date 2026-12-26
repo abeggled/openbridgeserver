@@ -3354,7 +3354,8 @@
       "support": "Support",
       "visuDevices": "Visu devices",
       "visuAlarms": "Visu alarms",
-      "updates": "Updates"
+      "updates": "Updates",
+      "telemetry": "Usage statistics"
     },
     "general": {
       "title": "General settings",
@@ -4356,6 +4357,39 @@
       "openOnGithub": "Open on GitHub"
     },
     "statusLoadError": "The update status could not be loaded.",
+    "retry": "Try again"
+  },
+  "telemetry": {
+    "title": "Anonymous usage statistics",
+    "consent": {
+      "intro": "Help to improve open bridge server: with your consent this installation reports once a day that it exists and what it runs on. Without consent nothing is sent. Names, addresses, data points or settings are never transmitted.",
+      "revocable": "You can change this at any time under Settings → Usage statistics.",
+      "decline": "No, send nothing",
+      "accept": "Agree",
+      "later": "Later"
+    },
+    "basic": {
+      "label": "Basic",
+      "hint": "Version, kind of installation (Docker, LXC, native), processor architecture, operating system and Python version."
+    },
+    "features": {
+      "label": "Feature usage",
+      "hint": "Additionally the adapter types in use, the kind of history backend and rough size classes for data points and logic sheets. Requires “Basic”."
+    },
+    "preview": {
+      "show": "Show transmitted data",
+      "hide": "Hide transmitted data",
+      "error": "The preview could not be loaded.",
+      "noId": "The random installation ID is only created once you agree."
+    },
+    "installationId": "Installation ID",
+    "resetId": "Reset ID",
+    "lastSent": "Last transmission",
+    "never": "None yet",
+    "endpoint": "Recipient",
+    "locked": "Disabled by configuration (telemetry.enabled: false). Nothing is sent.",
+    "loadError": "The status could not be loaded.",
+    "saveError": "The change could not be saved. Please try again.",
     "retry": "Try again"
   },
   "knxHealth": {

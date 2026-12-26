@@ -100,6 +100,9 @@ VOLUME ["/data"]
 ENV OBS_DATABASE__PATH=/data/obs.db \
     OBS_CONFIG=/data/config.yaml
 
+# Tells OBS how it was installed (obs/core/platform_info.py)
+ENV OBS_INSTALL_KIND=docker
+
 EXPOSE 8080
 
 # The entrypoint generates the per-instance JWT secret on first start and then

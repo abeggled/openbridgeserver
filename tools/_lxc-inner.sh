@@ -158,6 +158,7 @@ cp    scripts/obs-admin   "$ROOTFS/opt/obs/"
 cp    scripts/obs-onewire-configure.sh scripts/obs-onewire-should-run.sh "$ROOTFS/opt/obs/"
 chmod +x "$ROOTFS/opt/obs/obs-onewire-configure.sh" "$ROOTFS/opt/obs/obs-onewire-should-run.sh"
 echo "$VERSION" | tee "$ROOTFS/opt/obs/version" > /dev/null
+echo "lxc" | tee "$ROOTFS/opt/obs/install-kind" > /dev/null
 cp obs-update "$ROOTFS/usr/local/bin/obs-update"
 cp scripts/obs-admin "$ROOTFS/usr/local/bin/obs-admin"
 chmod +x "$ROOTFS/usr/local/bin/obs-admin"
