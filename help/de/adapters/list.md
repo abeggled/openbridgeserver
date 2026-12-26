@@ -546,7 +546,8 @@ statt `value` ein `current_slot`:
 ```
 
 - **`series`**: Pfad zur Liste oder zum Objekt der Einträge. Bis zu vier Pfade als Liste werden
-  nacheinander gelesen, z. B. Tibbers `today` und `tomorrow`.
+  nacheinander gelesen, z. B. Tibbers `today` und `tomorrow`. Fehlt einer davon in der Antwort,
+  zählen die übrigen; ein Fehler ist es erst, wenn keiner da ist.
 - **`value`**: Pfad innerhalb des Eintrags. Leer bedeutet: der Eintrag selbst.
 - **`slot`**, in einer von drei Formen:
 

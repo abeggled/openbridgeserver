@@ -516,7 +516,8 @@ entry whose **slot** holds the current time. For this, a `poll` capability has a
 ```
 
 - **`series`**: path to the list or object of entries. Up to four paths in a list are read one
-  after another, e.g. Tibber's `today` and `tomorrow`.
+  after another, e.g. Tibber's `today` and `tomorrow`. If one of them is missing from the answer,
+  the others count; it is an error only when none is there.
 - **`value`**: path within the entry. Empty means the entry itself.
 - **`slot`**, in one of three forms:
 

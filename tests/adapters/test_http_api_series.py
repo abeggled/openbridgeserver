@@ -172,6 +172,15 @@ def test_an_unreadable_series_is_an_error(data, slot, message):
         read_slots(data, ["x"], slot, ZURICH)
 
 
+def test_a_missing_series_is_skipped_while_another_is_there():
+    """Review #1619: at midnight ${date.tomorrow} names a day the stored answer does not hold yet."""
+    data = {"days": {"d26": [{"s": 0, "e": 600, "v": 2}]}}
+    slots = read_slots(data, ["days.d26", "days.d27"], spec(start="s", end="e"), ZURICH)
+    assert [(slot.start, slot.end, slot.entry["v"]) for slot in slots] == [(0, 600, 2)]
+    with pytest.raises(SeriesError, match="No series at 'days.d27' or 'days.d28'"):
+        read_slots(data, ["days.d27", "days.d28"], spec(start="s", end="e"), ZURICH)
+
+
 def test_the_start_belongs_to_the_slot_the_end_does_not():
     slots = [Slot(0, 60, "a"), Slot(60, 120, "b"), Slot(180, 240, "c")]
     assert current_slot(slots, 0).entry == "a"
@@ -460,6 +469,39 @@ async def test_a_failed_fetch_at_a_slot_boundary_still_delivers_the_new_slot(moc
     assert len(api.requests) == 2
     assert published(mock_bus) == [(1, "good"), (2, "good")]
     assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"  # the failure stays visible
+    assert adapter._errors["now"].code == "httpApiRateLimited"
+
+
+async def test_a_fetch_that_fails_after_a_slot_boundary_still_delivers_the_new_slot(mock_bus, clock, monkeypatch):
+    """Review #1619: the fetch starts at 1890, the boundary is 1900, the 429 comes back at 1905."""
+    answers = [httpx.Response(200, json=THREE_SLOTS), httpx.Response(429, headers={"Retry-After": "1800"})]
+    requests = []
+
+    def handler(request):
+        requests.append(clock.now)
+        if len(requests) == 2:
+            clock.now = 1905.0  # the answer takes a while
+        return answers.pop(0)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(http_api, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(http_api, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
+    clock.now, clock.limit = 1000.0, 2
+    adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}, "interval_s": 890})
+    await run(adapter, group)
+    assert requests == [1000.0, 1890.0]
+    assert published(mock_bus) == [(1, "good"), (2, "good")]
+
+
+async def test_a_value_from_the_stored_answer_keeps_the_fetch_failure_as_the_status(mock_bus, clock, api):
+    """Review #1619: after a 429 the cache gives the next slot, but the API is no more ready than before."""
+    api.answers.extend([httpx.Response(200, json=THREE_SLOTS), httpx.Response(429, headers={"Retry-After": "1800"})])
+    clock.now, clock.limit = 1000.0, 3
+    adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}, "interval_s": 800})
+    await run(adapter, group)
+    assert len(api.requests) == 2  # at 1000 and 1800, none at 1900
+    assert published(mock_bus) == [(1, "good"), (2, "good")]
+    assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"
     assert adapter._errors["now"].code == "httpApiRateLimited"
 
 
