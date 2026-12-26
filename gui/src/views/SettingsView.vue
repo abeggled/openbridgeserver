@@ -28,6 +28,10 @@
       <UpdateSettingsPanel />
     </div>
 
+    <div v-if="activeTab === 'telemetry' && auth.isAdmin" class="flex flex-col gap-4 max-w-xl" data-testid="telemetry-tab">
+      <TelemetrySettingsPanel />
+    </div>
+
     <!-- ── Allgemein ── -->
     <div v-if="activeTab === 'general'" class="flex flex-col gap-4 max-w-md">
 
@@ -1646,6 +1650,7 @@ import VisuIcon       from '@/components/ui/VisuIcon.vue'
 import LocaleSwitcher from '@/components/ui/LocaleSwitcher.vue'
 import HelpButton     from '@/components/ui/HelpButton.vue'
 import UpdateSettingsPanel from '@/components/updates/UpdateSettingsPanel.vue'
+import TelemetrySettingsPanel from '@/components/telemetry/TelemetrySettingsPanel.vue'
 import { useUpdatesStore } from '@/stores/updates'
 import { formatCurrency, formatNumber } from '@/utils/numberFormat'
 import { resolveCurrency, resolveRegionFormat, useRegionalFormat } from '@/composables/useRegionalFormat'
@@ -1850,6 +1855,7 @@ const tabs = computed(() => [
   ...(auth.isAdmin || isDemo.value ? [{ id: 'security', label: t('settings.tabs.security') }] : []),
   ...(auth.isAdmin || isDemo.value ? [{ id: 'support', label: t('settings.tabs.support') }] : []),
   { id: 'updates',      label: t('settings.tabs.updates') },
+  ...(auth.isAdmin ? [{ id: 'telemetry', label: t('settings.tabs.telemetry') }] : []),
   { id: 'links',        label: t('settings.tabs.links') },
   ...(auth.isAdmin || isDemo.value ? [{ id: 'visudevices', label: t('settings.tabs.visuDevices') }] : []),
   ...(auth.isAdmin || isDemo.value ? [{ id: 'visualarms', label: t('settings.tabs.visuAlarms') }] : []),

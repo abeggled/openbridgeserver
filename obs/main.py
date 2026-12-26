@@ -201,6 +201,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     update_service = await init_update_service(db, bus, settings.update_check)
 
+    # 13. Telemetrie (#1235) — Opt-in; ohne Einwilligung verlässt keine Anfrage den Host.
+    from obs.telemetry.scheduler import init_telemetry_service
+
+    telemetry_service = await init_telemetry_service(db, settings.telemetry)
+
     logger.info(
         "open bridge server ready — %d datapoints, %d adapters registered",
         registry.count(),
@@ -224,6 +229,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     yield  # ← application running
 
     # Shutdown (reverse order)
+    await telemetry_service.stop()
     await update_service.stop()
     await db_maintenance_scheduler.stop()
     await autobackup_scheduler.stop()
