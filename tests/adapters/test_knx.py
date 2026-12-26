@@ -1524,6 +1524,33 @@ class TestOnBindingsReloaded:
         mock_xknx.devices.async_add.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_sniffer_setup_details_are_logged_at_debug_only(self, mock_bus, caplog):
+        """The GA lists hold thousands of entries for large projects (#1622)."""
+        import logging
+        from unittest.mock import MagicMock, patch
+
+        binding = make_binding({"group_address": "1/2/3", "dpt_id": "DPT9.001"}, direction="SOURCE")
+        adapter = self._make_adapter(mock_bus, [binding])
+        adapter._xknx = MagicMock()
+        adapter._xknx.devices.__iter__ = MagicMock(side_effect=lambda: iter([]))
+
+        caplog.set_level(logging.DEBUG, logger="obs.adapters.knx.adapter")
+        with patch("obs.adapters.knx.adapter._build_sniffer", return_value=MagicMock()):
+            await adapter._on_bindings_reloaded()
+
+        records = [r for r in caplog.records if r.name == "obs.adapters.knx.adapter"]
+        messages = "\n".join(r.getMessage() for r in records)
+        for part in (
+            "1 source GAs from 1 bindings",
+            "sniffer created",
+            "auto-registration skipped",
+            "after explicit async_add",
+            "sniffer registered",
+        ):
+            assert part in messages
+        assert {r.levelno for r in records} == {logging.DEBUG}
+
+    @pytest.mark.asyncio
     async def test_with_xknx_builds_and_registers_sniffer(self, mock_bus):
         from unittest.mock import MagicMock, patch
 
