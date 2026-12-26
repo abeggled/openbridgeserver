@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -32,6 +33,8 @@ class Context:
     instance: dict[str, Any]
     binding: dict[str, Any] = field(default_factory=dict)
     value: Any = _NO_VALUE
+    #: The server's local date, for ``${date.today}`` and ``${date.tomorrow}`` (#1616).
+    today: date | None = None
 
     def lookup(self, ref: str) -> Any:
         if ref == "value":
@@ -39,6 +42,10 @@ class Context:
                 raise ProfileError("${value} outside a command")
             return self.value
         scope, _, name = ref.partition(".")
+        if scope == "date":
+            if self.today is None:
+                raise ProfileError(f"${{{ref}}} has no date")
+            return (self.today if name == "today" else self.today + timedelta(days=1)).isoformat()
         source = self.instance if scope == "instance" else self.binding
         if name not in source:
             raise ProfileError(f"${{{ref}}} has no value")

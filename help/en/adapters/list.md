@@ -486,15 +486,55 @@ Every target passes the same check as the API client: a device on the local netw
   - `response`: `json` or `text`.
   - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` or `STRING`.
   - `unit`: unit of the value.
+  - `current_slot`: instead of `value`, the current entry of a time series, see below.
 
-**Placeholders.** The only dynamic parts are `${instance.<field>}`, `${binding.<field>}` and,
-in a command, `${value}` (the written value). Placeholders are inserted as values and never
+**Placeholders.** The only dynamic parts are `${instance.<field>}`, `${binding.<field>}`, in a
+command `${value}` (the written value), and in value paths and query values `${date.today}`
+and `${date.tomorrow}` (the date in the time zone from *Settings*, e.g. `2026-12-25`).
+Placeholders are inserted as values and never
 evaluated. A placeholder that is the whole JSON string of a body value keeps its type:
 `{"on": "${value}"}` sends `{"on": true}`.
 
 **What a profile cannot do.** A path starts with `/` and has no host, query, `..` segments or
 `//`. OBS sets the `Host` and `Authorization` headers and the transport headers itself. There
 is no code, no expression and no file loaded from elsewhere.
+
+### Time series: the current entry
+
+Electricity price and PV forecast APIs answer with a time series. The current value is the
+entry whose **slot** holds the current time. For this, a `poll` capability has a
+`current_slot` instead of `value`:
+
+```json
+"current_slot": {
+  "series": "prices",
+  "value": "feed_in[0].value",
+  "slot": { "start": "start_timestamp", "end": "end_timestamp" }
+}
+```
+
+- **`series`**: path to the list or object of entries. Up to four paths in a list are read one
+  after another, e.g. Tibber's `today` and `tomorrow`.
+- **`value`**: path within the entry. Empty means the entry itself.
+- **`slot`**, in one of three forms:
+
+| Form | Example | Slot |
+|---|---|---|
+| `start` and `end` | BKW: `{"start": "start_timestamp", "end": "end_timestamp"}` | from start to end |
+| `start` or `end` with `duration` or `duration_field` | Tibber: `{"start": "startsAt", "duration": "PT1H"}`, Solcast: `{"end": "period_end", "duration_field": "period"}` | a fixed duration or one from the entry, from the start or up to the end |
+| `keys` | forecast.solar: `{"keys": true}` with `"series": "result.watts"` | the object's keys are the times, a slot lasts until the next key |
+
+Times may be ISO 8601 with or without offset, or epoch in seconds or milliseconds. A time
+without offset is in the time zone from *Settings*; restart the instance after changing it
+there. A duration is ISO 8601 (`PT15M`, `PT1H`, `P1D`) or a number of seconds. The start
+belongs to the slot, the end does not. The last key of the `keys` form opens no slot. With
+several objects (e.g. `["today", "tomorrow"]`) each counts on its own: its last key reaches the
+first key of the next object only if the gap between them is at most its own last step. A wider
+gap stays a gap.
+
+If `value` points to a list or an object instead of a single value, e.g. `result.watts`, the
+whole time series is delivered as JSON. Use an object of type `UNKNOWN` for it, or `data_type`
+`STRING` for the JSON text.
 
 ### Create a binding
 
@@ -519,6 +559,12 @@ the *Transformation* tab work as with other adapters.
   - An answer may be at most 1 MB.
 - If a new fetch fails, the object keeps its last value. If an answer does not fit the value
   path or the data type, the value is reported as *bad*.
+- OBS evaluates **time series** again at every slot boundary, and value paths with `${date.*}`
+  at midnight, both without a new request. A new request still follows only the interval.
+- If no slot holds the current time, e.g. because the stored answer is out of date or the
+  series has a gap, OBS makes up no value: the object keeps its last value, and the status names
+  the capability with "no current data". With forecast.solar this happens at night before the
+  first entry of a day.
 - The instance status names the affected capabilities. Secret values appear neither there nor
   in the log or the support package.
 

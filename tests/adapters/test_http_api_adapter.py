@@ -95,13 +95,17 @@ class Stop(Exception):
 
 @pytest.fixture
 def sleeps(monkeypatch):
+    """Records every sleep and moves a fake clock on by it; the loop stops after *limit* sleeps."""
     recorded: list[float] = []
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
 
     def make(limit):
         async def fake_sleep(delay):
             recorded.append(delay)
             if len(recorded) >= limit:
                 raise Stop
+            clock[0] += delay
 
         monkeypatch.setattr(http_api, "_sleep", fake_sleep)
         return recorded
@@ -356,11 +360,20 @@ async def test_a_text_answer_is_the_value(mock_bus, server, sleeps):
     assert values(mock_bus)[0].value == "Firmware 1.2"
 
 
-async def test_a_text_answer_that_is_no_number_marks_the_value_bad_and_polling_goes_on(mock_bus, server, sleeps, monkeypatch):
+async def test_a_text_answer_that_is_no_number_marks_the_value_bad_and_polling_goes_on(mock_bus, server, monkeypatch):
     server(httpx.Response(200, content=b"temporarily unavailable"), httpx.Response(200, content=b"42"))
-    sleeps(2)
-    clock = iter(range(0, 10**9, 3600))  # each poll an hour later: no shared answer in between
-    monkeypatch.setattr(http_api, "_now", lambda: float(next(clock)))
+    clock = [1000.0]
+    slept = []
+
+    async def sleep(delay):
+        # Time passes only here, so the second poll gets no shared answer of the first
+        if slept:  # the second poll is done
+            raise Stop
+        slept.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
+    monkeypatch.setattr(http_api, "_sleep", sleep)
     cfg = config()
     cfg["profile"]["capabilities"] = {
         "count": {"kind": "poll", "request": {"path": "/count"}, "response": "text", "data_type": "INTEGER", "interval_s": 60}
