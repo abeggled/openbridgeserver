@@ -1024,7 +1024,8 @@ class KnxHealthService:
             code=kind,
             params=params or {},
         )
-        log = logger.warning if severity != "info" else logger.info
+        # Routine transitions are persisted and shown in the diagnostics; at INFO they flood the log (#1622).
+        log = logger.warning if severity != "info" else logger.debug
         log("KNX diagnostics event %s instance=%s pa=%s ga=%s %s", kind, instance_id, individual_address, group_address, params or {})
         task = asyncio.ensure_future(self._store_event(event))
         self._event_tasks.add(task)
