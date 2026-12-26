@@ -714,7 +714,13 @@ The answers are **trimmed to the values the profile reads**. Everything else is 
 as the device's serial number, IP addresses or wireless network name. Like the profile export,
 the export stops when a secret value of the instance or the base URL is in it. For capabilities
 whose answer OBS has not stored yet, the preview names them; let the instance poll once and
-export again.
+export again. The same goes for a stored answer to an earlier form of the request, e.g. after
+you changed the path, query or body in the profile.
+
+If a value path uses an instance field such as `${instance.meter}`, its value goes into the test
+data under `instance`, so the check reads the answers the way your instance does. Secret fields
+never go in. The file may have at most 2,000,000 bytes; if it gets larger, the export stops and
+names the size.
 
 ### Layout of the repository
 

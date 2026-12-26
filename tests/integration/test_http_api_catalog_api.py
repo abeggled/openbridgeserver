@@ -263,13 +263,18 @@ async def test_a_delegated_user_cannot_use_the_catalog(client, auth_headers, rem
 
 
 async def _cache(instance_id, body: bytes) -> None:
-    from obs.adapters.http_api.adapter import PollGroup
+    from obs.adapters.http_api.adapter import HttpApiAdapterConfig, PollGroup
     from obs.adapters.http_api.profile import parse_profile
+    from obs.adapters.http_api.render import Context, render_request
 
+    row = await get_db().fetchone("SELECT config FROM adapter_instances WHERE id=?", (instance_id,))
+    parsed = HttpApiAdapterConfig(**json.loads(row["config"]))
     capability = parse_profile(PROFILE).capabilities["power"]
+    # The fingerprint of the request the answer belongs to, as the poll stores it
+    fingerprint = render_request(parsed.base_url, parsed.parsed_profile, capability, Context(parsed.resolved_values, {})).fingerprint()
     await get_db().execute_and_commit(
         "INSERT OR REPLACE INTO http_api_response_cache (instance_id, cache_key, fingerprint, fetched_at, body) VALUES (?, ?, ?, ?, ?)",
-        (instance_id, PollGroup("power", capability, {}).key, "fp", time.time(), body),
+        (instance_id, PollGroup("power", capability, {}).key, fingerprint, time.time(), body),
     )
 
 
@@ -332,6 +337,18 @@ async def test_creating_from_the_catalog_stores_the_checked_origin(client, auth_
     assert config["profile_origin"]["id"] == "acme/heater" and config["profile_origin"]["sha256"] == sha
     listed = (await client.get(f"{BASE}/{body['id']}/http-api/catalog", headers=auth_headers)).json()["entries"][0]
     assert (listed["installed_version"], listed["modified"]) == ("1.0", False)
+
+
+async def test_a_version_published_after_the_preview_is_noticed_on_save(client, auth_headers, remote):
+    """Review #1629: the save reads the index fresh, not from the preview's five-minute cache."""
+    entry = await client.get("/api/v1/adapters/http-api/catalog-entry", params={"id": "acme/heater"}, headers=auth_headers)
+    assert entry.status_code == 200
+    sha = _index()["profiles"][0]["sha256"]
+    newer = {**PROFILE, "version": "2.0"}
+    remote[INDEX_URL] = json.dumps(_index(newer)).encode()  # published in between, the cache still has 1.0
+    remote[PROFILE_URL] = _bytes(newer)
+    code, body = await _create(client, auth_headers, catalog_source={"id": "acme/heater", "sha256": sha})
+    assert code == 502 and body["detail"]["code"] == "entryChanged"
 
 
 async def test_a_sent_origin_is_never_trusted(client, auth_headers, remote):

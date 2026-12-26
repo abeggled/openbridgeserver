@@ -752,7 +752,14 @@ Die Antworten sind **beschnitten auf die Werte, die das Profil liest**. Alles an
 z. B. Seriennummer, IP-Adressen oder der WLAN-Name des Geräts. Wie beim Profil-Export bricht
 der Export ab, wenn ein geheimer Wert der Instanz oder die Basis-URL darin steht. Für
 Fähigkeiten, deren Antwort OBS noch nicht gespeichert hat, nennt die Vorschau den Namen; lass
-die Instanz dann einmal abfragen und exportiere erneut.
+die Instanz dann einmal abfragen und exportiere erneut. Das gilt auch für eine gespeicherte
+Antwort auf eine frühere Fassung der Anfrage, etwa nachdem du Pfad, Query oder Body im Profil
+geändert hast.
+
+Nutzt ein Wertpfad ein Instanzfeld wie `${instance.meter}`, steht dessen Wert unter `instance` in
+den Testdaten, damit die Prüfung die Antworten genauso liest wie deine Instanz. Geheime Felder
+kommen nie hinein. Die Datei darf höchstens 2 000 000 Bytes groß sein; wird sie größer, bricht
+der Export mit der Größe ab.
 
 ### Aufbau des Repositorys
 

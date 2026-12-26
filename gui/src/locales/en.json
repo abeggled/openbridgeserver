@@ -1711,6 +1711,7 @@
           "capabilitiesInUse": "Bindings no longer fit the new profile. Confirm that first.",
           "secretInFixtures": "Export stopped: a secret of the instance is in the test data ({where}).",
           "baseUrlInFixtures": "Export stopped: the base URL of the instance is in the test data ({where}).",
+          "fixturesTooLarge": "Export stopped: the test data has {size} bytes, more than the allowed {limit} bytes. Remove bindings on capabilities with large answers or narrow the answers in the profile.",
           "catalogDisabled": "The catalog is switched off.",
           "targetBlocked": "The catalog server is not allowed ({host}).",
           "httpError": "The catalog server answers HTTP {status}.",

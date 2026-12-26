@@ -34,8 +34,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 from obs.adapters.http_api.adapter import FetchError, HttpApiAdapterConfig, HttpApiBindingConfig, PollGroup, check_binding, evaluate_answer
 from obs.adapters.http_api.cache import CachedResponse
-from obs.adapters.http_api.profile import Capability, HttpApiProfile, ProfileError, Scalar, check_values
-from obs.adapters.http_api.render import Context, render_text, secret_values
+from obs.adapters.http_api.profile import Capability, HttpApiProfile, ProfileError, Scalar, check_values, placeholders
+from obs.adapters.http_api.render import Context, render_request, render_text, secret_values
 from obs.adapters.http_api.series import local_date
 from obs.adapters.http_api.sharing import ExportError, json_texts
 from obs.core.json_path import extract_json_path
@@ -60,6 +60,9 @@ class Fixtures(BaseModel):
 
     schema_: Literal[1] = Field(alias="schema")
     timezone: str
+    #: Non-secret instance values the value paths use (e.g. ``${instance.meter}``), so the check reads
+    #: the answers the way the exporting instance did (review #1629). Absent: the profile defaults.
+    instance: dict[str, Scalar] = Field(default_factory=dict, max_length=64)
     answers: list[Answer] = Field(max_length=256)
 
     @field_validator("timezone")
@@ -181,12 +184,22 @@ def export_fixtures(
         raise ExportError("invalidProfile", f"The instance has no valid profile: {exc}") from None
     profile = parsed.parsed_profile
     answers, missing = [], []
+    path_fields: set[str] = set()
     for group in _groups(profile, bindings):
         entry = cached.get(group.key)
         if entry is None:
             missing.append(group.capability_id)
             continue
         context = Context(parsed.resolved_values, group.params, today=local_date(entry.fetched_at, tz))
+        # An answer to another request (the profile changed its path, query or body since) is no test data
+        # for this one: the same fingerprint check as the poll's (review #1629).
+        try:
+            current = render_request(parsed.base_url, profile, group.capability, context).fingerprint()
+        except ProfileError:
+            current = None
+        if current != entry.fingerprint:
+            missing.append(group.capability_id)
+            continue
         if group.capability.response == "text":
             data: Any = entry.body.decode("utf-8", errors="replace")
         else:
@@ -195,6 +208,9 @@ def export_fixtures(
             except (ValueError, RecursionError):
                 missing.append(group.capability_id)
                 continue
+        path_fields.update(
+            ref.partition(".")[2] for text in group.capability.value_paths() if text for ref in placeholders(text) if ref.startswith("instance.")
+        )
         answers.append(
             {
                 "capability": group.capability_id,
@@ -204,7 +220,16 @@ def export_fixtures(
             }
         )
     answers.sort(key=lambda answer: (answer["capability"], json.dumps(answer["params"], sort_keys=True)))
-    fixtures = {"schema": FIXTURES_SCHEMA_VERSION, "timezone": str(getattr(tz, "key", tz)), "answers": answers}
+    fixtures: dict[str, Any] = {"schema": FIXTURES_SCHEMA_VERSION, "timezone": str(getattr(tz, "key", tz))}
+    secret_fields = profile.secret_fields()
+    instance = {
+        name: parsed.resolved_values[name]
+        for name in sorted(path_fields)
+        if name not in secret_fields and parsed.resolved_values.get(name) is not None
+    }
+    if instance:
+        fixtures["instance"] = instance
+    fixtures["answers"] = answers
     secrets = secret_values(profile, parsed.resolved_values)
     base_url = parsed.base_url.lower()
     for where, text in json_texts(answers, "answers"):
@@ -212,6 +237,12 @@ def export_fixtures(
             raise ExportError("secretInFixtures", f"{where} contains the value of a secret instance field", {"where": where})
         if base_url in text.lower():
             raise ExportError("baseUrlInFixtures", f"{where} contains the base URL of the instance", {"where": where})
+    # The file the dialog offers (JSON.stringify(…, null, 2) and a newline) must pass the check's limit.
+    size = len((json.dumps(fixtures, indent=2, ensure_ascii=False) + "\n").encode())
+    if size > MAX_FIXTURES_BYTES:
+        raise ExportError(
+            "fixturesTooLarge", f"The test data has {size} bytes, more than {MAX_FIXTURES_BYTES}", {"size": size, "limit": MAX_FIXTURES_BYTES}
+        )
     return FixturesExport(fixtures=fixtures, missing=sorted(set(missing)))
 
 
@@ -237,6 +268,10 @@ def check_fixtures(profile: HttpApiProfile, raw: Any) -> tuple[list[str], list[s
         return [], [f"fixtures: {exc}"]
     tz = ZoneInfo(fixtures.timezone)
     defaults = {name: field.default for name, field in profile.instance_fields.items() if field.default is not None}
+    for name in fixtures.instance:
+        if name not in profile.instance_fields or name in profile.secret_fields():
+            return [], [f"fixtures.instance.{name}: no non-secret instance field of the profile"]
+    defaults.update(fixtures.instance)
     checked: list[str] = []
     problems: list[str] = []
     answered: set[tuple[str, str]] = set()

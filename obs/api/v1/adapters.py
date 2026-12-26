@@ -2254,10 +2254,14 @@ async def _http_api_enabled_catalog(db: Database) -> http_api_catalog.CatalogSet
 
 
 async def _http_api_catalog_origin(db: Database, source: HttpApiCatalogSource, profile: dict[str, Any]) -> http_api_catalog.ProfileOrigin:
-    """The origin of a profile taken from the catalog: the entry still has this hash and this very profile."""
+    """The origin of a profile taken from the catalog: the entry still has this hash and this very profile.
+
+    The index is read fresh, not from the preview's cache: a version published between the preview and
+    the save must show as ``entryChanged`` instead of being recorded as verified (review #1629).
+    """
     settings = await _http_api_enabled_catalog(db)
     try:
-        index = await http_api_catalog.load_index(settings.url)
+        index = await http_api_catalog.load_index(settings.url, refresh=True)
         entry = http_api_catalog.find_entry(index, source.id)
         if entry.sha256 != source.sha256:
             raise http_api_catalog.CatalogError("entryChanged", f"{source.id} changed in the catalog meanwhile", {"id": source.id})

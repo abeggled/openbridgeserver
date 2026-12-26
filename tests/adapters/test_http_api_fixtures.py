@@ -87,8 +87,21 @@ def key(capability, params=None):
     return PollGroup(capability, parsed.capabilities[capability], check_values(parsed.binding_fields, params or {}, "params")).key
 
 
-def cached(body) -> CachedResponse:
-    return CachedResponse("fp", FETCHED, body if isinstance(body, bytes) else json.dumps(body).encode())
+def fingerprint(capability_id, params=None, cfg=None):
+    """The fingerprint of the poll's request, as the adapter stores it with the answer."""
+    from obs.adapters.http_api.adapter import HttpApiAdapterConfig
+    from obs.adapters.http_api.profile import check_values
+    from obs.adapters.http_api.render import render_request
+    from obs.adapters.http_api.series import local_date
+
+    parsed = HttpApiAdapterConfig(**(cfg or config()))
+    profile_ = parsed.parsed_profile
+    context = Context(parsed.resolved_values, check_values(profile_.binding_fields, params or {}, "params"), today=local_date(FETCHED, TZ))
+    return render_request(parsed.base_url, profile_, profile_.capabilities[capability_id], context).fingerprint()
+
+
+def cached(body, capability_id="power", params=None, cfg=None) -> CachedResponse:
+    return CachedResponse(fingerprint(capability_id, params, cfg), FETCHED, body if isinstance(body, bytes) else json.dumps(body).encode())
 
 
 def capability(name, raw=None):
@@ -168,9 +181,9 @@ def test_taking_two_paths_merges_them_and_leaves_the_source_alone():
 def all_cached():
     return {
         key("power"): cached(STATUS),
-        key("relay", {"relay": 1}): cached(STATUS),
-        key("price"): cached(PRICES),
-        key("version"): cached(b"fw 1.2.3"),
+        key("relay", {"relay": 1}): cached(STATUS, "relay", {"relay": 1}),
+        key("price"): cached(PRICES, "price"),
+        key("version"): cached(b"fw 1.2.3", "version"),
     }
 
 
@@ -204,6 +217,56 @@ def test_the_export_trims_every_answer_and_names_what_has_none():
     for private in ("cur_sn", "20012345678", "cur_ip", "Heimnetz", "serial", "level", "4711"):
         assert private not in text
     assert check_fixtures(parse_profile(profile()), fixtures)[1] == []
+
+
+def test_an_answer_to_another_request_counts_as_missing():
+    """Review #1629: the profile moved power from /data.jsn to /other; the stored answer is the old endpoint's."""
+    moved = profile()
+    moved["capabilities"]["power"]["request"]["path"] = "/other"
+    result = export_fixtures(config(profile=moved), [], {key("power"): cached(STATUS)}, TZ)
+    assert "power" in result.missing and result.fixtures["answers"] == []
+
+
+def test_a_request_that_no_longer_renders_counts_as_missing():
+    broken = profile()
+    broken["instance_fields"]["site"] = {"required": False}
+    broken["capabilities"]["power"]["request"]["path"] = "/x/${instance.site}"
+    result = export_fixtures(config(profile=broken), [], {key("power"): cached(STATUS)}, TZ)
+    assert "power" in result.missing
+
+
+def test_the_values_a_value_path_uses_go_along_and_the_check_reads_with_them():
+    """Review #1629: exporter and check read ${instance.channel} the same way, secrets stay out."""
+    raw = profile()
+    raw["instance_fields"]["channel"] = {"default": "first"}
+    raw["capabilities"]["power"]["value"] = "${instance.channel}.power"
+    raw["objects"] = {"power": {"capability": "power", "name": "Leistung", "data_type": "FLOAT"}}
+    cfg = config(profile=raw, values={"token": SECRET, "channel": "second"})
+    body = {"first": {"power": 100}, "second": {"power": 120}}
+    result = export_fixtures(cfg, [], {key("power"): cached(body, cfg=cfg)}, TZ)
+    assert result.fixtures["instance"] == {"channel": "second"}
+    assert result.fixtures["answers"][0]["body"] == {"second": {"power": 120}}
+    checked, problems = check_fixtures(parse_profile(raw), result.fixtures)
+    assert problems == [] and checked == ["answers[0] power = 120.0"]
+    assert SECRET not in json.dumps(result.fixtures)
+
+
+def test_an_unknown_or_secret_instance_value_in_the_test_data_is_refused():
+    parsed = parse_profile(profile())
+    for name in ("token", "nope"):
+        raw = {**fixtures(*complete()), "instance": {name: "x"}}
+        assert check_fixtures(parsed, raw) == ([], [f"fixtures.instance.{name}: no non-secret instance field of the profile"])
+
+
+def test_the_export_refuses_test_data_the_check_would_refuse_as_too_large(monkeypatch):
+    """Review #1629: several answers below the poll limit can together pass the file limit."""
+    from obs.adapters.http_api import fixtures as module
+
+    monkeypatch.setattr(module, "MAX_FIXTURES_BYTES", 400)
+    with pytest.raises(ExportError) as caught:
+        export_fixtures(config(), [], all_cached(), TZ)
+    assert caught.value.code == "fixturesTooLarge"
+    assert caught.value.params["limit"] == 400 and caught.value.params["size"] > 400
 
 
 def test_an_answer_that_is_no_json_counts_as_missing():
