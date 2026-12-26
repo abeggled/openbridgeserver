@@ -11,7 +11,8 @@ import asyncio
 import json
 import logging
 import uuid as uuid_mod
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -251,13 +252,14 @@ class _DptChange(NamedTuple):
     unchanged: tuple
     dp_id: str
     address: str
+    replaced: str | None  # the DPT the adapter used so far
 
 
 async def _rejected_types(db: Database, types: set[tuple[str, str]]) -> set[tuple[str, str]]:
     """Those (DataPoint id, new data type) that a binding of the DataPoint cannot take.
 
     The same check guards the DataPoint PATCH, e.g. for a Modbus text register, which needs
-    a STRING object (#1548). The import then keeps type and DPT instead of failing as a whole.
+    a STRING object (#1548). The import then keeps the type instead of failing as a whole.
     """
     from obs.api.v1.bindings import find_binding_rejecting_data_type
 
@@ -266,8 +268,46 @@ async def _rejected_types(db: Database, types: set[tuple[str, str]]) -> set[tupl
         message = await find_binding_rejecting_data_type(db, dp_id, data_type)
         if message is not None:
             rejected.add((dp_id, data_type))
-            logger.warning("KNX-Import: Datentyp und DPT des DataPoints %s bleiben. %s", dp_id, message)
+            logger.warning("KNX-Import: Datentyp des DataPoints %s bleibt. %s", dp_id, message)
     return rejected
+
+
+def _loses_texts(old: str | None, new: str) -> bool:
+    """Whether a KNX binding of an object that keeps its texts could exchange them with DPT ``old``, but not with ``new``.
+
+    Then the binding keeps its DPT (#1313). Between numeric DPTs nothing is lost: both encode
+    a text like "50", and only the one from the project gives the receiver the right value.
+    """
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+
+    def encodes_texts(dpt: str | None) -> bool:
+        try:
+            DPTRegistry.get(dpt or "").encoder("text")
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    return _type_of_dpt(old)[0] == "STRING" or (encodes_texts(old) and not encodes_texts(new))
+
+
+# Je Adapter-Instanz die laufenden Importe, jeder mit den Gruppenadressen, deren DPT seit
+# seinem Beginn ein anderer Import geschrieben hat.
+_running_imports: dict[str, list[set[str]]] = {}
+
+
+@contextmanager
+def _running_import(adapter_instance_id: str) -> Iterator[set[str]]:
+    """Register an import before it reads; yields the addresses another one overtakes it on (#1313)."""
+    overtaken: set[str] = set()
+    running = _running_imports.setdefault(adapter_instance_id, [])
+    running.append(overtaken)
+    try:
+        yield overtaken
+    finally:
+        # Nach Identität entfernen: Leere Mengen sind untereinander gleich
+        running[:] = [other for other in running if other is not overtaken]
+        if not running:
+            del _running_imports[adapter_instance_id]
 
 
 async def _bulk_import_datapoints(
@@ -291,16 +331,9 @@ async def _bulk_import_datapoints(
     die Gruppenadressen, die ein schreibgeschützter System-Datenpunkt (#1370) bereits
     bedient, skipped_state jene, die ein Binding nur als Rückmelde-GA nutzt (#1313).
     Für beide wird kein DataPoint angelegt. kept_dpt zählt die Bindings, deren DPT bleibt,
-    weil ein anderes Binding des DataPoints den neuen Datentyp nicht verträgt.
+    weil ein anderes Binding des DataPoints den neuen Datentyp nicht verträgt und das
+    KNX-Binding mit dem neuen DPT dessen Texte nicht mehr übertragen könnte.
     """
-    from obs.adapters.knx.dpt_registry import keeps_stored_subtype
-    from obs.core.registry import ValueState, _row_to_datapoint, get_registry
-
-    try:
-        type_lock: Any = get_registry().external_write_lock
-    except RuntimeError:
-        type_lock = nullcontext()  # Registry nicht verfügbar (z.B. in Tests)
-
     # --- Adapter-Instanz ermitteln ---
     instance_row = await db.fetchone(
         "SELECT id, adapter_type FROM adapter_instances WHERE name=?",
@@ -313,6 +346,28 @@ async def _bulk_import_datapoints(
         )
     adapter_instance_id: str = instance_row["id"]
     adapter_type: str = instance_row["adapter_type"]
+    with _running_import(adapter_instance_id) as overtaken:
+        return await _import_into_instance(records, adapter_instance_id, adapter_type, direction, db, now, update_names, overtaken)
+
+
+async def _import_into_instance(
+    records: list[Any],
+    adapter_instance_id: str,
+    adapter_type: str,
+    direction: str,
+    db: Database,
+    now: str,
+    update_names: bool,
+    overtaken: set[str],
+) -> tuple[int, int, int, int, int]:
+    """The import of :func:`_bulk_import_datapoints`; ``overtaken`` fills up while it runs."""
+    from obs.adapters.knx.dpt_registry import keeps_stored_subtype
+    from obs.core.registry import ValueState, _row_to_datapoint, get_registry
+
+    try:
+        type_lock: Any = get_registry().external_write_lock
+    except RuntimeError:
+        type_lock = nullcontext()  # Registry nicht verfügbar (z.B. in Tests)
 
     # --- Bestehende Bindings laden (group_address → [{binding_id, dp_id}, …]) ---
     existing_rows = await db.fetchall(
@@ -405,7 +460,9 @@ async def _bulk_import_datapoints(
                 # Nennt das Projekt den Default, mit dem ein Binding ohne DPT schon arbeitet, ändert sich nichts
                 used_dpt = existing["used_dpt"] if record.dpt else stored_dpt
                 if record.dpt and record.dpt != used_dpt and not (stored_dpt and dpt_in_use) and not keeps_stored_subtype(record.dpt, used_dpt):
-                    dpt_changes[existing["binding_id"]] = _DptChange(record.dpt, row_ts, existing["unchanged"], existing["dp_id"], record.address)
+                    dpt_changes[existing["binding_id"]] = _DptChange(
+                        record.dpt, row_ts, existing["unchanged"], existing["dp_id"], record.address, used_dpt
+                    )
                 elif existing["data_type"] == "UNKNOWN" and _type_of_dpt(used_dpt)[0] != "UNKNOWN":
                     # Beim ersten Import fehlte der DPT oder OBS kannte ihn noch nicht: nachtragen, was fehlt
                     type_fills.append((*_type_of_dpt(used_dpt), row_ts, existing["dp_id"], *existing["unchanged"]))
@@ -456,17 +513,29 @@ async def _bulk_import_datapoints(
     # Unter dem Lock, mit dem auch Datentyp und Bindings geändert werden (#1548): Zwischen
     # Prüfung und Schreiben kommt so kein Binding dazu, das den neuen Typ nicht verträgt.
     async with type_lock:
-        # Verträgt ein anderes Binding den neuen Datentyp nicht, bleibt auch der DPT: Sonst
-        # könnte dieses Binding die Werte des DataPoints nicht mehr kodieren.
+        # Hat ein anderer Import eine GA inzwischen geschrieben, gilt dessen Stand, als wäre er
+        # nach diesem gelaufen: Bindings und Vergleichsstand müssen vom selben Import stammen.
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if c.address not in overtaken}
+
+        # Verträgt ein anderes Binding den neuen Datentyp nicht, bleibt der bisherige. Der DPT
+        # bleibt nur, wenn dieses Binding mit dem neuen die Texte nicht mehr übertragen könnte.
         rejected = await _rejected_types(db, {(c.dp_id, _type_of_dpt(c.dpt)[0]) for c in dpt_changes.values()} | {(t[3], t[0]) for t in type_fills})
         type_fills = [t for t in type_fills if (t[3], t[0]) not in rejected]
-        kept = {binding_id: c for binding_id, c in dpt_changes.items() if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected}
+        kept = {
+            binding_id: c
+            for binding_id, c in dpt_changes.items()
+            if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and _loses_texts(c.replaced, c.dpt)
+        }
+        for binding_id, c in kept.items():
+            logger.warning("KNX-Import: Binding %s (%s) behält seinen DPT statt %s.", binding_id, c.address, c.dpt)
         dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
 
         # Vor dem Schreiben bestimmen: Die Herkunft des Datentyps zeigt sich am bisherigen DPT
         type_updates = (
             await _type_updates(db, adapter_instance_id, {binding_id: c.dpt for binding_id, c in dpt_changes.items()}) if dpt_changes else []
         )
+
+        type_updates = [t for t in type_updates if (t[2], t[0]) not in rejected]
 
         # --- Alle DB-Operationen in einer Transaktion ---
         if dp_inserts:
@@ -513,13 +582,17 @@ async def _bulk_import_datapoints(
             )
         # Eine GA ohne DPT im Projekt lässt den zuletzt genannten stehen, ebenso ein nicht
         # übernommener DPT: Der nächste Import versucht es damit erneut.
-        kept_addresses = {c.address for c in kept.values()}
+        not_remembered = overtaken | {c.address for c in kept.values()}
+        remembered = [(adapter_instance_id, r.address, r.dpt) for r in records if r.dpt and r.address not in not_remembered]
         await db.executemany(
             """INSERT INTO knx_imported_dpts (adapter_instance_id, address, dpt) VALUES (?,?,?)
                ON CONFLICT(adapter_instance_id, address) DO UPDATE SET dpt=excluded.dpt""",
-            [(adapter_instance_id, record.address, record.dpt) for record in records if record.dpt and record.address not in kept_addresses],
+            remembered,
         )
         await db.commit()
+        for other in _running_imports[adapter_instance_id]:
+            if other is not overtaken:
+                other.update(address for _, address, _ in remembered)
 
     # --- In-Memory Registry aktualisieren (neue + aktualisierte DataPoints) ---
     updated_dp_ids = list({t[2] for t in (*name_updates, *type_updates)} | {t[3] for t in type_fills})

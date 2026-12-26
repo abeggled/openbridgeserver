@@ -210,7 +210,7 @@ async def test_restore_brings_back_the_dpts_of_the_last_project_import(db):
         for row in later:
             await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES (?, ?, ?)", row)
 
-    # The document's DPT replaces the later one, 1/0/2 has none but its binding did not change
+    # The document's DPT replaces the later one; 1/0/2 has none, so it is unknown
     await later_import()
     result = await _import(
         db,
@@ -224,13 +224,14 @@ async def test_restore_brings_back_the_dpts_of_the_last_project_import(db):
         ],
     )
     assert [("1/2/x" in e, "1/0/5" in e) for e in result.errors] == [(True, False), (False, True)]
-    assert await _imported_dpts(db) == [("knx-1", "1/0/1", "DPT5.001"), *later[1:3], ("knx-1", "1/0/4", "DPT5.001"), later[3]]
+    assert await _imported_dpts(db) == [("knx-1", "1/0/1", "DPT5.001"), later[2], ("knx-1", "1/0/4", "DPT5.001"), later[3]]
 
-    # An older export has none: unknown where it changes a binding, also if a second one on the address stays
-    await later_import()
-    result = await _import(db, bindings=[_knx_binding(2, "1/0/2", "DPT9.001"), bindings[2]])
-    assert result.errors == []
-    assert await _imported_dpts(db) == [later[0], *later[2:]]
+    # An older export has none: unknown for its bindings, whether it changes them or not
+    for restored in (bindings[1:], [_knx_binding(2, "1/0/2", "DPT9.001"), bindings[2]]):
+        await later_import()
+        result = await _import(db, bindings=restored)
+        assert result.errors == []
+        assert await _imported_dpts(db) == [later[0], *later[2:]]
 
 
 async def test_bindings_of_other_adapters_have_no_imported_dpt(db):

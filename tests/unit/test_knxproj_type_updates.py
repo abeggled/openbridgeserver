@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from obs.api.v1.knxproj import _bulk_import_datapoints, _type_updates
+from obs.api.v1.knxproj import _bulk_import_datapoints, _running_imports, _type_updates
 from obs.db.database import Database
 
 NOW = "2026-12-26T00:00:00+00:00"
@@ -214,17 +214,25 @@ async def test_empty_dpt_is_not_the_default(db, monkeypatch, empty):
     ("current", "stored", "project", "kept"),
     [
         pytest.param("STRING", "DPT16.001", "DPT5.001", 1, id="changed"),
+        pytest.param("STRING", "DPT240.800", "DPT5.001", 1, id="text-dpt-with-numeric-codec"),
+        pytest.param("STRING", "DPT1.001", "DPT5.001", 1, id="switch-encodes-any-text"),
+        pytest.param("STRING", "", "DPT5.001", 1, id="empty"),
         pytest.param("UNKNOWN", "DPT5.001", "DPT5.001", 0, id="filled-in"),
+        pytest.param("STRING", "DPT5.010", "DPT5.001", 0, id="numeric-corrected"),
+        pytest.param("STRING", "DPT5.001", "DPT5.010", 0, id="numeric-corrected-to-integer"),
+        pytest.param("STRING", "DPT1.001", "DPT1.002", 0, id="switch-corrected"),
     ],
 )
 async def test_type_and_dpt_stay_if_another_binding_cannot_take_the_new_one(db, monkeypatch, caplog, current, stored, project, kept):
     """The DataPoint PATCH rejects the same change with 422: a Modbus text register needs a STRING object.
 
-    With the new DPT the KNX binding could no longer encode the texts.
+    The DPT stays only if the KNX binding could no longer encode the texts with the new one.
     """
     import obs.adapters.modbus_tcp.adapter  # noqa: F401 — registers the adapter
 
-    await _one_binding(db, monkeypatch, data_type=current, unit=None, dpt=stored)
+    await _one_binding(db, monkeypatch, data_type=current, unit=None, dpt=stored or None)
+    if not stored:
+        await db.execute_and_commit("UPDATE adapter_bindings SET config=json_set(config, '$.dpt_id', '')")
     text = {"register_type": "input", "address": 1, "count": 3, "data_format": "string"}
     await db.execute_and_commit(
         """INSERT INTO adapter_bindings
@@ -237,8 +245,9 @@ async def test_type_and_dpt_stay_if_another_binding_cannot_take_the_new_one(db, 
     for _ in range(2):
         assert await _bulk_import_datapoints(records, "knx", "SOURCE", db, NOW) == (0, 1, 0, 0, kept)
 
-    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": stored}, ("By hand", current, None))
-    assert "Datentyp und DPT des DataPoints dp bleiben" in caplog.text
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": stored if kept else project}, ("By hand", current, None))
+    assert "Datentyp des DataPoints dp bleibt" in caplog.text
+    assert ("Binding b (1/1/1) behält seinen DPT" in caplog.text) == bool(kept)
     # Not taken over, so not remembered either: the next import still sees the change
     assert len(await db.fetchall("SELECT dpt FROM knx_imported_dpts")) == 1 - kept
 
@@ -276,6 +285,43 @@ async def test_binding_edited_while_the_import_runs_keeps_its_new_address_and_dp
     await _bulk_import_datapoints([record], "knx", "SOURCE", db, NOW, update_names=True)
 
     assert await _stored(db) == (edited, (name, "UNKNOWN", None))
+
+
+async def test_import_overtaken_by_another_one_leaves_its_result_alone(db, monkeypatch):
+    """Bindings and remembered DPT come from the same import, or the next one mistakes the project for changed."""
+    await _one_binding(db, monkeypatch, data_type="INTEGER", unit=None, dpt="DPT5.010")
+    await db.execute_and_commit(
+        """INSERT INTO adapter_bindings
+           (id, datapoint_id, adapter_type, adapter_instance_id, direction, config, enabled, created_at, updated_at)
+           VALUES ('b2', 'dp', 'KNX', 'knx', 'DEST', '{"group_address": "1/1/2", "dpt_id": "DPT5.010"}', 1, ?, ?)""",
+        (NOW, NOW),
+    )
+    fetchall = db.fetchall
+    second = None
+
+    def records(*dpts):
+        return [SimpleNamespace(address=f"1/1/{n}", name="GA", dpt=dpt) for n, dpt in enumerate(dpts, 1)]
+
+    async def import_after_read(sql, params=()):
+        nonlocal second
+        rows = await fetchall(sql, params)
+        if "LEFT JOIN datapoints dp" in sql and second is None:
+            second = ()
+            second = await _bulk_import_datapoints(records("DPT5.010"), "knx", "SOURCE", db, NOW)
+            # An import into another instance does not count
+            await _bulk_import_datapoints(records(None, "DPT9.001"), "knx-2", "SOURCE", db, NOW)
+        return rows
+
+    monkeypatch.setattr(db, "fetchall", import_after_read)
+    # The second import changes no binding on 1/1/1, so only the overtaken mark protects it
+    await _bulk_import_datapoints(records("DPT1.001", "DPT1.001"), "knx", "SOURCE", db, NOW)
+
+    assert second == (0, 1, 0, 0, 0)
+    dpts = await fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings WHERE adapter_instance_id='knx' ORDER BY id")
+    assert [row["dpt"] for row in dpts] == ["DPT5.010", "DPT1.001"]
+    remembered = await fetchall("SELECT address, dpt FROM knx_imported_dpts WHERE adapter_instance_id='knx' ORDER BY address")
+    assert [tuple(row) for row in remembered] == [("1/1/1", "DPT5.010"), ("1/1/2", "DPT1.001")]
+    assert _running_imports == {}
 
 
 async def test_remembered_dpts_go_with_their_instance_and_hold_internal_addresses(db):

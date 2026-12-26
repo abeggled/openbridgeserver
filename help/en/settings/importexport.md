@@ -64,8 +64,9 @@ read/write, read-only (from adapter), or write-only (to adapter).
 A re-import keeps what you have set on existing data points and bindings: name, direction, state
 GA, read settings, and conversions. The chosen direction only applies to newly created data
 points. The DPT follows the project, even if you changed it by hand; data type and unit only change when the DPT of the binding
-they belong to changes. If another binding of the data point cannot take the new data type (e.g. a Modbus text register), DPT,
-data type and unit stay as they are, and the result shows how many. If the project names no DPT, the existing one stays. With "Take over names of existing
+they belong to changes. If another binding of the data point cannot take the new data type (e.g. a Modbus text register),
+data type and unit stay as they are. If the KNX binding could no longer transfer the texts of the data point with the new DPT, its DPT stays too,
+and the result shows how many. If the project names no DPT, the existing one stays. With "Take over names of existing
 objects from the project" (off by default) the import replaces the names as well. No data point
 is created for a group address that a binding of this adapter instance already uses as its state
 GA. This also applies if that binding is disabled or write-only and OBS therefore does not
