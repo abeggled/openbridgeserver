@@ -694,6 +694,77 @@ bestehen, liefern aber nichts mehr. Das muss vor dem Übernehmen bestätigt werd
 Objekt sind sie danach mit **Fähigkeit fehlt** markiert. Nach dem Übernehmen startet eine
 aktive Instanz neu.
 
+## HTTP-API: Profil-Katalog und Testdaten {#adapters-http-api-catalog}
+
+Profile schreiben Nutzer für Nutzer; das OBS-Team pflegt sie nicht selbst. Sie liegen im
+Community-Repository
+[open-bridge-project/openbridgeserver-profiles](https://github.com/open-bridge-project/openbridgeserver-profiles).
+Ein eigenes Profil teilst du auf einem von drei Wegen:
+
+1. als Datei weitergeben, die andere über **Profil importieren** übernehmen;
+2. im Repository über das Formular **Profil einreichen** schicken, ohne Git-Kenntnisse; das
+   Team macht daraus einen Pull Request;
+3. selbst einen Pull Request im Repository öffnen.
+
+### Profil aus dem Katalog übernehmen
+
+**Aus Katalog** listet die Profile des Katalogs mit Suche nach Hersteller, Gerät oder Autor. Das
+dürfen nur Admins. Den Button gibt es an zwei Stellen:
+
+- **Beim Anlegen oder Bearbeiten einer Instanz**, neben **Datei laden**: **Vorschau** setzt das
+  Profil ins Formular. Beim Speichern prüft OBS den Katalogeintrag noch einmal.
+- **Im Dialog Profil & Objekte** einer bestehenden Instanz: **Vorschau** zeigt dieselbe Vorschau
+  wie der Dateiimport, übernommen wird erst mit der Bestätigung. Das ist der Weg für Updates.
+
+- OBS lädt den Katalog selbst, nicht der Browser, und nur, wenn jemand ihn öffnet. Im
+  Hintergrund fragt OBS nie nach.
+- Ein Profil wird nur übernommen, wenn seine Prüfsumme (SHA-256) zum Index des Katalogs passt.
+  Danach gelten alle Prüfungen des Dateiimports.
+- Ein Profil, dessen Schema-Version dieses OBS nicht kennt, ist als **Neuere OBS-Version nötig**
+  markiert und lässt sich nicht übernehmen.
+- Die Instanz merkt sich, aus welchem Katalogeintrag ihr Profil stammt. Gibt es dort eine
+  neuere Version, steht beim Eintrag **Update verfügbar**. Aktualisiert wird nie von selbst;
+  ein Update läuft über dieselbe Vorschau wie oben. **Lokal geändert** heißt, dass das Profil
+  der Instanz seit der Übernahme bearbeitet wurde.
+
+Unter **Einstellungen** schaltet ein Admin den Katalog ab, etwa für eine Installation ohne
+Internet, oder stellt eine andere Index-URL ein, z. B. einen Fork oder einen internen Katalog.
+Die URL muss mit `https://` beginnen. Der Dateiimport geht immer, auch mit abgeschaltetem
+Katalog.
+
+### Testdaten exportieren
+
+Damit die Prüfung im Repository sieht, dass jedes Objekt seinen Wert findet, gehört zu einem
+eingereichten Profil eine Datei `fixtures.json` mit aufgezeichneten Antworten des Geräts.
+**Testdaten exportieren** erzeugt sie aus den letzten Antworten der Instanz und zeigt sie vor
+dem Herunterladen an.
+
+Die Antworten sind **beschnitten auf die Werte, die das Profil liest**. Alles andere fällt weg,
+z. B. Seriennummer, IP-Adressen oder der WLAN-Name des Geräts. Wie beim Profil-Export bricht
+der Export ab, wenn ein geheimer Wert der Instanz oder die Basis-URL darin steht. Für
+Fähigkeiten, deren Antwort OBS noch nicht gespeichert hat, nennt die Vorschau den Namen; lass
+die Instanz dann einmal abfragen und exportiere erneut.
+
+### Aufbau des Repositorys
+
+```
+profiles/<hersteller>/<gerät>/
+    profile.json      # das exportierte Profil
+    fixtures.json     # die exportierten Testdaten
+    README.md         # Gerät, getestete Firmware, Hinweise
+index.json            # erzeugt die CI, nie von Hand
+```
+
+Die CI prüft jedes Profil mit OBS selbst:
+
+```bash
+python -m obs.adapters.http_api.check profile.json --fixtures fixtures.json
+```
+
+Das prüft das Profil wie der Import und rechnet jedes Objekt gegen die Testdaten. Der
+Exit-Code ist nicht 0, wenn etwas fehlschlägt; so lässt sich ein Profil auch vor dem
+Einreichen lokal prüfen.
+
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}
 
 Ist in einer MESSAGE-Verknüpfung oder im Logikbaustein **Benachrichtigung** mindestens ein

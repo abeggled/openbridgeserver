@@ -42,14 +42,16 @@ class ExportError(ValueError):
 # ---------------------------------------------------------------------------
 
 
-def _texts(value: Any, where: str = "") -> list[tuple[str, str]]:
+def json_texts(value: Any, where: str = "") -> list[tuple[str, str]]:
     """Every key and scalar of a JSON value as text, with where it sits."""
     if isinstance(value, dict):
         return [
-            item for key, child in value.items() for item in ((f"{where}.{key}".lstrip("."), str(key)), *_texts(child, f"{where}.{key}".lstrip(".")))
+            item
+            for key, child in value.items()
+            for item in ((f"{where}.{key}".lstrip("."), str(key)), *json_texts(child, f"{where}.{key}".lstrip(".")))
         ]
     if isinstance(value, list):
-        return [item for index, child in enumerate(value) for item in _texts(child, f"{where}[{index}]")]
+        return [item for index, child in enumerate(value) for item in json_texts(child, f"{where}[{index}]")]
     return [(where, text_of(value))]
 
 
@@ -65,7 +67,7 @@ def export_profile(config: dict[str, Any]) -> dict[str, Any]:
     secrets = secret_values(profile, parsed.resolved_values)
     base_url = parsed.base_url.lower()
     raw: dict[str, Any] = config["profile"]  # HttpApiAdapterConfig accepted it: a dict
-    for where, text in _texts(raw):
+    for where, text in json_texts(raw):
         if any(secret in text for secret in secrets):
             raise ExportError("secretInProfile", f"{where} contains the value of a secret instance field", {"where": where})
         if base_url in text.lower():

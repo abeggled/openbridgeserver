@@ -181,6 +181,23 @@ describe('useAdapterStore', () => {
     expect(types).toEqual(['KNX', 'MQTT'])
   })
 
+  it('fetchTypes sorts the types alphabetically', async () => {
+    adapterApiMock.list.mockResolvedValue({
+      data: [
+        { adapter_type: 'HTTP_API',  hidden: false },
+        { adapter_type: 'GO2RTC',    hidden: false },
+        { adapter_type: 'WEBHOOK',   hidden: false },
+        { adapter_type: 'ANWESENHEITSSIMULATION', hidden: false },
+        { adapter_type: 'MODBUS_TCP', hidden: false },
+        { adapter_type: 'MODBUS_RTU', hidden: false },
+      ],
+    })
+    const { useAdapterStore } = await import('@/stores/adapters')
+    const store = useAdapterStore()
+
+    expect(await store.fetchTypes()).toEqual(['ANWESENHEITSSIMULATION', 'GO2RTC', 'HTTP_API', 'MODBUS_RTU', 'MODBUS_TCP', 'WEBHOOK'])
+  })
+
   it('adapters is an alias that references the same array as instances', async () => {
     const { useAdapterStore } = await import('@/stores/adapters')
     const store = useAdapterStore()
