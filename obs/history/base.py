@@ -5,13 +5,16 @@ from __future__ import annotations
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 
 class HistoryPlugin(ABC):
     """Abstract base for history backends (SQLite, InfluxDB, TimescaleDB, ...).
     Implement all three methods to add a new backend.
     """
+
+    # Name of the backend as in the ``history.plugin`` setting.
+    backend: ClassVar[str]
 
     @abstractmethod
     async def write(

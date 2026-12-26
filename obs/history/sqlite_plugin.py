@@ -36,6 +36,8 @@ _INTERVALS: dict[str, tuple[str, int]] = {
 class SQLiteHistoryPlugin(HistoryPlugin):
     """History stored in the main SQLite DB (history_values table)."""
 
+    backend = "sqlite"
+
     def __init__(self, db: Any) -> None:
         from obs.db.database import Database
 

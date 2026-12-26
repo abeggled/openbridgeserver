@@ -19,6 +19,7 @@ import yaml
 from obs import __version__
 from obs.api.auth import hash_password
 from obs.api.v1.support import sanitize_support_data
+from obs.db.backup import copy_for_backup
 from obs.logic.capabilities import LOGIC_CAPABILITIES
 
 VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -263,7 +264,7 @@ def _support_package_target(output: str) -> Path:
 
 
 def create_backup(db_path: Path, output: str | None = None) -> Path:
-    """Create a consistent SQLite backup using the sqlite backup API."""
+    """Create a consistent SQLite backup, without the telemetry state (#1235)."""
     if not db_path.exists():
         raise AdminCliError(f"Datenbank nicht gefunden: {db_path}")
 
@@ -276,8 +277,7 @@ def create_backup(db_path: Path, output: str | None = None) -> Path:
     try:
         source = sqlite3.connect(db_path, timeout=0.2)
         dest = sqlite3.connect(target)
-        with dest:
-            source.backup(dest)
+        copy_for_backup(source, dest)
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower():
             raise AdminCliError(f"Datenbank ist gesperrt, Backup abgebrochen: {db_path}") from exc
@@ -815,7 +815,10 @@ def create_support_package(db_path: Path) -> dict[str, Any]:
 
         app_settings = {}
         if _table_exists(conn, "app_settings"):
-            app_settings = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM app_settings ORDER BY key").fetchall()}
+            app_settings = {
+                row["key"]: row["value"]
+                for row in conn.execute("SELECT key, value FROM app_settings WHERE key NOT LIKE 'telemetry.%' ORDER BY key").fetchall()
+            }
 
         history_stats: dict[str, Any] = {"available": False, "reason": "table_missing"}
         if _table_exists(conn, "history_values"):

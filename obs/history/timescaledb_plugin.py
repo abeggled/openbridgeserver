@@ -58,6 +58,8 @@ _AGGFN: dict[str, str] = {
 class TimescaleDBHistoryPlugin(HistoryPlugin):
     """History stored in PostgreSQL / TimescaleDB."""
 
+    backend = "timescaledb"
+
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
         self._pool = None
