@@ -271,6 +271,9 @@ class PollGroup:
     #: The last answer, evaluated again at slot boundaries and midnight (#1616).
     body: bytes | None = None
     slots: list[Slot] = field(default_factory=list)
+    #: The failure of the last fetch, until a fetch succeeds. An answer evaluated from the stored body
+    #: keeps it as the status: a good value from the cache says nothing about the API (review #1619).
+    fetch_error: FetchError | None = None
 
     @property
     def key(self) -> str:
@@ -539,9 +542,10 @@ class HttpApiAdapter(AdapterBase):
             except FetchError as exc:
                 failures += 1
                 logger.warning("HTTP_API %s: %s failed: %s", self._instance_name, group.capability_id, exc.detail)
-                if boundary is not None and boundary <= wake:
-                    # The fetch was due at a slot boundary too: the stored answer still knows the new slot.
-                    # Delivered first, so the failure below stays the status.
+                group.fetch_error = exc
+                # A slot boundary that was due with the fetch, or passed while it ran: the stored answer
+                # still knows the new slot (review #1619).
+                if boundary is not None and boundary <= max(wake, _now()):
                     await self._deliver(group, max(_now(), boundary))
                 await self._set_error(group.capability_id, exc)
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
@@ -552,6 +556,7 @@ class HttpApiAdapter(AdapterBase):
                 next_fetch = _now() + delay
                 continue
             failures = 0
+            group.fetch_error = None
             group.body = body
             await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
             await self._deliver(group)
@@ -621,7 +626,7 @@ class HttpApiAdapter(AdapterBase):
             group.value = None
             await self._publish_bindings(group, None, "bad")
             return
-        await self._set_error(group.capability_id, None)
+        await self._set_error(group.capability_id, group.fetch_error)
         group.value = value
         await self._publish_bindings(group, value, "good")
 
