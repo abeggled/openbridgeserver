@@ -29,6 +29,7 @@ from obs.adapters import registry as adapter_registry
 from obs.api.audit import AuditLogWriter, AuditOutcome, build_audit_context
 from obs.api.auth import get_admin_user
 from obs.config import get_settings
+from obs.core.platform_info import detect_arch, detect_install_kind
 from obs.db.database import Database, get_db
 from obs.log_buffer import get_log_buffer, set_log_buffer_level
 
@@ -387,7 +388,7 @@ def _build_installation_info() -> dict[str, Any]:
     settings = get_settings()
     return sanitize_support_data(
         {
-            "installation_type": _detect_installation_type(),
+            "installation_type": detect_install_kind(),
             "obs_version": __version__,
             "config_source": _basename_only(os.environ.get("OBS_CONFIG") or "config.yaml"),
             "database": {
@@ -403,7 +404,7 @@ def _build_runtime_info(now: datetime) -> dict[str, Any]:
     return {
         "os": platform.system(),
         "os_release": platform.release(),
-        "architecture": platform.machine(),
+        "architecture": detect_arch(),
         "python_version": platform.python_version(),
         "environment": _detect_runtime_environment(),
         "started_at": _iso(_PROCESS_STARTED_AT),
@@ -836,15 +837,11 @@ def _is_endpoint_key(key: str | None) -> bool:
     return any(part in lowered for part in _ENDPOINT_KEY_PARTS)
 
 
-def _detect_installation_type() -> str:
-    if os.path.exists("/.dockerenv") or os.environ.get("container"):
-        return "docker"
-    return "native"
-
-
 def _detect_runtime_environment() -> dict[str, Any]:
+    install_kind = detect_install_kind()
     return {
-        "docker": os.path.exists("/.dockerenv") or bool(os.environ.get("container")),
+        "docker": install_kind == "docker",
+        "lxc": install_kind == "lxc",
         "raspberry_pi": platform.machine().startswith(("arm", "aarch64")),
     }
 

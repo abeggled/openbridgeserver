@@ -16,6 +16,9 @@ beforeEach(() => {
   vi.doMock('@/components/updates/UpdateNotice.vue', () => ({
     default: { name: 'UpdateNotice', template: '<div class="update-notice-stub" />' },
   }))
+  vi.doMock('@/components/telemetry/TelemetryConsentDialog.vue', () => ({
+    default: { name: 'TelemetryConsentDialog', template: '<div class="telemetry-dialog-stub" />' },
+  }))
   vi.doMock('@/components/layout/TopBar.vue', () => ({
     default: {
       name: 'TopBar',
@@ -30,6 +33,7 @@ afterEach(() => {
   vi.doUnmock('@/components/layout/Sidebar.vue')
   vi.doUnmock('@/components/layout/TopBar.vue')
   vi.doUnmock('@/components/updates/UpdateNotice.vue')
+  vi.doUnmock('@/components/telemetry/TelemetryConsentDialog.vue')
 })
 
 async function mountAppLayout(slot = '<p class="main">Content</p>') {
@@ -58,6 +62,11 @@ describe('AppLayout', () => {
   it('renders the global update notice on every page (#1370)', async () => {
     const w = await mountAppLayout()
     expect(w.find('.update-notice-stub').exists()).toBe(true)
+  })
+
+  it('hosts the one-time telemetry question on every page (#1238)', async () => {
+    const w = await mountAppLayout()
+    expect(w.find('.telemetry-dialog-stub').exists()).toBe(true)
   })
 
   it('renders slot content in the main area', async () => {

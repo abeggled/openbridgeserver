@@ -9,7 +9,13 @@
     </div>
 
     <!-- Card -->
-    <div class="card shadow-2xl">
+    <div v-if="askTelemetry" class="card shadow-2xl" data-testid="setup-telemetry">
+      <div class="card-body">
+        <h1 class="text-lg font-semibold mb-3">{{ $t('telemetry.title') }}</h1>
+        <TelemetryConsentForm @done="enter" />
+      </div>
+    </div>
+    <div v-else class="card shadow-2xl">
       <div class="card-body">
         <h1 class="text-lg font-semibold mb-1">{{ $t('setup.title') }}</h1>
         <p class="text-sm text-slate-400 mb-4">{{ $t('setup.intro') }}</p>
@@ -60,6 +66,11 @@ import { useI18n } from 'vue-i18n'
 import { setupApi } from '@/api/client'
 import { markSetupComplete } from '@/utils/setupStatus'
 import Spinner from '@/components/ui/Spinner.vue'
+import TelemetryConsentForm from '@/components/telemetry/TelemetryConsentForm.vue'
+import { useAuthStore } from '@/stores/auth'
+import { useSettingsStore } from '@/stores/settings'
+import { useTelemetryStore } from '@/stores/telemetry'
+import { useWebSocketStore } from '@/stores/websocket'
 
 // Mirrors MIN_PASSWORD_LENGTH in obs/api/setup.py — the backend rejects shorter
 // passwords with a 422 that would only be readable as a validation dump.
@@ -73,6 +84,20 @@ const router = useRouter()
 const form = reactive({ username: 'admin', password: '', passwordRepeat: '' })
 const loading = ref(false)
 const error = ref('')
+
+const auth = useAuthStore()
+const telemetry = useTelemetryStore()
+const settings = useSettingsStore()
+const ws = useWebSocketStore()
+// Second step (#1238): the question about usage statistics, unless the configuration rules them out.
+const askTelemetry = ref(false)
+
+// What LoginView does after a login.
+async function enter() {
+  ws.connect()
+  await settings.load()
+  router.push('/')
+}
 
 async function submit() {
   error.value = ''
@@ -94,7 +119,14 @@ async function submit() {
   try {
     await setupApi.createOwner(username, form.password)
     markSetupComplete()
-    router.push({ name: 'Login' })
+    // The question is an administrator's to answer: log the new one in. If that
+    // fails, the normal login takes over and asks there.
+    if (!(await auth.login(username, form.password))) {
+      router.push({ name: 'Login' })
+      return
+    }
+    askTelemetry.value = (await telemetry.load())?.consent_prompt_due === true
+    if (!askTelemetry.value) await enter()
   } catch (e) {
     error.value = e?.response?.status === 409 ? t('setup.errorAlreadyDone') : t('setup.errorFailed')
   } finally {

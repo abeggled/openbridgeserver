@@ -18,6 +18,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -48,6 +49,7 @@ from obs.core.formula import validate_formula
 from obs.core.registry import get_registry
 from obs.core.system_datapoints import SYSTEM_DATAPOINT_IDS, is_system_datapoint
 from obs.datetime_format import DATETIME_SETTING_KEYS, validate_datetime_setting
+from obs.db.backup import copy_for_backup, restore_copy
 from obs.db.database import Database, get_db
 from obs.logic.capabilities import LOGIC_CAPABILITIES, LOGIC_CREATE_CAPABILITY
 from obs.logic.cron_migration import log_changes as log_cron_changes
@@ -78,6 +80,8 @@ _SYSTEM_DP_PARAMS = tuple(sorted(str(dp_id) for dp_id in SYSTEM_DATAPOINT_IDS))
 _NOT_SYSTEM_DP_SQL = f"NOT IN ({', '.join('?' * len(_SYSTEM_DP_PARAMS))})"
 # app_settings keys of the update check, see obs/update/service.py.
 _UPDATE_SETTING_PREFIX = "update."
+# Consent and installation ID (#1235) belong to this installation, never to a backup.
+_TELEMETRY_SETTING_PREFIX = "telemetry."
 
 
 _EXPORT_VERSION = "6"
@@ -548,9 +552,10 @@ async def export_config(
     ]
 
     # App-Settings (alle außer FA-Key — der wird separat übergeben für Rückwärtskompatibilität —
-    # und außer dem Update-Kanal und -Status (#1370), die zur jeweiligen Installation gehören)
+    # und außer Update-Kanal und -Status (#1370) und Telemetrie (#1235), die zur jeweiligen Installation gehören)
     setting_rows = await db.fetchall(
-        f"SELECT key, value FROM app_settings WHERE key != 'icons.fontawesome_api_key' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%' ORDER BY key"
+        f"SELECT key, value FROM app_settings WHERE key != 'icons.fontawesome_api_key' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%' "
+        f"AND key NOT LIKE '{_TELEMETRY_SETTING_PREFIX}%' ORDER BY key"
     )
     app_settings = [ExportedAppSetting(key=r["key"], value=r["value"]) for r in setting_rows]
 
@@ -684,7 +689,7 @@ async def export_db(
     background_tasks: BackgroundTasks,
     _user: str = Depends(get_admin_user),
 ) -> FileResponse:
-    """Erstellt eine konsistente SQLite-Sicherung via sqlite3.backup() und gibt sie als Datei zurück."""
+    """Erstellt eine konsistente SQLite-Sicherung (ohne Telemetrie-Zustand, #1235) und gibt sie als Datei zurück."""
     from obs.config import get_settings
 
     src_path = get_settings().database.path
@@ -694,12 +699,13 @@ async def export_db(
 
     with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as tmp:
         pass
+
+    def copy() -> None:
+        with closing(sqlite3.connect(src_path)) as src, closing(sqlite3.connect(tmp.name)) as dst:
+            copy_for_backup(src, dst)
+
     try:
-        src = sqlite3.connect(src_path)
-        dst = sqlite3.connect(tmp.name)
-        src.backup(dst)
-        dst.close()
-        src.close()
+        await asyncio.to_thread(copy)
     except Exception as exc:
         os.unlink(tmp.name)
         raise HTTPException(status_code=500, detail=f"Backup fehlgeschlagen: {exc}") from exc
@@ -785,14 +791,11 @@ async def import_db(
             await lifecycle.disconnect()
             db_disconnected = True
 
-            # Restore via sqlite3.backup()
+            # Restore via sqlite3.backup(); der Telemetrie-Zustand dieser Installation bleibt (#1235)
             try:
-                src_conn = sqlite3.connect(tmp.name)
-                dst_conn = sqlite3.connect(dst_path)
-                src_conn.backup(dst_conn)
-                db_replaced = True
-                dst_conn.close()
-                src_conn.close()
+                with closing(sqlite3.connect(tmp.name)) as src_conn, closing(sqlite3.connect(dst_path)) as dst_conn:
+                    restore_copy(src_conn, dst_conn)
+                    db_replaced = True
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"Datenbankwiederherstellung fehlgeschlagen: {exc}") from exc
 
@@ -853,6 +856,16 @@ async def import_db(
                 await update_service.keep_after_restore()
         except Exception:
             logger.exception("Update status reload after DB restore failed")
+
+        # Dasselbe für die Telemetrie (#1235), falls das Backup noch keine app_settings hatte
+        try:
+            from obs.telemetry.scheduler import get_optional_telemetry_service
+
+            telemetry_service = get_optional_telemetry_service()
+            if telemetry_service is not None:
+                await telemetry_service.keep_after_restore()
+        except Exception:
+            logger.exception("Telemetry state write-back after DB restore failed")
 
         operation_succeeded = True
         writer = AuditLogWriter(db, audit_context)
@@ -1453,9 +1466,10 @@ async def import_config(
     imported_datetime_settings: dict[str, str] = {}
     deferred_alarms = None
     for s in body.app_settings:
-        if s.key.startswith(_UPDATE_SETTING_PREFIX):
-            # Installation-specific (#1370): the channel follows the installed
-            # version, the status is a cache. Neither is taken from a backup.
+        if s.key.startswith((_UPDATE_SETTING_PREFIX, _TELEMETRY_SETTING_PREFIX)):
+            # Installation-specific: the update channel follows the installed
+            # version, its status is a cache (#1370), and nobody on this
+            # installation gave a consent found in a backup (#1235).
             continue
         try:
             if s.key in DATETIME_SETTING_KEYS:
@@ -1811,10 +1825,13 @@ async def factory_reset(
         logger.exception("Hierarchy reset failed")
         result.errors.append(f"Hierarchy reset failed: {exc}")
 
-    # App-Settings zurücksetzen (Autobackup-Einstellungen sowie Update-Kanal und -Status (#1370)
-    # behalten — beide gehören zur Installation, nicht zur Konfiguration —, Standard-Timezone wiederherstellen)
+    # App-Settings zurücksetzen (Autobackup-Einstellungen, Update-Kanal und -Status (#1370)
+    # und Telemetrie (#1235) behalten — sie gehören zur Installation, nicht zur Konfiguration —, Standard-Timezone wiederherstellen)
     try:
-        await db.execute_and_commit(f"DELETE FROM app_settings WHERE key NOT LIKE 'autobackup.%' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%'")
+        await db.execute_and_commit(
+            f"DELETE FROM app_settings WHERE key NOT LIKE 'autobackup.%' AND key NOT LIKE '{_UPDATE_SETTING_PREFIX}%' "
+            f"AND key NOT LIKE '{_TELEMETRY_SETTING_PREFIX}%'"
+        )
         await db.execute_and_commit("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('timezone', 'Europe/Zurich')")
         await db.execute_and_commit("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('date_format', 'dd.MM.yyyy')")
         await db.execute_and_commit("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('time_format', 'HH:mm:ss')")

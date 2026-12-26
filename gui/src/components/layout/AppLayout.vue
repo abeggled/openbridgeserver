@@ -12,6 +12,7 @@
         <slot />
       </main>
     </div>
+    <TelemetryConsentDialog />
   </div>
 </template>
 
@@ -20,6 +21,7 @@ import { ref, onMounted } from 'vue'
 import Sidebar from './Sidebar.vue'
 import TopBar  from './TopBar.vue'
 import UpdateNotice from '@/components/updates/UpdateNotice.vue'
+import TelemetryConsentDialog from '@/components/telemetry/TelemetryConsentDialog.vue'
 import { useKnxProjectStore } from '@/stores/knxProject'
 import { useAuthStore } from '@/stores/auth'
 

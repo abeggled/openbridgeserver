@@ -386,6 +386,12 @@ Services initialize in this fixed order (reverse-order shutdown):
     Registry on every load) and schedules the first GitHub check a random 0–719 minutes later.
     `update_check.enabled: false` in `config.yaml` turns every request to GitHub off; the
     integration test session does that.
+14. Telemetry (`init_telemetry_service` from `obs/telemetry/scheduler.py`, issue #1235) — opt-in
+    usage statistics. Without an administrator's consent no request leaves the host;
+    `telemetry.enabled: false` switches it off for good and hides the question in the Admin GUI,
+    which the integration test session and the E2E stack rely on. A payload key may only be added
+    together with `ALLOWED_KEYS`, the JSON schema in `tests/contracts/` and in
+    `abeggled/openbridge-www` (the server first), the help page and the privacy policy.
 
 ### Core Data Flow
 
@@ -550,6 +556,7 @@ RCs never receive the `latest` tag.
   - `openbridgeserver-app-bundle_<version>.tar.gz` — arch-agnostic app archive (`obs/`, `gui_dist/`, `frontend_dist/`, `help_dist/`, `requirements.txt`, `obs-update`) used for in-place updates; built once from the amd64 job
 - App installs to `/opt/obs/`, Python venv at `/opt/obs/venv/`, data volume at `/data/`
 - Installed version tracked in `/opt/obs/version` (written by `obs-update` after each install)
+- `/opt/obs/install-kind` holds `lxc` (the Docker image sets `OBS_INSTALL_KIND=docker` instead); `obs/core/platform_info.py` reads it. The template build writes it, the app bundle must not contain it, so `obs-update` never touches it
 - `obs-update` script at `/usr/local/bin/obs-update` presents an interactive version picker (all RCs + up to two stable releases, sorted semantically). It self-updates on every install by copying the `obs-update` from the extracted bundle.
 
 #### Mosquitto in the LXC template
