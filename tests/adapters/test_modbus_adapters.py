@@ -1319,9 +1319,17 @@ class TestBindingDeleteRecreateCycleRegression:
 
         # Step 4: new binding must poll multiple times, not just once
         bus.publish.reset_mock()
-        await asyncio.sleep(0.2)  # ~4 cycles at poll_interval=0.05
 
-        good_events = [c.args[0] for c in bus.publish.call_args_list if hasattr(c.args[0], "quality") and c.args[0].quality == "good"]
+        def _good_events() -> list:
+            return [c.args[0] for c in bus.publish.call_args_list if hasattr(c.args[0], "quality") and c.args[0].quality == "good"]
+
+        # Wait for the polls, not for a fixed time: a busy event loop (e.g. a garbage
+        # collection on a CI runner) may leave room for a single cycle in a short window.
+        deadline = time.monotonic() + 5
+        while len(_good_events()) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+        good_events = _good_events()
         assert len(good_events) >= 2, (
             f"Expected >=2 good polls after delete+recreate, got {len(good_events)}. "
             "New binding only polled once then stopped — original bug not fixed."

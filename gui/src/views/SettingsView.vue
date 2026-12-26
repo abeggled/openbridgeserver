@@ -830,7 +830,13 @@
                 <option value="SOURCE">{{ $t('settings.importexport.knxDirectionSource') }}</option>
                 <option value="DEST">{{ $t('settings.importexport.knxDirectionDest') }}</option>
               </select>
+              <p class="text-xs text-slate-500 mt-1">{{ $t('settings.importexport.knxDirectionHint') }}</p>
             </div>
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" v-model="knxUpdateNames" class="w-4 h-4 rounded accent-blue-500" data-testid="knx-update-names" />
+              <span class="text-sm text-slate-600 dark:text-slate-300">{{ $t('settings.importexport.knxUpdateNames') }}</span>
+            </label>
+            <p class="text-xs text-slate-500 -mt-1">{{ $t('settings.importexport.knxUpdateNamesHint') }}</p>
           </div>
 
           <div class="form-group">
@@ -2842,6 +2848,7 @@ const knxGaCount          = ref(0)
 const knxCreateDps        = ref(false)
 const knxAdapterName      = ref('')
 const knxDirection        = ref('SOURCE')
+const knxUpdateNames      = ref(false)
 const knxAdapterInstances = ref([])
 const knxHierarchyOptions = [
   { mode: 'groups',    labelKey: 'settings.importexport.knxHierarchyTopology'  },
@@ -2923,6 +2930,7 @@ async function doKnxImport() {
     if (knxCreateDps.value && knxAdapterName.value) {
       params.adapter_name = knxAdapterName.value
       params.direction    = knxDirection.value
+      params.update_names = knxUpdateNames.value
     }
     const hierarchyModes = selectedKnxHierarchyModes()
     if (hierarchyModes.length > 0) {
@@ -2937,6 +2945,10 @@ async function doKnxImport() {
     // Named, not silent: a GA a read-only system DataPoint already writes to gets
     // no second DataPoint, and the missing one would otherwise look like a bug (#1370).
     if (data.skipped_system > 0) msg += t('settings.importexport.knxImportResultSkippedSystem', { n: data.skipped_system })
+    // Same for a GA that a binding already uses as its state GA (#1313).
+    if (data.skipped_state > 0) msg += t('settings.importexport.knxImportResultSkippedState', { n: data.skipped_state })
+    // And for a DPT of the project that another binding of the object rules out.
+    if (data.kept_dpt > 0) msg += t('settings.importexport.knxImportResultKeptDpt', { n: data.kept_dpt })
     if (data.locations > 0) msg += t('settings.importexport.knxImportResultLocations', { n: data.locations })
     if (data.trades   > 0) msg += t('settings.importexport.knxImportResultTrades',    { n: data.trades })
     knxResult.value = { ok: true, text: msg, hierarchies: Array.isArray(data.hierarchies) ? data.hierarchies : [] }

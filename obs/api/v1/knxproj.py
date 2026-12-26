@@ -11,8 +11,10 @@ import asyncio
 import json
 import logging
 import uuid as uuid_mod
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import (
     APIRouter,
@@ -93,6 +95,12 @@ class ImportResult(BaseModel):
     # Gruppenadressen, die ein schreibgeschützter System-Datenpunkt (#1370) bereits
     # bedient: kein DataPoint angelegt, damit die GA nicht doppelt beschrieben wird.
     skipped_system: int = 0
+    # Gruppenadressen, die eine Verknüpfung dieser Instanz nur als Rückmelde-GA nutzt
+    # (#1313): kein eigener DataPoint angelegt.
+    skipped_state: int = 0
+    # Verknüpfungen, die ihren DPT behalten, weil ihr DataPoint Texte behält, die sie mit
+    # dem neuen nicht übertragen könnten (#1313).
+    kept_dpt: int = 0
     locations: int = 0
     functions: int = 0
     trades: int = 0
@@ -176,23 +184,283 @@ class KnxDevicePage(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _type_of_dpt(dpt: str | None) -> tuple[str, str | None]:
+    """data_type and unit of a DPT; UNKNOWN without a DPT or for one OBS does not know."""
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+
+    dpt_def = DPTRegistry.get(dpt) if dpt else None
+    if dpt_def and dpt_def.dpt_id != "UNKNOWN":
+        return dpt_def.data_type, dpt_def.unit or None
+    return "UNKNOWN", None
+
+
+def _default_dpt() -> str:
+    """The DPT the adapter uses for a KNX binding without ``dpt_id``. An empty one is not absent: it means UNKNOWN there."""
+    from obs.adapters.knx.adapter import KnxBindingConfig
+
+    return KnxBindingConfig.model_fields["dpt_id"].default
+
+
+# Zwischen Lesen und Schreiben kann ein Binding eine andere GA oder einen anderen DPT bekommen
+# haben; dann gilt der Wert aus dem Projekt nicht mehr dafür (#1313).
+_BINDING_UNCHANGED_SQL = "json_extract(config, '$.group_address') IS ? AND json_extract(config, '$.dpt_id') IS ?"
+_BINDING_STILL_THERE_SQL = f"EXISTS (SELECT 1 FROM adapter_bindings WHERE id=? AND {_BINDING_UNCHANGED_SQL})"
+
+
+def _value_map(raw: str | None) -> dict[str, str]:
+    """The stored value map of a binding; empty without one."""
+    return (json.loads(raw) if raw else None) or {}
+
+
+def _map_fits(value_map: dict[str, str], direction: str, data_type: str) -> bool:
+    """Whether a DataPoint of ``data_type`` can hold the values it exchanges with a binding's value map.
+
+    A reading binding delivers the mapped values as they are: the text "50" is no INTEGER, and
+    OBS drops it. A write-only one looks up the values of the DataPoint, so each key must be
+    the text of a value of that type.
+    """
+    from obs.core.transformation import apply_value_map
+    from obs.models.types import DataTypeRegistry, coerce_text_value_for_type
+
+    if data_type == "UNKNOWN":
+        return True
+    if direction != "DEST":
+        return all(DataTypeRegistry.get(data_type).accepts(value) for value in value_map.values())
+    try:
+        return all(apply_value_map(coerce_text_value_for_type(key, data_type), {key: value_map}) is value_map for key in value_map)
+    except ValueError:
+        return False
+
+
+def _formula_fits(formula: str, dpt: str | None, data_type: str) -> bool:
+    """Whether a DataPoint of ``data_type`` takes what a reading binding's formula makes of telegrams of ``dpt``.
+
+    It is applied to some decoded payloads, as the adapter does. That shows what does not fit,
+    but no proof that every telegram gives an int: see :func:`_conversion_keeps_type`.
+    """
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+    from obs.core.formula import apply_formula
+    from obs.models.types import DataTypeRegistry
+
+    definition = DPTRegistry.get(dpt or "")
+    for byte in (0x00, 0x01, 0x33, 0xFF):
+        try:
+            value = definition.decoder(bytes([byte] * definition.size_bytes))
+        except ValueError:
+            continue  # no valid value, e.g. month 0
+        if not DataTypeRegistry.get(data_type).accepts(apply_formula(formula, value)):
+            return False
+    return True
+
+
+def _conversion_keeps_type(binding: Any, current: str, dpt: str | None) -> bool:
+    """Whether what a binding's value map or formula exchanges fits the current type of its DataPoint, but not that of ``dpt``."""
+    new = _type_of_dpt(dpt)[0]
+    value_map, direction, formula = _value_map(binding["value_map"]), binding["direction"], binding["value_formula"]
+    if _map_fits(value_map, direction, current) and not _map_fits(value_map, direction, new):
+        return True
+    if not formula or direction == "DEST" or not _formula_fits(formula, dpt, current):
+        return False
+    # A formula may give a float for any single telegram. FLOAT and UNKNOWN take ints too, so
+    # they are never narrowed to INTEGER, whatever the samples say.
+    return (new == "INTEGER" and current in ("FLOAT", "UNKNOWN")) or not _formula_fits(formula, dpt, new)
+
+
+def _holds(data_type: str, value_type: str) -> bool:
+    """Whether a DataPoint of ``data_type`` takes the values of ``value_type``: FLOAT takes ints too."""
+    return data_type == value_type or (data_type, value_type) == ("FLOAT", "INTEGER")
+
+
+async def _fits_all_readers(db: Database, dp_id: str, data_type: str, binding_id: str, changed: dict[str, str]) -> bool:
+    """Whether a DataPoint without a known type may take ``data_type`` from the binding ``binding_id``.
+
+    UNKNOWN takes any value. A type that does not fit what another enabled reading binding
+    delivers would make OBS drop values, so it stays UNKNOWN then. The values of another
+    adapter or an unknown DPT say nothing: beside them only a reading binding sets the type.
+    """
+    rows = await db.fetchall(
+        """SELECT id, direction, value_map, value_formula, UPPER(adapter_type)='KNX' AS is_knx,
+                  CASE WHEN json_type(config, '$.dpt_id') IS NULL THEN ? ELSE json_extract(config, '$.dpt_id') END AS dpt_id
+           FROM adapter_bindings WHERE datapoint_id=? AND enabled AND direction IN ('SOURCE', 'BOTH')""",
+        (_default_dpt(), dp_id),
+    )
+    reads_itself = any(row["id"] == binding_id for row in rows)
+    for row in rows:
+        dpt = changed.get(row["id"], row["dpt_id"])
+        value_map, value_type = _value_map(row["value_map"]), _type_of_dpt(dpt)[0]
+        if row["id"] == binding_id:
+            continue  # _conversion_keeps_type() has checked it
+        if not row["is_knx"] or value_type == "UNKNOWN":
+            fits = reads_itself
+        elif value_map:
+            fits = _map_fits(value_map, row["direction"], data_type)
+        elif row["value_formula"]:
+            fits = data_type != "INTEGER" and _formula_fits(row["value_formula"], dpt, data_type)
+        else:
+            fits = _holds(data_type, value_type)
+        if not fits:
+            return False
+    return True
+
+
+async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[str, str]) -> list[tuple[str, str | None, str, str]]:
+    """(data type, unit, DataPoint id, binding id) for DataPoints whose bindings get another DPT (binding id → DPT).
+
+    A DataPoint may have several bindings, also of other instances or adapters. Its type
+    follows the one it came from, in this order:
+
+    1. an enabled reading KNX binding whose values fit the type, because they have to keep
+       fitting: by its stored DPT, or because its value map or formula produces the type.
+    2. an enabled reading binding of another adapter. Its values have no DPT to follow.
+    3. a write-only or disabled KNX binding whose stored DPT fits the type.
+    4. any other one.
+
+    Among equals one that fits the unit too wins. Then a changed reading one wins if its new
+    values no longer fit the type, then an unchanged one, so the type stays.
+    It also stays if the values of the binding's map or formula fit it, but not the new one. A DataPoint
+    without a known type takes the new one, if possible of a reading binding (#1313).
+    """
+    rows = await db.fetchall(
+        """SELECT ab.id, ab.datapoint_id, ab.direction, ab.value_map, ab.value_formula, dp.data_type, dp.unit,
+                  UPPER(ab.adapter_type)='KNX' AS is_knx,
+                  ab.enabled AND ab.direction IN ('SOURCE', 'BOTH') AS reads,
+                  CASE WHEN UPPER(ab.adapter_type)='KNX' AND json_type(ab.config, '$.dpt_id') IS NULL THEN ?
+                       ELSE json_extract(ab.config, '$.dpt_id') END AS dpt_id
+           FROM adapter_bindings ab JOIN datapoints dp ON dp.id = ab.datapoint_id
+           WHERE ab.datapoint_id IN (SELECT datapoint_id FROM adapter_bindings WHERE adapter_instance_id=?)
+           ORDER BY ab.created_at, ab.rowid""",
+        (_default_dpt(), adapter_instance_id),
+    )
+    origins: dict[str, tuple[tuple, Any, bool]] = {}
+    for row in rows:
+        data_type, unit = _type_of_dpt(row["dpt_id"])
+        reads, is_changed = bool(row["reads"]), row["id"] in changed
+        converted = False
+        if row["data_type"] == "UNKNOWN":
+            rank: tuple = (is_changed, reads)
+        else:
+            same_type = data_type == row["data_type"]
+            if reads and not same_type and row["is_knx"]:
+                value_map, formula = _value_map(row["value_map"]), row["value_formula"]
+                converted = bool(value_map) and _map_fits(value_map, row["direction"], row["data_type"])
+                converted = converted or (bool(formula) and _formula_fits(formula, row["dpt_id"], row["data_type"]))
+            if reads and (same_type or converted):
+                order = 3
+            elif reads and not row["is_knx"]:
+                order = 2
+            else:
+                order = int(same_type)
+            outgrown = (
+                order == 3
+                and is_changed
+                and not converted
+                and not _holds(row["data_type"], _type_of_dpt(changed[row["id"]])[0])
+                and not _conversion_keeps_type(row, row["data_type"], changed[row["id"]])
+            )
+            rank = (order, reads, converted or (same_type and unit == (row["unit"] or None)), outgrown, not is_changed)
+        if row["datapoint_id"] not in origins or rank > origins[row["datapoint_id"]][0]:
+            origins[row["datapoint_id"]] = (rank, row, converted)
+    updates = []
+    for dp_id, (_rank, row, converted) in origins.items():
+        if row["id"] in changed and not converted:
+            dpt = changed[row["id"]]
+            if not _conversion_keeps_type(row, row["data_type"], dpt):
+                updates.append((*_type_of_dpt(dpt), dp_id, row["id"]))
+    return updates
+
+
+class _DptChange(NamedTuple):
+    """A new DPT for an existing binding; ``unchanged`` is the state it was read in."""
+
+    dpt: str
+    row_ts: str
+    unchanged: tuple
+    dp_id: str
+    address: str
+    replaced: str | None  # the DPT the adapter used so far
+
+
+async def _rejected_types(db: Database, types: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Those (DataPoint id, new data type) that a binding of the DataPoint cannot take.
+
+    The same check guards the DataPoint PATCH, e.g. for a Modbus text register, which needs
+    a STRING object (#1548). The import then keeps the type instead of failing as a whole.
+    """
+    from obs.api.v1.bindings import find_binding_rejecting_data_type
+
+    rejected = set()
+    for dp_id, data_type in sorted(types):
+        message = await find_binding_rejecting_data_type(db, dp_id, data_type)
+        if message is not None:
+            rejected.add((dp_id, data_type))
+            logger.warning("KNX-Import: Datentyp des DataPoints %s bleibt. %s", dp_id, message)
+    return rejected
+
+
+def _loses_texts(old: str | None, new: str) -> bool:
+    """Whether a KNX binding of an object that keeps its texts could exchange them with DPT ``old``, but not with ``new``.
+
+    Then the binding keeps its DPT (#1313). Between numeric DPTs nothing is lost: both encode
+    a text like "50", and only the one from the project gives the receiver the right value.
+    A value map does not help: it passes on every text without an entry as it is.
+    """
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+
+    def encodes_texts(dpt: str | None) -> bool:
+        try:
+            DPTRegistry.get(dpt or "").encoder("text")
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    if _type_of_dpt(old)[0] == "STRING" and _type_of_dpt(new)[0] != "STRING":
+        return True
+    return encodes_texts(old) and not encodes_texts(new)
+
+
+# Je Adapter-Instanz die laufenden Importe, jeder mit den Gruppenadressen, deren DPT seit
+# seinem Beginn ein anderer Import geschrieben hat.
+_running_imports: dict[str, list[set[str]]] = {}
+
+
+@contextmanager
+def _running_import(adapter_instance_id: str) -> Iterator[set[str]]:
+    """Register an import before it reads; yields the addresses another one overtakes it on (#1313)."""
+    overtaken: set[str] = set()
+    running = _running_imports.setdefault(adapter_instance_id, [])
+    running.append(overtaken)
+    try:
+        yield overtaken
+    finally:
+        # Nach Identität entfernen: Leere Mengen sind untereinander gleich
+        running[:] = [other for other in running if other is not overtaken]
+        if not running:
+            del _running_imports[adapter_instance_id]
+
+
 async def _bulk_import_datapoints(
     records: list[Any],
     adapter_name: str,
     direction: str,
     db: Database,
     now: str,
-) -> tuple[int, int, int]:
+    update_names: bool = False,
+) -> tuple[int, int, int, int, int]:
     """Erstellt DataPoints + KNX-Bindings für alle records in einer DB-Transaktion.
-    Bestehende Bindings (gleiche group_address + adapter_instance) werden aktualisiert.
 
-    Returns: (created, updated, skipped_system) — skipped_system zählt die
-    Gruppenadressen, die ein schreibgeschützter System-Datenpunkt (#1370)
-    bereits bedient und für die deshalb kein DataPoint angelegt wird.
+    Bestehende Bindings (gleiche group_address + adapter_instance) behalten, was von
+    Hand eingestellt wurde (#1313): Der Import pflegt in der Konfiguration nur
+    ``dpt_id``, alle anderen Konfigurationsschlüssel bleiben. ``direction`` gilt nur für
+    neue Bindings, der Name wird nur mit ``update_names`` übernommen, Datentyp und
+    Einheit folgen nur einem geänderten DPT. Welchen DPT der vorherige Import für ein
+    Binding nannte, steht in ``knx_imported_dpts``.
+
+    Returns: (created, updated, skipped_system, skipped_state, kept_dpt) — skipped_system zählt
+    die Gruppenadressen, die ein schreibgeschützter System-Datenpunkt (#1370) bereits
+    bedient, skipped_state jene, die ein Binding nur als Rückmelde-GA nutzt (#1313).
+    Für beide wird kein DataPoint angelegt. kept_dpt zählt die Bindings, deren DPT bleibt,
+    weil der DataPoint Texte behält, die sie mit dem neuen nicht übertragen könnten.
     """
-    from obs.adapters.knx.dpt_registry import DPTRegistry, keeps_stored_subtype
-    from obs.core.registry import ValueState, _row_to_datapoint, get_registry
-
     # --- Adapter-Instanz ermitteln ---
     instance_row = await db.fetchone(
         "SELECT id, adapter_type FROM adapter_instances WHERE name=?",
@@ -205,79 +473,142 @@ async def _bulk_import_datapoints(
         )
     adapter_instance_id: str = instance_row["id"]
     adapter_type: str = instance_row["adapter_type"]
+    with _running_import(adapter_instance_id) as overtaken:
+        return await _import_into_instance(records, adapter_instance_id, adapter_type, direction, db, now, update_names, overtaken)
 
-    # --- Bestehende Bindings laden (group_address → {binding_id, dp_id}) ---
+
+async def _import_into_instance(
+    records: list[Any],
+    adapter_instance_id: str,
+    adapter_type: str,
+    direction: str,
+    db: Database,
+    now: str,
+    update_names: bool,
+    overtaken: set[str],
+) -> tuple[int, int, int, int, int]:
+    """The import of :func:`_bulk_import_datapoints`; ``overtaken`` fills up while it runs."""
+    from obs.adapters.knx.dpt_registry import keeps_stored_subtype
+    from obs.core.registry import ValueState, _row_to_datapoint, get_registry
+
+    try:
+        type_lock: Any = get_registry().external_write_lock
+    except RuntimeError:
+        type_lock = nullcontext()  # Registry nicht verfügbar (z.B. in Tests)
+
+    # --- Bestehende Bindings laden (group_address → [{binding_id, dp_id}, …]) ---
+    # Dazu der DPT, den der vorherige Import für das Binding nannte. Der Katalog
+    # (knx_group_addresses) taugt dafür nicht: Er gilt für alle Instanzen und wird auch
+    # ohne Objekte importiert.
     existing_rows = await db.fetchall(
-        """SELECT ab.id, ab.datapoint_id, ab.config, dp.data_type, dp.unit
+        """SELECT ab.id, ab.datapoint_id, ab.config, dp.data_type,
+                  imported.address AS imported_address, imported.dpt AS imported_dpt
            FROM adapter_bindings ab LEFT JOIN datapoints dp ON dp.id = ab.datapoint_id
-           WHERE ab.adapter_instance_id=?""",
+           LEFT JOIN knx_imported_dpts imported ON imported.binding_id = ab.id
+           WHERE ab.adapter_instance_id=?
+           ORDER BY ab.created_at, ab.rowid""",
         (adapter_instance_id,),
     )
-    existing_map: dict[str, dict[str, str]] = {}
+    existing_map: dict[str, list[dict[str, Any]]] = {}
     # A read-only system DataPoint (#1370) may carry a DEST binding to a GA. The
     # import must neither rename it nor turn that binding into one that writes
     # into it, nor add a second DataPoint for the GA OBS itself sends to.
     system_gas: set[str] = set()
+    # GAs already served as the state GA of a binding: a DataPoint of their own, which
+    # the user may have deleted for that reason, must not come back (#1313).
+    state_gas: set[str] = set()
     for row in existing_rows:
         try:
             cfg = json.loads(row["config"])
             ga = try_normalize_ga(cfg.get("group_address"))
+            state_ga = try_normalize_ga(cfg.get("state_group_address"))
+            if state_ga:
+                state_gas.add(state_ga)
             if ga and is_system_datapoint(row["datapoint_id"]):
                 system_gas.add(ga)
             elif ga:
-                existing_map[ga] = {
-                    "binding_id": row["id"],
-                    "dp_id": row["datapoint_id"],
-                    "dpt_id": cfg.get("dpt_id"),
-                    "data_type": row["data_type"],
-                    "unit": row["unit"],
-                }
+                existing_map.setdefault(ga, []).append(
+                    {
+                        "binding_id": row["id"],
+                        "dp_id": row["datapoint_id"],
+                        "dpt_id": cfg.get("dpt_id"),
+                        # womit der Adapter arbeitet
+                        "used_dpt": cfg.get("dpt_id", _default_dpt()),
+                        # wie gespeichert, für den Abgleich beim Schreiben
+                        "unchanged": (row["id"], cfg.get("group_address"), cfg.get("dpt_id")),
+                        "data_type": row["data_type"],
+                        # Ein inzwischen verschobenes Binding hat für seine neue GA keinen Vergleichsstand
+                        "previous_dpt": row["imported_dpt"] if row["imported_address"] == ga else None,
+                    }
+                )
         except (json.JSONDecodeError, KeyError):
             pass
 
     # --- Batch-Listen aufbauen ---
     dp_inserts: list[tuple] = []
     binding_inserts: list[tuple] = []
-    dp_updates: list[tuple] = []
-    binding_updates: list[tuple] = []
+    # Nur geänderte Spalten schreiben, nie zuvor gelesene Werte zurück: Eine Änderung
+    # während des Imports und die Werte einer zweiten GA desselben DataPoints bleiben so
+    # erhalten (#1313).
+    updated = 0
+    name_updates: list[tuple] = []
+    type_fills: list[tuple] = []
+    dpt_changes: dict[str, _DptChange] = {}  # binding_id → Änderung
     new_dp_ids: list[str] = []  # für Registry-Update
+    # (record, binding_id, gespeicherte GA) aller Bindings, für deren GA das Projekt einen DPT nennt
+    seen: list[tuple[Any, str, Any]] = []
     # Gruppenadressen, die schon ein System-Datenpunkt bedient (#1370) — übersprungen,
     # aber im Ergebnis ausgewiesen, damit der fehlende DataPoint erklärt ist.
     skipped_system: list[str] = []
+    skipped_state: list[str] = []
 
     base_time = datetime.fromisoformat(now)
 
     for row_idx, record in enumerate(records):
-        existing = existing_map.get(record.address)
-        keep = existing is not None and keeps_stored_subtype(record.dpt, existing["dpt_id"])
-        dpt = existing["dpt_id"] if keep else record.dpt
-        # DPT → data_type + unit aus Registry
-        dpt_def = DPTRegistry.get(dpt) if dpt else None
-        if keep:
-            data_type = existing["data_type"]
-            unit = existing["unit"]
-        elif dpt_def and dpt_def.dpt_id != "UNKNOWN":
-            data_type = dpt_def.data_type
-            unit = dpt_def.unit or None
-        else:
-            data_type = "UNKNOWN"
-            unit = None
-
-        config_dict = {"group_address": record.address}
-        if dpt:
-            config_dict["dpt_id"] = dpt
-        config_json = json.dumps(config_dict)
-
         # Jede Zeile bekommt einen eindeutigen Timestamp → CSV-Reihenfolge bleibt erhalten
         row_ts = (base_time + timedelta(microseconds=row_idx)).isoformat()
 
-        if existing is not None:
-            dp_updates.append((record.name, data_type, unit, row_ts, existing["dp_id"]))
-            binding_updates.append((config_json, direction, row_ts, existing["binding_id"]))
+        if record.address in existing_map:
+            updated += 1
+            if record.dpt:
+                seen.extend((record, *existing["unchanged"][:2]) for existing in existing_map[record.address])
+            if update_names:
+                # Nur der DataPoint des ältesten Bindings: Ein von Hand angelegter zweiter auf
+                # derselben GA behält seinen Namen, sonst wären beide nicht zu unterscheiden.
+                oldest = existing_map[record.address][0]
+                name_updates.append((record.name, row_ts, oldest["dp_id"], *oldest["unchanged"][:2]))
+            # Mehrere Bindings auf einer GA (z. B. Lesen und Schreiben getrennt) folgen alle einem
+            # neuen DPT. Trägt eines ihn schon, ist er nicht neu und Abweichende sind Absicht —
+            # außer der vorherige Import nannte für das Binding nachweislich einen anderen.
+            dpt_in_use = any(
+                existing["used_dpt"] == record.dpt or keeps_stored_subtype(record.dpt, existing["used_dpt"])
+                for existing in existing_map[record.address]
+            )
+            for existing in existing_map[record.address]:
+                stored_dpt = existing["dpt_id"]
+                deliberate = stored_dpt and dpt_in_use and existing["previous_dpt"] in (None, record.dpt)
+                # Nennt das Projekt den Default, mit dem ein Binding ohne DPT schon arbeitet, ändert sich nichts
+                used_dpt = existing["used_dpt"] if record.dpt else stored_dpt
+                if record.dpt and record.dpt != used_dpt and not deliberate and not keeps_stored_subtype(record.dpt, used_dpt):
+                    dpt_changes[existing["binding_id"]] = _DptChange(
+                        record.dpt,
+                        row_ts,
+                        existing["unchanged"],
+                        existing["dp_id"],
+                        record.address,
+                        used_dpt,
+                    )
+                elif existing["data_type"] == "UNKNOWN" and _type_of_dpt(used_dpt)[0] != "UNKNOWN":
+                    # Beim ersten Import fehlte der DPT oder OBS kannte ihn noch nicht: nachtragen, was fehlt
+                    type_fills.append((*_type_of_dpt(used_dpt), row_ts, existing["dp_id"], *existing["unchanged"]))
         elif record.address in system_gas:
             skipped_system.append(record.address)
             continue
+        elif record.address in state_gas:
+            skipped_state.append(record.address)
+            continue
         else:
+            data_type, unit = _type_of_dpt(record.dpt)
             dp_id = str(uuid_mod.uuid4())
             mqtt_topic = f"dp/{dp_id}/value"
             dp_inserts.append(
@@ -295,7 +626,11 @@ async def _bulk_import_datapoints(
                 ),
             )
 
+            config_dict = {"group_address": record.address}
             binding_id = str(uuid_mod.uuid4())
+            if record.dpt:
+                config_dict["dpt_id"] = record.dpt
+                seen.append((record, binding_id, record.address))
             binding_inserts.append(
                 (
                     binding_id,
@@ -303,7 +638,7 @@ async def _bulk_import_datapoints(
                     adapter_type,
                     adapter_instance_id,
                     direction,
-                    config_json,
+                    json.dumps(config_dict),
                     1,
                     now,
                     now,
@@ -311,36 +646,125 @@ async def _bulk_import_datapoints(
             )
             new_dp_ids.append(dp_id)
 
-    # --- Alle DB-Operationen in einer Transaktion ---
-    if dp_inserts:
-        await db.executemany(
-            """INSERT INTO datapoints
-               (id, name, data_type, unit, tags, mqtt_topic, mqtt_alias, persist_value, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            dp_inserts,
+    # Unter dem Lock, mit dem auch Datentyp und Bindings geändert werden (#1548): Zwischen
+    # Prüfung und Schreiben kommt so kein Binding dazu, das den neuen Typ nicht verträgt.
+    async with type_lock:
+        # Wertzuordnungen und Formeln erst hier lesen: Sie können sich seit dem Lesen der Bindings geändert haben
+        stored = {
+            row["id"]: row
+            for row in await db.fetchall(
+                """SELECT id, direction, value_map, value_formula,
+                          (SELECT data_type FROM datapoints WHERE id=datapoint_id) AS data_type
+                   FROM adapter_bindings WHERE adapter_instance_id=?""",
+                (adapter_instance_id,),
+            )
+        }
+        # Inzwischen gelöschte Bindings fallen weg, die übrigen Bedingungen prüft das UPDATE selbst
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id in stored}
+        type_fills = [t for t in type_fills if t[4] in stored and not _conversion_keeps_type(stored[t[4]], "UNKNOWN", t[6] or _default_dpt())]
+
+        # Hat ein anderer Import eine GA inzwischen geschrieben, gilt dessen Stand, als wäre er
+        # nach diesem gelaufen: Bindings und Vergleichsstand müssen vom selben Import stammen.
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if c.address not in overtaken}
+
+        # Verträgt ein anderes Binding den neuen Datentyp nicht, bleibt der bisherige. Der DPT
+        # bleibt nur bei einem rein schreibenden Binding, das mit dem neuen die Texte nicht mehr
+        # übertragen könnte. Ein lesendes folgt dem Projekt: Mit dem alten DPT würde es die
+        # Telegramme falsch dekodieren.
+        rejected = await _rejected_types(db, {(c.dp_id, _type_of_dpt(c.dpt)[0]) for c in dpt_changes.values()} | {(t[3], t[0]) for t in type_fills})
+        type_fills = [t for t in type_fills if (t[3], t[0]) not in rejected]
+        kept = {
+            binding_id: c
+            for binding_id, c in dpt_changes.items()
+            if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and stored[binding_id]["direction"] == "DEST" and _loses_texts(c.replaced, c.dpt)
+        }
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
+
+        # Vor dem Schreiben bestimmen: Die Herkunft des Datentyps zeigt sich am bisherigen DPT
+        type_updates = (
+            await _type_updates(db, adapter_instance_id, {binding_id: c.dpt for binding_id, c in dpt_changes.items()}) if dpt_changes else []
         )
-    if binding_inserts:
+
+        type_updates = [t for t in type_updates if (t[2], t[0]) not in rejected]
+
+        # Ein fehlender Datentyp muss zu allen aktiven lesenden Bindings passen
+        new_dpts = {binding_id: c.dpt for binding_id, c in dpt_changes.items()}
+        type_fills = [t for t in type_fills if await _fits_all_readers(db, t[3], t[0], t[4], new_dpts)]
+        type_updates = [t for t in type_updates if stored[t[3]]["data_type"] != "UNKNOWN" or await _fits_all_readers(db, t[2], t[0], t[3], new_dpts)]
+
+        # Bleibt der DataPoint aus einem anderen Grund Text, etwa weil ein anderes Binding ihn
+        # liefert, behält ein rein schreibendes Binding seinen DPT ebenso.
+        new_types = {t[2]: t[0] for t in type_updates}
+        for binding_id, c in dpt_changes.items():
+            binding = stored[binding_id]
+            stays_text = new_types.get(c.dp_id, binding["data_type"]) == "STRING"
+            if stays_text and binding["direction"] == "DEST" and _loses_texts(c.replaced, c.dpt):
+                kept[binding_id] = c
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id not in kept}
+        for binding_id, c in kept.items():
+            logger.warning("KNX-Import: Binding %s (%s) behält seinen DPT statt %s.", binding_id, c.address, c.dpt)
+
+        # --- Alle DB-Operationen in einer Transaktion ---
+        if dp_inserts:
+            await db.executemany(
+                """INSERT INTO datapoints
+                   (id, name, data_type, unit, tags, mqtt_topic, mqtt_alias, persist_value, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                dp_inserts,
+            )
+        if binding_inserts:
+            await db.executemany(
+                """INSERT INTO adapter_bindings
+                   (id, datapoint_id, adapter_type, adapter_instance_id,
+                    direction, config, enabled, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                binding_inserts,
+            )
+        if name_updates:
+            await db.executemany(
+                """UPDATE datapoints SET name=?, updated_at=? WHERE id=?
+                   AND EXISTS (SELECT 1 FROM adapter_bindings WHERE id=? AND json_extract(config, '$.group_address') IS ?)""",
+                name_updates,
+            )
+        if type_fills:
+            await db.executemany(
+                f"""UPDATE datapoints SET data_type=?, unit=COALESCE(NULLIF(unit, ''), ?), updated_at=?
+                   WHERE id=? AND data_type='UNKNOWN' AND {_BINDING_STILL_THERE_SQL}""",
+                type_fills,
+            )
+        if dpt_changes:
+            await db.executemany(
+                f"UPDATE adapter_bindings SET config=json_set(config, '$.dpt_id', ?), updated_at=? WHERE id=? AND {_BINDING_UNCHANGED_SQL}",
+                [(c.dpt, c.row_ts, *c.unchanged) for c in dpt_changes.values()],
+            )
+        if type_updates:
+            # Nach den Bindings: Der Datentyp folgt nur einem DPT, der dort auch angekommen ist
+            await db.executemany(
+                f"UPDATE datapoints SET data_type=?, unit=?, updated_at=? WHERE id=? AND {_BINDING_STILL_THERE_SQL}",
+                [
+                    (data_type, unit, c.row_ts, dp_id, binding_id, c.unchanged[1], c.dpt)
+                    for data_type, unit, dp_id, binding_id in type_updates
+                    for c in (dpt_changes[binding_id],)
+                ],
+            )
+        # Eine GA ohne DPT im Projekt lässt den zuletzt genannten stehen, ebenso ein nicht
+        # übernommener DPT: Der nächste Import versucht es damit erneut. Ein inzwischen
+        # verschobenes oder gelöschtes Binding bekommt keinen.
+        remembered = [(record.address, record.dpt, binding_id, address) for record, binding_id, address in seen if binding_id not in kept]
+        remembered = [entry for entry in remembered if entry[0] not in overtaken]
         await db.executemany(
-            """INSERT INTO adapter_bindings
-               (id, datapoint_id, adapter_type, adapter_instance_id,
-                direction, config, enabled, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            binding_inserts,
+            """INSERT INTO knx_imported_dpts (binding_id, address, dpt)
+               SELECT id, ?, ? FROM adapter_bindings WHERE id=? AND json_extract(config, '$.group_address') IS ?
+               ON CONFLICT(binding_id) DO UPDATE SET address=excluded.address, dpt=excluded.dpt""",
+            remembered,
         )
-    if dp_updates:
-        await db.executemany(
-            "UPDATE datapoints SET name=?, data_type=?, unit=?, updated_at=? WHERE id=?",
-            dp_updates,
-        )
-    if binding_updates:
-        await db.executemany(
-            "UPDATE adapter_bindings SET config=?, direction=?, updated_at=? WHERE id=?",
-            binding_updates,
-        )
-    await db.commit()
+        await db.commit()
+        for other in _running_imports[adapter_instance_id]:
+            if other is not overtaken:
+                other.update(entry[0] for entry in remembered)
 
     # --- In-Memory Registry aktualisieren (neue + aktualisierte DataPoints) ---
-    updated_dp_ids = [t[4] for t in dp_updates]  # tuple: (name, data_type, unit, ts, id)
+    updated_dp_ids = list({t[2] for t in (*name_updates, *type_updates)} | {t[3] for t in type_fills})
     all_registry_ids = new_dp_ids + updated_dp_ids
     if all_registry_ids:
         try:
@@ -373,7 +797,13 @@ async def _bulk_import_datapoints(
             len(skipped_system),
             ", ".join(sorted(skipped_system)),
         )
-    return len(dp_inserts), len(dp_updates), len(skipped_system)
+    if skipped_state:
+        logger.info(
+            "KNX-Import: %d Gruppenadresse(n) ohne eigenen DataPoint — bereits als Rückmelde-GA verwendet (#1313): %s",
+            len(skipped_state),
+            ", ".join(sorted(skipped_state)),
+        )
+    return len(dp_inserts), updated, len(skipped_system), len(skipped_state), len(kept)
 
 
 async def _knx_device_schema_ready(db: Database) -> bool:
@@ -837,7 +1267,13 @@ async def import_knxproj_file(
         None,
         description="Adapter-Instanzname — wenn angegeben, werden DataPoints und Bindings angelegt",
     ),
-    direction: str = Query("SOURCE", pattern="^(SOURCE|DEST|BOTH)$", description="Verknüpfungsrichtung"),
+    direction: str = Query(
+        "SOURCE", pattern="^(SOURCE|DEST|BOTH)$", description="Verknüpfungsrichtung neu angelegter Bindings; bestehende behalten ihre"
+    ),
+    update_names: bool = Query(
+        False,
+        description="Namen bestehender DataPoints aus dem Projekt übernehmen; ohne diese Option bleiben sie unverändert",
+    ),
     hierarchy_modes: list[str] | None = Query(
         None,
         description="Optional: ETS-Hierarchien direkt miterzeugen. Mehrfach oder kommasepariert: groups, mid, flat, buildings, trades",
@@ -857,7 +1293,8 @@ async def import_knxproj_file(
     Bestehende Einträge werden mit UPSERT-Semantik aktualisiert.
 
     Mit adapter_name: zusätzlich DataPoints + KNX-Bindings anlegen.
-    persist_value wird beim Anlegen auf False gesetzt und beim Reimport nicht überschrieben.
+    Ein Reimport behält von Hand gesetzte Einstellungen bestehender DataPoints und
+    Bindings (#1313), siehe _bulk_import_datapoints.
     """
     if not file.filename or not file.filename.lower().endswith(".knxproj"):
         raise HTTPException(
@@ -1040,9 +1477,19 @@ async def import_knxproj_file(
     created = 0
     updated = 0
     skipped_system = 0
+    skipped_state = 0
+    kept_dpt = 0
     if adapter_name:
         # Mit Adapter: DataPoints + Bindings bulk anlegen
-        created, updated, skipped_system = await _bulk_import_datapoints(records, adapter_name, direction, db, now)
+        created, updated, skipped_system, skipped_state, kept_dpt = await _bulk_import_datapoints(
+            records,
+            adapter_name,
+            direction,
+            db,
+            now,
+            # Direkte Aufrufer (Tests) lassen den Query-Default unaufgelöst
+            update_names=update_names is True,
+        )
 
     hierarchy_results = await _create_requested_hierarchies(
         db,
@@ -1075,6 +1522,10 @@ async def import_knxproj_file(
         extra.append(f"{updated} aktualisiert")
         if skipped_system:
             extra.append(f"{skipped_system} übersprungen (bereits von einem System-Datenpunkt bedient)")
+        if skipped_state:
+            extra.append(f"{skipped_state} ohne eigenen DataPoint (bereits als Rückmelde-GA verwendet)")
+        if kept_dpt:
+            extra.append(f"{kept_dpt} mit bisherigem DPT (der neue könnte die Texte des Objekts nicht übertragen)")
     created_hierarchies = [result for result in hierarchy_results if result.status == "created"]
     failed_hierarchies = [result for result in hierarchy_results if result.status != "created"]
     if created_hierarchies:
@@ -1089,6 +1540,8 @@ async def import_knxproj_file(
         created=created,
         updated=updated,
         skipped_system=skipped_system,
+        skipped_state=skipped_state,
+        kept_dpt=kept_dpt,
         locations=locations_count,
         functions=functions_count,
         trades=trades_count,

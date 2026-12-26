@@ -363,7 +363,26 @@ async def test_bulk_import_datapoints_updates_existing_and_adds_new_records(monk
     db = MagicMock()
     db.fetchone = AsyncMock(return_value={"id": "inst-1", "adapter_type": "KNX"})
     db.fetchall = AsyncMock(
-        return_value=[{"id": "binding-1", "datapoint_id": "dp-1", "config": '{"group_address":"1/1/1"}', "data_type": "BOOLEAN", "unit": None}],
+        return_value=[
+            {
+                "id": "binding-1",
+                "address": "1/1/1",
+                "reads": 1,
+                "dpt": "DPT1.001",
+                "datapoint_id": "dp-1",
+                "config": '{"group_address":"1/1/1"}',
+                "direction": "SOURCE",
+                "value_map": None,
+                "value_formula": None,
+                "is_knx": 1,
+                "imported_address": None,
+                "imported_dpt": None,
+                "adapter_type": "KNX",
+                "dpt_id": None,
+                "data_type": "BOOLEAN",
+                "unit": None,
+            }
+        ],
     )
     db.executemany = AsyncMock()
     db.commit = AsyncMock()
@@ -387,10 +406,10 @@ async def test_bulk_import_datapoints_updates_existing_and_adds_new_records(monk
     monkeypatch.setattr("obs.adapters.registry.reload_instance_bindings", _noop_reload)
 
     records = [
-        SimpleNamespace(address="1/1/1", name="Existing GA", dpt="DPT1.001"),
+        SimpleNamespace(address="1/1/1", name="Existing GA", dpt="DPT1.002"),
         SimpleNamespace(address="1/1/2", name="New GA", dpt=None),
     ]
-    created, updated, skipped_system = await knxproj_api._bulk_import_datapoints(
+    created, updated, skipped_system, skipped_state, kept_dpt = await knxproj_api._bulk_import_datapoints(
         records=records,
         adapter_name="knx-main",
         direction="SOURCE",
@@ -400,8 +419,8 @@ async def test_bulk_import_datapoints_updates_existing_and_adds_new_records(monk
 
     assert created == 1
     assert updated == 1
-    assert skipped_system == 0
-    assert db.executemany.await_count == 4
+    assert (skipped_system, skipped_state, kept_dpt) == (0, 0, 0)
+    assert db.executemany.await_count == 5
     assert db.commit.await_count == 1
 
 

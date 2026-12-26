@@ -64,6 +64,18 @@ ob dabei Objekte angelegt werden.
 DataPoints an, verknüpft mit einer gewählten KNX-Adapter-Instanz. Richtung wählbar:
 Lesen/Schreiben, nur Lesen (von Adapter) oder nur Schreiben (auf Adapter).
 
+Ein erneuter Import behält, was du an bestehenden Objekten und Verknüpfungen eingestellt hast:
+Name, Richtung, Rückmelde-GA, Leseeinstellungen und Umrechnungen. Die gewählte Richtung gilt nur
+für neu angelegte Objekte. Der DPT folgt dem Projekt, auch wenn du ihn von Hand geändert hast; Datentyp und Einheit ändern sich nur, wenn
+sich dabei der DPT der Verknüpfung ändert, zu der sie gehören, und die Werte aus Wertzuordnungen und Formeln weiterhin passen. Lässt eine andere Verknüpfung des Objekts den neuen Datentyp nicht zu (z. B. ein Modbus-Textregister), bleiben
+Datentyp und Einheit unverändert. Bleibt das Objekt so vom Typ Text und könnte eine nur schreibende KNX-Verknüpfung die Texte mit dem neuen DPT nicht mehr übertragen, bleibt auch ihr DPT;
+das Ergebnis nennt die Anzahl. Nennt das Projekt keinen DPT, bleibt der bestehende.
+Mit „Namen bestehender Objekte aus dem Projekt übernehmen" (standardmäßig aus) ersetzt der Import
+auch die Namen. Für eine Gruppenadresse, die eine Verknüpfung dieser Adapter-Instanz bereits als
+Rückmelde-GA nutzt, wird kein eigenes Objekt angelegt. Das gilt auch, wenn diese Verknüpfung
+deaktiviert ist oder nur schreibt und OBS die Rückmeldung deshalb nicht empfängt; stelle ihre
+Richtung auf Lesen/Schreiben, wenn der Wert ankommen soll.
+
 Nennt das Projekt für eine Gruppenadresse nur den Haupttyp (z. B. DPT 14 ohne Subtyp),
 übernimmt OBS genau diesen: „DPT 14 (ohne Subtyp)", ohne Einheit und ohne Skalierung (DPT 5 ist
 der Rohwert 0–255, nicht Prozent). Ein erneuter Import ersetzt einen Subtyp, den eine bestehende

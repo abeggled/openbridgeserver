@@ -149,7 +149,10 @@ Four layers, from strongest to weakest:
    abort any write of a non-internal text, whatever code issued it. Plain SQL (`GLOB`), so tools that
    open the database without OBS keep working; a test checks the predicate against `normalize_ga()`
    for all 65536 addresses. Binding configs are JSON, may still hold legacy invalid addresses and are
-   rewritten by unrelated edits, so they are not trigger-protected.
+   rewritten by unrelated edits, so they are not trigger-protected. Tables added later bring the
+   same triggers with them: the KNX health tables (V57, see `knx-health.md`) and
+   `knx_imported_dpts.address` (V60), the DPT that the last `.knxproj` import named for the address
+   of a binding (#1313; the JSON config export carries it as `knx_imported_binding_dpts`).
 2. **Data invariant** (`tests/knx_group_address_invariant.py`). Integration and upgrade tests drive
    every entrance with two-level and free inputs and then scan every storage place for non-internal
    texts: the three `knx_*` columns, both GA fields of every KNX binding, and the binding snapshot of
