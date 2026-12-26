@@ -50,6 +50,14 @@ def get_history_plugin() -> HistoryPlugin:
     return _plugin
 
 
+def get_history_backend() -> str:
+    """The running backend's name; ``none`` while no plugin runs.
+
+    Not read from the settings: an import changes them without reloading the plugin.
+    """
+    return "none" if _plugin is None else _plugin.backend
+
+
 async def handle_value_event(event: Any) -> None:
     """EventBus handler — called for every DataValueEvent; writes to the active plugin."""
     if _plugin is None:

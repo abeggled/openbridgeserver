@@ -447,6 +447,10 @@ ROUTE_SECURITY_CONTRACTS: Final[dict[RouteSignature, RouteSecurityContract]] = {
     # the channel decides which releases count as updates.
     ("POST", "/api/v1/system/update-status/check"): _admin("update_status", "system.update.checked", result=True),
     ("PUT", "/api/v1/system/update-channel"): _admin("update_channel", "system.update.channel_updated", result=True, details=("after", "before")),
+    # Telemetry (#1237): consent to outbound usage statistics.
+    ("PUT", "/api/v1/system/telemetry"): _admin("telemetry", "system.telemetry.updated", result=True, details=("after", "before")),
+    ("POST", "/api/v1/system/telemetry/reset-id"): _admin("telemetry", "system.telemetry.id_reset", result=True),
+    ("POST", "/api/v1/system/telemetry/prompt-seen"): _admin("telemetry", "system.telemetry.prompt_seen", result=True),
     ("POST", "/api/v1/support/debug-log"): _admin("debug_log", "support.debug_log.enabled", result=True),
     ("DELETE", "/api/v1/support/debug-log"): _admin("debug_log", "support.debug_log.disabled", result=True),
     ("POST", "/api/v1/ringbuffer/filtersets"): _policy(

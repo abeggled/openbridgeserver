@@ -64,6 +64,8 @@ _WRITE_BACKOFF_MAX_SECONDS = 60.0
 class InfluxDBHistoryPlugin(HistoryPlugin):
     """History stored in InfluxDB (v1, v2, or v3)."""
 
+    backend = "influxdb"
+
     def __init__(
         self,
         url: str,

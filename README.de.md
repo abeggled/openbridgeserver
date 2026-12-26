@@ -298,6 +298,12 @@ Standardmäßig wird die YAML-Datei nach `OBS_SECRET_FILE_DIR/url-target-allowli
 
 Wenn ein Hostname wie `internal.example` auf eine private IP-Adresse auflöst, muss die aufgelöste IP beziehungsweise das passende CIDR-Netz freigegeben werden. Ein reiner Hostname-Eintrag hebt die private-IP-Sperre nicht auf und umgeht keine DNS-Validierung.
 
+### Telemetrie (opt-in)
+
+OBS kann eine anonyme Nutzungsstatistik an das Projekt senden: Version, Installationsart, Architektur, Betriebssystem und Python-Version und, mit einer zweiten Zustimmung, die verwendeten Adapter-Typen und grobe Größenklassen. **Sie ist aus, bis ein Administrator zustimmt**, entweder bei der Ersteinrichtung, in der einmaligen Frage nach dem Login oder unter **Einstellungen → Nutzungsstatistik**. Dort steht auch das genaue JSON, und die Zustimmung lässt sich jederzeit zurückziehen. Namen, Adressen, Datenpunkte und Einstellungen werden nie gesendet.
+
+`OBS_TELEMETRY__ENABLED=false` (oder `telemetry.enabled: false` in der `config.yaml`) schaltet sie dauerhaft ab und blendet die Frage aus. Was wohin gesendet und wie lange gespeichert wird: [Hilfeseite](help/de/settings/telemetry.md), [Datenschutzerklärung](https://www.open-bridge.io/de/privacy/), [veröffentlichte Zahlen](https://github.com/abeggled/openbridgeserver-ops/tree/main/stats).
+
 ---
 
 ## Wie funktioniert open bridge?
@@ -1828,6 +1834,8 @@ Formatkonventionen und übersetzte Namen sind bewusst getrennt: **Trennzeichen, 
 **Benutzer** (nur Administratoren): Benutzer anlegen, löschen, MQTT-Zugang verwalten
 
 **API-Schlüssel:** Schlüssel für die Anbindung externer Systeme erstellen und widerrufen
+
+**Nutzungsstatistik** (nur Administratoren): Zustimmung zur anonymen Nutzungsstatistik, siehe [Telemetrie](#telemetrie-opt-in)
 
 **Sicherung:** Vollständige Konfiguration herunterladen oder einspielen
 
