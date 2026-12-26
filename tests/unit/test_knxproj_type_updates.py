@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from obs.api.v1.knxproj import _bulk_import_datapoints, _loses_texts, _running_imports, _type_updates
+from obs.api.v1.knxproj import _bulk_import_datapoints, _running_imports, _type_updates
 from obs.db.database import Database
 
 NOW = "2026-12-26T00:00:00+00:00"
@@ -206,7 +206,11 @@ PERCENT = ("FLOAT", "%")
     [
         pytest.param(("STRING", None), ("DPT16.001", {"RUN": "50"}), ("DPT1.001", RUN, None), "w", None, id="read-map-makes-the-type"),
         pytest.param(("STRING", None), ("DPT16.001", None), ("DPT1.001", RUN, None), "wr", None, id="read-map-with-new-dpt"),
-        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, "x * 100"), "w", None, id="read-formula-makes-the-type"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT5.001", None, "round(x)"), "w", None, id="read-formula-makes-the-type"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, "x * 100"), "w", PERCENT, id="read-formula-does-not-fit-the-type"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT5.001", {"1": "a"}, "round(x)"), "w", None, id="read-formula-beside-map"),
+        pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT11.001", None, "x"), "w", PERCENT, id="read-formula-on-a-date"),
+        pytest.param(("INTEGER", None), ("DPT16.001", None), ("DPT5.010", None, "x * 1"), "r", PERCENT, id="read-formula-fits-the-new-type"),
         pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", None, None), "w", PERCENT, id="read-without-conversion"),
         pytest.param(("INTEGER", None), ("DPT5.010", None), ("DPT1.001", RUN, None), "w", PERCENT, id="read-map-does-not-fit-the-type"),
         pytest.param(BOOLEAN, ("DPT16.001", None), ("DPT1.001", {"true": "0", "false": "1"}, None), "r", PERCENT, id="read-map-fits-neither-type"),
@@ -236,10 +240,37 @@ async def test_type_fits_what_the_bindings_exchange(db, current, write_only, rea
     assert [update[:2] for update in updates] == ([expected] if expected else [])
 
 
-@pytest.mark.parametrize(("value_map", "expected"), [(None, BOOLEAN), ({"RUN": "1"}, ("UNKNOWN", None))])
-async def test_missing_type_is_filled_in_only_if_the_mapped_values_fit(db, monkeypatch, value_map, expected):
+@pytest.mark.parametrize(
+    ("formula", "direction", "expected"),
+    [
+        pytest.param("x / 2", "SOURCE", PERCENT, id="always-float"),
+        pytest.param("x / 2", "BOTH", PERCENT, id="both-directions-read"),
+        pytest.param("x // 2", "SOURCE", ("INTEGER", None), id="keeps-int"),
+        pytest.param("x / 2", "DEST", ("INTEGER", None), id="not-read"),
+    ],
+)
+async def test_type_fits_what_the_read_formula_gives(db, monkeypatch, formula, direction, expected):
+    await _one_binding(db, monkeypatch, data_type="FLOAT", unit="%", dpt="DPT5.001")
+    await db.execute_and_commit("UPDATE adapter_bindings SET value_formula=?, direction=?", (formula, direction))
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT5.010")], "knx", "SOURCE", db, NOW)
+
+    assert await _stored(db) == ({"group_address": "1/1/1", "dpt_id": "DPT5.010"}, ("By hand", *expected))
+
+
+@pytest.mark.parametrize(
+    ("value_map", "formula", "direction", "expected"),
+    [
+        (None, None, "DEST", BOOLEAN),
+        ({"RUN": "1"}, None, "DEST", ("UNKNOWN", None)),
+        (None, "x * 100", "SOURCE", ("UNKNOWN", None)),
+    ],
+)
+async def test_missing_type_is_filled_in_only_if_the_converted_values_fit(db, monkeypatch, value_map, formula, direction, expected):
     await _one_binding(db, monkeypatch, data_type="UNKNOWN", unit=None, dpt="DPT1.001")
-    await db.execute_and_commit("UPDATE adapter_bindings SET value_map=?", (json.dumps(value_map) if value_map else None,))
+    await db.execute_and_commit(
+        "UPDATE adapter_bindings SET value_map=?, value_formula=?, direction=?", (json.dumps(value_map) if value_map else None, formula, direction)
+    )
 
     await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt="DPT1.001")], "knx", "SOURCE", db, NOW)
 
@@ -247,27 +278,14 @@ async def test_missing_type_is_filled_in_only_if_the_mapped_values_fit(db, monke
 
 
 @pytest.mark.parametrize(
-    ("old", "new", "value_map", "direction", "lost"),
-    [
-        ("DPT16.001", "DPT5.001", {}, "DEST", True),
-        ("DPT16.001", "DPT5.001", {"RUN": "50", "STOP": "0"}, "DEST", False),
-        ("DPT16.001", "DPT5.001", {"RUN": "50", "STOP": "0"}, "BOTH", True),
-        ("DPT16.001", "DPT5.001", {"RUN": "50", "STOP": "OFF"}, "DEST", True),
-        ("DPT5.010", "DPT5.001", {"RUN": "OFF"}, "DEST", False),
-    ],
-)
-def test_only_what_the_binding_really_sends_can_be_lost(old, new, value_map, direction, lost):
-    assert _loses_texts(old, new, value_map, direction) is lost
-
-
-@pytest.mark.parametrize(
     ("edit", "kept"),
     [
-        pytest.param("""UPDATE adapter_bindings SET value_map='{"RUN": "WARM"}' WHERE id='b'""", 1, id="map-changed"),
+        # A value map passes on every text without an entry, so it does not let the DPT through
+        pytest.param("""UPDATE adapter_bindings SET value_map='{"RUN": "50", "STOP": "0"}' WHERE id='b'""", 1, id="map-changed"),
         pytest.param("DELETE FROM adapter_bindings WHERE id='b'", 0, id="deleted"),
     ],
 )
-async def test_value_map_counts_as_stored_when_the_dpt_is_written(db, monkeypatch, edit, kept):
+async def test_text_binding_with_value_map_keeps_its_dpt(db, monkeypatch, edit, kept):
     import obs.adapters.modbus_tcp.adapter  # noqa: F401 — registers the adapter
 
     await _one_binding(db, monkeypatch, data_type="STRING", unit=None, dpt="DPT16.001")

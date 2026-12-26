@@ -232,9 +232,34 @@ def _map_fits(value_map: dict[str, str], direction: str, data_type: str) -> bool
         return False
 
 
-def _map_keeps_type(value_map: dict[str, str], direction: str, current: str, new: str) -> bool:
-    """Whether the values of a binding's map fit the current type of its DataPoint, but not the new one."""
-    return _map_fits(value_map, direction, current) and not _map_fits(value_map, direction, new)
+def _formula_fits(formula: str, dpt: str | None, data_type: str) -> bool:
+    """Whether a DataPoint of ``data_type`` takes what a reading binding's formula makes of telegrams of ``dpt``.
+
+    The formula decides between int and float: ``x / 2`` always gives a float, ``x // 2`` keeps
+    an int. So it is applied to some decoded payloads, as the adapter does.
+    """
+    from obs.adapters.knx.dpt_registry import DPTRegistry
+    from obs.core.formula import apply_formula
+    from obs.models.types import DataTypeRegistry
+
+    definition = DPTRegistry.get(dpt or "")
+    for byte in (0x00, 0x01, 0x33, 0xFF):
+        try:
+            value = definition.decoder(bytes([byte] * definition.size_bytes))
+        except ValueError:
+            continue  # no valid value, e.g. month 0
+        if not DataTypeRegistry.get(data_type).accepts(apply_formula(formula, value)):
+            return False
+    return True
+
+
+def _conversion_keeps_type(binding: Any, current: str, dpt: str | None) -> bool:
+    """Whether what a binding's value map or formula exchanges fits the current type of its DataPoint, but not that of ``dpt``."""
+    new = _type_of_dpt(dpt)[0]
+    value_map, direction, formula = _value_map(binding["value_map"]), binding["direction"], binding["value_formula"]
+    if _map_fits(value_map, direction, current) and not _map_fits(value_map, direction, new):
+        return True
+    return bool(formula) and direction != "DEST" and _formula_fits(formula, dpt, current) and not _formula_fits(formula, dpt, new)
 
 
 async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[str, str]) -> list[tuple[str, str | None, str, str]]:
@@ -250,7 +275,7 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
     4. any other one.
 
     Among equals one that fits the unit too wins, then an unchanged one, so the type stays.
-    It also stays if the values of the binding's map fit it, but not the new one. A DataPoint
+    It also stays if the values of the binding's map or formula fit it, but not the new one. A DataPoint
     without a known type takes the new one, if possible of a reading binding (#1313).
     """
     rows = await db.fetchall(
@@ -274,8 +299,9 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
         else:
             same_type = data_type == row["data_type"]
             if reads and not same_type and row["is_knx"]:
-                value_map = _value_map(row["value_map"])
-                converted = _map_fits(value_map, row["direction"], row["data_type"]) if value_map else bool(row["value_formula"])
+                value_map, formula = _value_map(row["value_map"]), row["value_formula"]
+                converted = bool(value_map) and _map_fits(value_map, row["direction"], row["data_type"])
+                converted = converted or (bool(formula) and _formula_fits(formula, row["dpt_id"], row["data_type"]))
             if reads and (same_type or converted):
                 order = 3
             elif reads and not row["is_knx"]:
@@ -288,9 +314,9 @@ async def _type_updates(db: Database, adapter_instance_id: str, changed: dict[st
     updates = []
     for dp_id, (_rank, row, converted) in origins.items():
         if row["id"] in changed and not converted:
-            data_type, unit = _type_of_dpt(changed[row["id"]])
-            if not _map_keeps_type(_value_map(row["value_map"]), row["direction"], row["data_type"], data_type):
-                updates.append((data_type, unit, dp_id, row["id"]))
+            dpt = changed[row["id"]]
+            if not _conversion_keeps_type(row, row["data_type"], dpt):
+                updates.append((*_type_of_dpt(dpt), dp_id, row["id"]))
     return updates
 
 
@@ -322,26 +348,23 @@ async def _rejected_types(db: Database, types: set[tuple[str, str]]) -> set[tupl
     return rejected
 
 
-def _loses_texts(old: str | None, new: str, value_map: dict[str, str], direction: str) -> bool:
+def _loses_texts(old: str | None, new: str) -> bool:
     """Whether a KNX binding of an object that keeps its texts could exchange them with DPT ``old``, but not with ``new``.
 
     Then the binding keeps its DPT (#1313). Between numeric DPTs nothing is lost: both encode
     a text like "50", and only the one from the project gives the receiver the right value.
-    A write-only binding with a value map sends the mapped values, so only they count.
+    A value map does not help: it passes on every text without an entry as it is.
     """
     from obs.adapters.knx.dpt_registry import DPTRegistry
 
-    def encodes(dpt: str | None, text: str) -> bool:
+    def encodes_texts(dpt: str | None) -> bool:
         try:
-            DPTRegistry.get(dpt or "").encoder(text)
+            DPTRegistry.get(dpt or "").encoder("text")
         except (TypeError, ValueError):
             return False
         return True
 
-    sent = value_map.values() if direction == "DEST" else ()
-    if not sent and _type_of_dpt(old)[0] == "STRING":
-        return True
-    return any(encodes(old, text) and not encodes(new, text) for text in sent or ("text",))
+    return _type_of_dpt(old)[0] == "STRING" or (encodes_texts(old) and not encodes_texts(new))
 
 
 # Je Adapter-Instanz die laufenden Importe, jeder mit den Gruppenadressen, deren DPT seit
@@ -576,14 +599,16 @@ async def _import_into_instance(
     # Unter dem Lock, mit dem auch Datentyp und Bindings geändert werden (#1548): Zwischen
     # Prüfung und Schreiben kommt so kein Binding dazu, das den neuen Typ nicht verträgt.
     async with type_lock:
-        # Die Wertzuordnungen erst hier lesen: Sie können sich seit dem Lesen der Bindings geändert haben
-        maps = {
-            row["id"]: (_value_map(row["value_map"]), row["direction"])
-            for row in await db.fetchall("SELECT id, direction, value_map FROM adapter_bindings WHERE adapter_instance_id=?", (adapter_instance_id,))
+        # Wertzuordnungen und Formeln erst hier lesen: Sie können sich seit dem Lesen der Bindings geändert haben
+        stored = {
+            row["id"]: row
+            for row in await db.fetchall(
+                "SELECT id, direction, value_map, value_formula FROM adapter_bindings WHERE adapter_instance_id=?", (adapter_instance_id,)
+            )
         }
         # Inzwischen gelöschte Bindings fallen weg, die übrigen Bedingungen prüft das UPDATE selbst
-        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id in maps}
-        type_fills = [t for t in type_fills if t[4] in maps and _map_fits(*maps[t[4]], t[0])]
+        dpt_changes = {binding_id: c for binding_id, c in dpt_changes.items() if binding_id in stored}
+        type_fills = [t for t in type_fills if t[4] in stored and not _conversion_keeps_type(stored[t[4]], "UNKNOWN", t[6] or _default_dpt())]
 
         # Hat ein anderer Import eine GA inzwischen geschrieben, gilt dessen Stand, als wäre er
         # nach diesem gelaufen: Bindings und Vergleichsstand müssen vom selben Import stammen.
@@ -596,7 +621,7 @@ async def _import_into_instance(
         kept = {
             binding_id: c
             for binding_id, c in dpt_changes.items()
-            if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and _loses_texts(c.replaced, c.dpt, *maps[binding_id])
+            if (c.dp_id, _type_of_dpt(c.dpt)[0]) in rejected and _loses_texts(c.replaced, c.dpt)
         }
         for binding_id, c in kept.items():
             logger.warning("KNX-Import: Binding %s (%s) behält seinen DPT statt %s.", binding_id, c.address, c.dpt)
