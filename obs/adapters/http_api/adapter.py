@@ -4,7 +4,8 @@ An instance is a profile plus instance data (``base_url``, credentials). A
 binding names a capability of the profile:
 
 * ``poll`` reads a value, direction ``SOURCE``. Bindings on the same capability
-  with the same parameters share one request.
+  with the same parameters share one request; polls that send the same request
+  at the same time share one answer, e.g. several values of one status file.
 * ``command`` sends a request when its DataPoint is written, direction ``DEST``.
 
 Guardrails of the RFC:
@@ -13,6 +14,8 @@ Guardrails of the RFC:
   target passes ``obs/security/url_targets.py`` with a pinned address.
 * Every poll interval is at least ``MIN_POLL_INTERVAL_S``; errors back off,
   ``429`` respects ``Retry-After``; answers are limited in size and time.
+* An instance sends one request at a time: small devices on the local network
+  often refuse a second connection while one is open.
 * Secrets of the instance never reach a log line or a status text.
 * The last answer of every poll is cached across restarts, so a restart does not
   spend the target's rate limit.
@@ -58,6 +61,8 @@ HTTP_TIMEOUT_S = 15.0
 MAX_RESPONSE_BYTES = 1_000_000
 BACKOFF_BASE_S = 60.0
 MAX_RETRY_AFTER_S = 86400.0
+# A poll whose request was answered this recently takes that answer instead of sending it again.
+SHARED_ANSWER_WINDOW_S = 5.0
 
 # Module seams: tests run the loop without waiting and against a mock transport.
 _sleep = asyncio.sleep
@@ -233,6 +238,10 @@ class HttpApiAdapter(AdapterBase):
         self._errors: dict[str, FetchError] = {}
         self._binding_issues: list[str] = []
         self._running = False
+        # One request at a time per instance; polls with the same request share one answer.
+        self._request_lock = asyncio.Lock()
+        self._in_flight: dict[str, asyncio.Task[bytes]] = {}
+        self._recent: dict[str, tuple[float, bytes]] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -252,14 +261,11 @@ class HttpApiAdapter(AdapterBase):
         await self._publish_status(False, "Getrennt", code="disconnected")
 
     async def _stop_tasks(self) -> None:
-        tasks, self._tasks = self._tasks, []
+        tasks, self._tasks = [*self._tasks, *self._in_flight.values()], []
         for task in tasks:
             task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        # A shared request may end in a FetchError before it sees the cancellation; nobody waits for it any more.
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _on_bindings_reloaded(self) -> None:
         await self._stop_tasks()
@@ -346,7 +352,7 @@ class HttpApiAdapter(AdapterBase):
             raise FetchError("httpApiTargetBlocked", self._mask(str(exc)), {"host": urlsplit(rendered.url).hostname or ""}) from None
         headers = {**rendered.headers, **host_headers}
         last_error: Exception | None = None
-        async with _client_factory(verify=self._cfg.verify_tls, timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
+        async with self._request_lock, _client_factory(verify=self._cfg.verify_tls, timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
             for url in pinned_urls:
                 try:
                     return await self._exchange(client, rendered, url, headers, extensions)
@@ -388,6 +394,28 @@ class HttpApiAdapter(AdapterBase):
     # Poll
     # ------------------------------------------------------------------
 
+    async def _fetch(self, rendered: RenderedRequest, fingerprint: str) -> bytes:
+        """The answer to a poll's request: polls sending the same request at the same time share one."""
+        recent = self._recent.get(fingerprint)
+        if recent is not None and _now() - recent[0] < SHARED_ANSWER_WINDOW_S:
+            return recent[1]
+        task = self._in_flight.get(fingerprint)
+        if task is None:
+            task = asyncio.create_task(self._send_shared(rendered, fingerprint), name=f"http-api-fetch-{fingerprint[:16]}")
+            self._in_flight[fingerprint] = task
+        # Shielded: a poll that stops must not cancel the request the other polls wait for.
+        return await asyncio.shield(task)
+
+    async def _send_shared(self, rendered: RenderedRequest, fingerprint: str) -> bytes:
+        try:
+            body = await self._send(rendered)
+        finally:
+            self._in_flight.pop(fingerprint, None)
+        now = _now()
+        self._recent = {key: entry for key, entry in self._recent.items() if now - entry[0] < SHARED_ANSWER_WINDOW_S}
+        self._recent[fingerprint] = (now, body)
+        return body
+
     async def _poll_loop(self, group: PollGroup) -> None:
         interval = float(max(group.capability.interval_s or MIN_POLL_INTERVAL_S, MIN_POLL_INTERVAL_S))
         try:
@@ -406,7 +434,7 @@ class HttpApiAdapter(AdapterBase):
             if delay > 0:
                 await _sleep(delay)
             try:
-                body = await self._send(rendered)
+                body = await self._fetch(rendered, fingerprint)
             except FetchError as exc:
                 failures += 1
                 logger.warning("HTTP_API %s: %s failed: %s", self._instance_name, group.capability_id, exc.detail)
