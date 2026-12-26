@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -77,6 +78,8 @@ ADAPTER_TYPE = "HTTP_API"
 HTTP_TIMEOUT_S = 15.0
 MAX_RESPONSE_BYTES = 1_000_000
 BACKOFF_BASE_S = 60.0
+#: 60 s · 2**16 is far beyond the longest poll interval, so the backoff ends at the interval anyway.
+BACKOFF_MAX_EXPONENT = 16
 MAX_RETRY_AFTER_S = 86400.0
 #: The time zone OBS assumes when none is configured, as the time switch and cron do.
 DEFAULT_TIMEZONE = "Europe/Zurich"
@@ -166,6 +169,9 @@ def check_binding(config: HttpApiBindingConfig, direction: str, profile: HttpApi
     return capability, check_values(profile.binding_fields, config.params, "params")
 
 
+_INTEGER_TEXT = re.compile(r"^\s*[+-]?\d+\s*$")
+
+
 def coerce(value: Any, data_type: str) -> Any:
     """The extracted value as the capability's data type; ``auto`` keeps the JSON value."""
     if data_type == "auto" or value is None:
@@ -187,6 +193,12 @@ def coerce(value: Any, data_type: str) -> Any:
         raise ValueError(f"{value!r} is no boolean")
     if isinstance(value, bool):
         raise TypeError(f"{value!r} is no number")
+    if data_type == "INTEGER":
+        # An integer stays exact: through float, 9007199254740993 would become ...992.
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and _INTEGER_TEXT.match(value):
+            return int(value)
     number = float(value)
     if data_type == "FLOAT":
         return number
@@ -400,7 +412,11 @@ class HttpApiAdapter(AdapterBase):
                 try:
                     return await self._exchange(client, rendered, url, headers, extensions)
                 except httpx.TransportError as exc:
-                    last_error = exc  # the next resolved address may answer
+                    last_error = exc
+                    # The next resolved address may answer. Only a GET is sent again after the request
+                    # may have arrived: a device can carry out a POST whose answer then gets lost.
+                    if rendered.method != "GET" and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        break
         detail = self._mask(f"{type(last_error).__name__}: {last_error}")
         raise FetchError("httpApiUnreachable", detail, {"error": detail})
 
@@ -497,7 +513,8 @@ class HttpApiAdapter(AdapterBase):
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
                     delay = max(interval, exc.retry_after or 0.0)
                 else:
-                    delay = min(interval, BACKOFF_BASE_S * 2 ** (failures - 1))
+                    # Capped before the power: 2 ** 1024 no longer fits a float.
+                    delay = min(interval, BACKOFF_BASE_S * 2 ** min(failures - 1, BACKOFF_MAX_EXPONENT))
                 next_fetch = _now() + delay
                 continue
             failures = 0
@@ -519,7 +536,10 @@ class HttpApiAdapter(AdapterBase):
     def _evaluate(self, group: PollGroup, body: bytes, now: float) -> Any:
         capability = group.capability
         if capability.response == "text":
-            return coerce(body.decode("utf-8", errors="replace"), capability.data_type)
+            try:
+                return coerce(body.decode("utf-8", errors="replace"), capability.data_type)
+            except (TypeError, ValueError) as exc:
+                raise FetchError("httpApiValueType", str(exc), {"path": "", "type": capability.data_type}) from None
         try:
             data = json.loads(body)
         except (ValueError, RecursionError):
