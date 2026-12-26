@@ -1555,6 +1555,25 @@ async def _migration_v57_knx_health(conn: aiosqlite.Connection) -> None:
     await _create_internal_ga_triggers(conn, _KNX_HEALTH_GA_COLUMNS)
 
 
+async def _migration_v59_knx_imported_dpts(conn: aiosqlite.Connection) -> None:
+    """Remember per adapter instance which DPT its last .knxproj import named (#1313).
+
+    The re-import needs it to tell a DPT corrected in the project from one set by hand.
+    ``knx_group_addresses`` cannot say so: it is shared by all instances and also filled
+    by imports that create no objects. For the same reason it does not seed this table;
+    until the first import into an instance no previous DPT is known.
+    """
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS knx_imported_dpts (
+               adapter_instance_id TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+               address             TEXT NOT NULL,
+               dpt                 TEXT NOT NULL,
+               PRIMARY KEY (adapter_instance_id, address)
+           )"""
+    )
+    await _create_internal_ga_triggers(conn, (("knx_imported_dpts", "address"),))
+
+
 async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tuple[tuple[str, str], ...]) -> None:
     from obs.adapters.knx.group_address import sql_is_internal_ga
 
@@ -1630,6 +1649,7 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (56, _migration_v56_knx_internal_group_addresses),
     (57, _migration_v57_knx_health),
     (58, _migration_v58_cron_dialect),
+    (59, _migration_v59_knx_imported_dpts),
 ]
 
 

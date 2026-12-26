@@ -366,6 +366,8 @@ async def test_bulk_import_datapoints_updates_existing_and_adds_new_records(monk
         return_value=[
             {
                 "id": "binding-1",
+                "address": "1/1/1",
+                "dpt": "DPT1.001",
                 "datapoint_id": "dp-1",
                 "config": '{"group_address":"1/1/1"}',
                 "adapter_type": "KNX",
@@ -397,7 +399,7 @@ async def test_bulk_import_datapoints_updates_existing_and_adds_new_records(monk
     monkeypatch.setattr("obs.adapters.registry.reload_instance_bindings", _noop_reload)
 
     records = [
-        SimpleNamespace(address="1/1/1", name="Existing GA", dpt="DPT1.001"),
+        SimpleNamespace(address="1/1/1", name="Existing GA", dpt="DPT1.002"),
         SimpleNamespace(address="1/1/2", name="New GA", dpt=None),
     ]
     created, updated, skipped_system, skipped_state = await knxproj_api._bulk_import_datapoints(
@@ -411,7 +413,7 @@ async def test_bulk_import_datapoints_updates_existing_and_adds_new_records(monk
     assert created == 1
     assert updated == 1
     assert (skipped_system, skipped_state) == (0, 0)
-    assert db.executemany.await_count == 4
+    assert db.executemany.await_count == 5
     assert db.commit.await_count == 1
 
 

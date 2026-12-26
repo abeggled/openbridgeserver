@@ -1256,8 +1256,7 @@ class TestImportKnxprojFile:
         location = SimpleNamespace(identifier="loc-1", parent_id=None, name="Kitchen", space_type="Room", sort_order=1)
         function = SimpleNamespace(identifier="fn-1", space_id="loc-1", name="Light", usage_text="Lighting", ga_addresses=["1/1/1"])
         trade = SimpleNamespace(identifier="trade-1", name="Lighting", parent_id=None, sort_order=1, function_ids=[])
-        db = _make_db()
-        db.fetchall.side_effect = [[], [_Row({"id": "fn-1", "usage_text": "Lighting"})]]  # catalog, then functions
+        db = _make_db(fetchall_result=[_Row({"id": "fn-1", "usage_text": "Lighting"})])
         captured_requests = []
 
         async def fake_create_hierarchy(db_arg, request):
@@ -1655,6 +1654,8 @@ class TestBulkImportDatapoints:
             fetchall_result=[
                 {
                     "id": "binding-1",
+                    "address": "1/1/1",
+                    "dpt": "DPT1.001",
                     "datapoint_id": "dp-1",
                     "config": '{"group_address":"1/1/1"}',
                     "adapter_type": "KNX",
@@ -1681,7 +1682,7 @@ class TestBulkImportDatapoints:
         ):
             created, updated, skipped_system, skipped_state = await _bulk_import_datapoints(
                 records=[
-                    SimpleNamespace(address="1/1/1", name="Existing", dpt="DPT1.001"),
+                    SimpleNamespace(address="1/1/1", name="Existing", dpt="DPT1.002"),
                     SimpleNamespace(address="1/1/2", name="New", dpt=None),
                 ],
                 adapter_name="knx-main",
@@ -1693,7 +1694,7 @@ class TestBulkImportDatapoints:
         assert created == 1
         assert updated == 1
         assert (skipped_system, skipped_state) == (0, 0)
-        assert db.executemany.await_count == 4
+        assert db.executemany.await_count == 5
         assert db.commit.await_count == 1
 
     @pytest.mark.asyncio

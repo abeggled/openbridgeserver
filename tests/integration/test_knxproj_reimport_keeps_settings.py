@@ -324,3 +324,27 @@ async def test_dpt_corrected_in_the_project_reaches_the_binding_beside_one_that_
 
     bindings = (await client.get(url, headers=auth_headers)).json()
     assert [binding["config"]["dpt_id"] for binding in bindings] == ["DPT5.010", "DPT5.010"]
+
+
+async def test_catalog_import_in_between_does_not_count_as_the_previous_import(client, auth_headers, knx_instance):
+    """Another DPT uploaded as catalog only: the unchanged project must not replace the DPT set by hand."""
+    await _import(client, auth_headers, knx_instance)
+    first = (await _bindings(client, auth_headers, knx_instance))[_ga(DIMMER)]
+    url = f"/api/v1/datapoints/{first['datapoint_id']}/bindings"
+    resp = await client.post(
+        url,
+        json={"adapter_instance_id": knx_instance["id"], "direction": "DEST", "config": {**first["config"], "dpt_id": "DPT5.010"}},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201, resp.text
+    resp = await client.post(
+        "/api/v1/knxproj/import",
+        files={"file": ("demo.knxproj", knxproj_with_datapoint_types({DIMMER: "DPST-5-10"}), "application/octet-stream")},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200, resp.text
+
+    await _import(client, auth_headers, knx_instance)
+
+    bindings = (await client.get(url, headers=auth_headers)).json()
+    assert {(b["direction"], b["config"]["dpt_id"]) for b in bindings} == {("SOURCE", "DPT5.001"), ("DEST", "DPT5.010")}

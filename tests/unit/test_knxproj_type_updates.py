@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -61,21 +62,23 @@ async def test_type_follows_the_binding_it_came_from(db, current, bindings, chan
             (binding_id, "dp", "MQTT" if instance == "mqtt" else "KNX", instance, "SOURCE", json.dumps(config), 1, NOW, NOW),
         )
 
-    updates = await _type_updates(db, "knx", dict.fromkeys(changed, ("DPT9.001" if expected == CELSIUS else "DPT1.001", NOW)))
+    updates = await _type_updates(db, "knx", dict.fromkeys(changed, "DPT9.001" if expected == CELSIUS else "DPT1.001"))
 
-    assert updates == ([(*expected, NOW, "dp")] if expected else [])
+    assert [update[:3] for update in updates] == ([(*expected, "dp")] if expected else [])
+    assert all(update[3] in changed for update in updates)
 
 
 @pytest.mark.parametrize(
     ("project", "previous", "stored", "expected"),
     [
         pytest.param("DPT5.001", "DPT5.001", ("DPT5.001", "DPT5.010"), ("DPT5.001", "DPT5.010"), id="unchanged"),
-        pytest.param("DPT5.001", None, ("DPT5.001", "DPT5.010"), ("DPT5.001", "DPT5.010"), id="unchanged-no-catalog"),
+        pytest.param("DPT5.001", None, ("DPT5.001", "DPT5.010"), ("DPT5.001", "DPT5.010"), id="unchanged-first-import"),
         pytest.param("DPT5.010", "DPT5.001", ("DPT5.001", "DPT5.010"), ("DPT5.010", "DPT5.010"), id="corrected-to-the-other-one"),
         pytest.param("DPT9.001", "DPT5.001", ("DPT5.001", "DPT5.010"), ("DPT9.001", "DPT9.001"), id="changed"),
-        pytest.param("DPT9.001", "DPT9.001", ("DPT5.001", "DPT5.010"), ("DPT9.001", "DPT9.001"), id="changed-but-catalog-already-new"),
+        pytest.param("DPT9.001", "DPT9.001", ("DPT5.001", "DPT5.010"), ("DPT9.001", "DPT9.001"), id="stored-ones-differ-from-unchanged-project"),
         pytest.param("DPT5", "DPT5", ("DPT5.001", "DPT6.010"), ("DPT5.001", "DPT6.010"), id="main-type-only"),
         pytest.param("DPT5", "DPT5", (None, "DPT6.010"), ("DPT5", "DPT5"), id="main-type-only-not-in-use"),
+        pytest.param("DPT1.001", None, (None, "DPT5.010"), (None, "DPT5.010"), id="default-is-in-use"),
     ],
 )
 async def test_two_bindings_on_one_address(db, monkeypatch, project, previous, stored, expected):
@@ -106,12 +109,106 @@ async def test_two_bindings_on_one_address(db, monkeypatch, project, previous, s
         )
 
     record = SimpleNamespace(address="1/1/1", name="GA", dpt=project)
-    previous_dpts = {"1/1/1": previous} if previous else None
-    result = await _bulk_import_datapoints([record], "knx", "SOURCE", db, NOW, previous_dpts=previous_dpts)
+    # Was der Katalog oder der Import in eine andere Instanz nennt, zählt nicht
+    await db.execute_and_commit("INSERT INTO knx_group_addresses (address, dpt) VALUES ('1/1/1', 'DPT7.001')")
+    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx-2', '1/1/1', 'DPT7.001')")
+    if previous:
+        await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', '1/1/1', ?)", (previous,))
+    result = await _bulk_import_datapoints([record], "knx", "SOURCE", db, NOW)
 
     assert result == (0, 1, 0, 0)
     rows = await db.fetchall("SELECT json_extract(config, '$.dpt_id') AS dpt FROM adapter_bindings ORDER BY id")
     assert tuple(row["dpt"] for row in rows) == expected
+    remembered = await db.fetchall("SELECT adapter_instance_id, dpt FROM knx_imported_dpts ORDER BY adapter_instance_id")
+    assert [tuple(row) for row in remembered] == [("knx", project), ("knx-2", "DPT7.001")]
+
+
+async def _one_binding(db, monkeypatch, *, data_type: str, unit: str | None, dpt: str | None) -> None:
+    async def no_reload(*_args):
+        return None
+
+    monkeypatch.setattr("obs.adapters.registry.reload_instance_bindings", no_reload)
+    await db.execute_and_commit(
+        "INSERT INTO datapoints (id, name, data_type, unit, tags, mqtt_topic, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("dp", "By hand", data_type, unit, "[]", "dp/dp/value", NOW, NOW),
+    )
+    config = {"group_address": "1/1/1", **({"dpt_id": dpt} if dpt else {})}
+    await db.execute_and_commit(
+        """INSERT INTO adapter_bindings
+           (id, datapoint_id, adapter_type, adapter_instance_id, direction, config, enabled, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        ("b", "dp", "KNX", "knx", "DEST", json.dumps(config), 1, NOW, NOW),
+    )
+
+
+async def _stored(db) -> tuple[dict, tuple]:
+    binding = await db.fetchone("SELECT config FROM adapter_bindings WHERE id='b'")
+    datapoint = await db.fetchone("SELECT name, data_type, unit FROM datapoints WHERE id='dp'")
+    return json.loads(binding["config"]), tuple(datapoint)
+
+
+@pytest.mark.parametrize(
+    ("project", "current", "expected"),
+    [
+        pytest.param("DPT1.001", ("INTEGER", "Zustand"), ("INTEGER", "Zustand"), id="default-named-keeps-the-type"),
+        pytest.param("DPT1.001", ("UNKNOWN", None), BOOLEAN, id="default-named-fills-in-the-type"),
+        pytest.param(None, ("UNKNOWN", None), ("UNKNOWN", None), id="no-dpt-in-the-project"),
+    ],
+)
+async def test_binding_without_dpt_already_uses_the_default(db, monkeypatch, project, current, expected):
+    await _one_binding(db, monkeypatch, data_type=current[0], unit=current[1], dpt=None)
+
+    await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt=project)], "knx", "SOURCE", db, NOW)
+
+    assert await _stored(db) == ({"group_address": "1/1/1"}, ("By hand", *expected))
+
+
+async def test_project_without_dpt_keeps_the_remembered_one(db, monkeypatch):
+    await _one_binding(db, monkeypatch, data_type="FLOAT", unit="%", dpt="DPT5.001")
+    for dpt in ("DPT5.001", None):
+        await _bulk_import_datapoints([SimpleNamespace(address="1/1/1", name="GA", dpt=dpt)], "knx", "SOURCE", db, NOW)
+
+    assert [row["dpt"] for row in await db.fetchall("SELECT dpt FROM knx_imported_dpts")] == ["DPT5.001"]
+
+
+@pytest.mark.parametrize("project", ["DPT5.001", "DPT9.001"])
+@pytest.mark.parametrize(
+    ("edited", "name"),
+    [
+        pytest.param({"group_address": "31/7/249", "dpt_id": "DPT1.001"}, "By hand", id="moved"),
+        pytest.param({"group_address": "31/7/249", "dpt_id": "DPT5.001"}, "By hand", id="moved-same-dpt"),
+        pytest.param({"group_address": "1/1/1", "dpt_id": "DPT1.001"}, "From ETS", id="other-dpt"),
+    ],
+)
+async def test_binding_edited_while_the_import_runs_keeps_its_new_address_and_dpt(db, monkeypatch, edited, name, project):
+    """DPT9.001 changes the binding, DPT5.001 only fills in the type of the UNKNOWN DataPoint: neither fits any more."""
+    await _one_binding(db, monkeypatch, data_type="UNKNOWN", unit=None, dpt="DPT5.001")
+    fetchall = db.fetchall
+
+    async def edit_after_read(sql, params=()):
+        rows = await fetchall(sql, params)
+        if "LEFT JOIN datapoints dp" in sql:
+            await db.execute_and_commit("UPDATE adapter_bindings SET config=? WHERE id='b'", (json.dumps(edited),))
+        return rows
+
+    monkeypatch.setattr(db, "fetchall", edit_after_read)
+    record = SimpleNamespace(address="1/1/1", name="From ETS", dpt=project)
+    await _bulk_import_datapoints([record], "knx", "SOURCE", db, NOW, update_names=True)
+
+    assert await _stored(db) == (edited, (name, "UNKNOWN", None))
+
+
+async def test_remembered_dpts_go_with_their_instance_and_hold_internal_addresses(db):
+    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', '1/1/1', 'DPT5.001')")
+    for raw in ("2305", "1/257"):
+        with pytest.raises(sqlite3.IntegrityError, match="#1296"):
+            await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES ('knx', ?, 'DPT5.001')", (raw,))
+        with pytest.raises(sqlite3.IntegrityError, match="#1296"):
+            await db.execute_and_commit("UPDATE knx_imported_dpts SET address=?", (raw,))
+
+    await db.execute_and_commit("DELETE FROM adapter_instances WHERE id='knx'")
+
+    assert await db.fetchall("SELECT * FROM knx_imported_dpts") == []
 
 
 async def test_names_are_taken_over_by_the_oldest_binding_of_an_address(db, monkeypatch):
