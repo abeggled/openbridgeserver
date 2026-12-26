@@ -282,6 +282,47 @@ def test_a_binding_is_affected_when_the_new_profile_would_refuse_it(direction, c
         assert len(reasons) == 1 and reason in reasons[0]
 
 
+def test_a_binding_whose_default_parameter_moves_is_affected():
+    """Review #1620: relay left to its default 0 would silently switch to channel 1."""
+    moved = profile(version="2.0", binding_fields={"relay": {"type": "integer", "options": [0, 1], "default": 1}})
+    bindings = [
+        ("b-default", "dp1", "Leistung", "SOURCE", {"capability": "power", "params": {}}),
+        ("b-explicit", "dp2", "Leistung 0", "SOURCE", {"capability": "power", "params": {"relay": 0}}),
+    ]
+    preview = preview_profile(moved, profile(), {"token": SECRET}, [], bindings)
+    assert [(item.binding_id, item.reason) for item in preview.affected_bindings] == [("b-default", "params.relay: 0 → 1")]
+
+
+def test_a_binding_that_did_not_fit_before_is_judged_by_the_new_profile_alone():
+    bindings = [("b", "dp", "Leistung", "SOURCE", {"capability": "power", "params": {"relay": 7}})]
+    wider = profile(version="2.0", binding_fields={"relay": {"type": "integer", "options": [0, 1, 7], "default": 0}})
+    assert preview_profile(wider, profile(), {"token": SECRET}, [], bindings).affected_bindings == []
+    # Without a readable current profile there is nothing to compare with
+    assert preview_profile(profile(), {"schema": 1, "broken": True}, {"token": SECRET}, [], bindings[:0]).affected_bindings == []
+    fits = [("b", "dp", "Leistung", "SOURCE", {"capability": "power", "params": {}})]
+    assert preview_profile(profile(), {"schema": 1, "broken": True}, {"token": SECRET}, [], fits).affected_bindings == []
+
+
+def test_a_stored_value_the_new_profile_refuses_is_asked_for_again():
+    """Review #1620: site was text and becomes an integer; the dialog must be able to collect it."""
+    new = profile(
+        version="2.0", instance_fields={"token": {"secret": True}, "site": {"type": "integer", "required": False}, "zone": {"type": "integer"}}
+    )
+    preview = preview_profile(new, profile(), {"token": SECRET, "site": "Büro", "zone": 3}, [], [])
+    assert preview.missing_values == ["site"]  # zone fits, token fits, an optional site that does not fit is asked for too
+    empty = preview_profile(new, profile(), {"token": SECRET, "site": "", "zone": 3}, [], [])
+    assert empty.missing_values == []  # an optional field may stay empty
+
+
+def test_a_link_to_a_deleted_datapoint_offers_no_datapoint_to_bind_again():
+    parsed = parse_profile(profile())
+    gone = ObjectLink(object_id="power_0", datapoint_id="dp-power_0", binding_id="b-power_0", binding_exists=False, datapoint_exists=False)
+    kept = ObjectLink(object_id="power_1", datapoint_id="dp-power_1", binding_id="b-power_1", binding_exists=False)
+    candidates = {candidate.object_id: candidate for candidate in plan_objects(parsed, [gone, kept], [], first_import=False)}
+    assert (candidates["power_0"].status, candidates["power_0"].datapoint_id) == ("deleted", None)
+    assert (candidates["power_1"].status, candidates["power_1"].datapoint_id) == ("deleted", "dp-power_1")
+
+
 def test_an_update_offers_new_objects_without_preselecting_them():
     """Review #1620: an instance with a profile but without object links is updated, not imported first."""
     update = preview_profile(profile(version="2.0"), profile(objects={}), {"token": SECRET}, [], [])

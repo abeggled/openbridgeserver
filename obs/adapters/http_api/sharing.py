@@ -86,6 +86,8 @@ class ObjectLink(BaseModel):
     datapoint_id: str
     binding_id: str
     binding_exists: bool
+    #: Only the binding may be gone: then a restore binds the same DataPoint again (review #1620).
+    datapoint_exists: bool = True
 
 
 class ObjectCandidate(BaseModel):
@@ -155,7 +157,8 @@ def plan_objects(profile: HttpApiProfile, links: list[ObjectLink], bound: list[d
                 value_map=obj.value_map,
                 status=status,
                 proposed=status == "new" and first_import,
-                datapoint_id=link.datapoint_id if link is not None else None,
+                # Set only while the DataPoint exists: a restore then binds it again instead of creating another.
+                datapoint_id=link.datapoint_id if link is not None and link.datapoint_exists else None,
             )
         )
     return result
@@ -202,13 +205,47 @@ class AffectedBinding(BaseModel):
 BoundBinding = tuple[str, str, str | None, str, dict[str, Any]]
 
 
-def _misfit(config: dict[str, Any], direction: str, profile: HttpApiProfile) -> str | None:
-    """Why a stored binding would not be accepted with *profile*; ``None`` when it fits."""
+def _resolved(config: dict[str, Any], direction: str, profile: HttpApiProfile) -> dict[str, Any]:
+    """The parameters a stored binding gets with *profile*, defaults filled in; raises when it does not fit."""
+    _capability, params = check_binding(HttpApiBindingConfig(**config), direction, profile)
+    return params
+
+
+def _misfit(config: dict[str, Any], direction: str, new: HttpApiProfile, current: HttpApiProfile | None) -> str | None:
+    """Why a stored binding would not be accepted with *new*, or would reach another target; ``None`` when it stays."""
     try:
-        check_binding(HttpApiBindingConfig(**config), direction, profile)
+        params = _resolved(config, direction, new)
     except (ProfileError, ValidationError, TypeError) as exc:
         return str(exc)
+    try:
+        before = _resolved(config, direction, current) if current is not None else params
+    except (ProfileError, ValidationError, TypeError):
+        return None  # it did not fit the current profile either: the update changes nothing for it
+    # A parameter the binding leaves to its default follows a new default: e.g. relay 0 becomes 1 (review #1620).
+    changed = sorted(name for name in set(before) | set(params) if before.get(name) != params.get(name))
+    if changed:
+        return "; ".join(f"params.{name}: {before.get(name)!r} → {params.get(name)!r}" for name in changed)
     return None
+
+
+def _value_misfits(new: HttpApiProfile, values: dict[str, Any]) -> list[str]:
+    """Instance fields the new profile needs a (new) value for: required and empty, or a stored value it refuses.
+
+    A value that no longer fits (e.g. text in a field that became an integer) is asked for again, so the
+    import dialog can collect the replacement (review #1620).
+    """
+    names = []
+    for name, field in new.instance_fields.items():
+        value = values.get(name)
+        if value in (None, ""):
+            if field.required and field.default is None:
+                names.append(name)
+            continue
+        try:
+            check_values({name: field}, {name: value}, "values")
+        except ProfileError:
+            names.append(name)
+    return names
 
 
 class ProfilePreview(BaseModel):
@@ -270,9 +307,9 @@ def preview_profile(
     affected = [
         AffectedBinding(binding_id=binding_id, datapoint_id=dp_id, datapoint_name=dp_name, capability=str(config.get("capability")), reason=reason)
         for binding_id, dp_id, dp_name, direction, config in bindings
-        if (reason := _misfit(config, direction, new)) is not None
+        if (reason := _misfit(config, direction, new, current)) is not None
     ]
-    missing = [name for name, field in new.instance_fields.items() if field.required and field.default is None and values.get(name) in (None, "")]
+    missing = _value_misfits(new, values)
     return ProfilePreview(
         name=new.name,
         version=new.version,

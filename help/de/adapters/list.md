@@ -658,7 +658,8 @@ Fähigkeit.
   Als vorhanden gilt auch eine Verknüpfung, die du selbst auf dieselbe Fähigkeit mit denselben
   Parametern angelegt hast.
 - Ein **gelöschtes** Objekt kommt nur zurück, wenn du *Gelöschte Objekte wiederherstellen*
-  wählst.
+  wählst. Wurde nur seine Verknüpfung gelöscht, bekommt der vorhandene Datenpunkt sie zurück;
+  Logik und Visu, die ihn verwenden, laufen weiter.
 - Wer an der Instanz die Rolle `operator` hat, darf Objekte anlegen, auch ohne Admin zu sein.
 
 ### Profil exportieren
@@ -682,10 +683,13 @@ dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorsch
 - Name, Version und Autor, bei einem Update die bisherige Version,
 - jede Fähigkeit mit Methode, Pfad, Query-Feldern und Intervall, markiert als *Neu*,
   *Geändert*, *Unverändert* oder *Entfällt*,
-- Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben,
+- Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben, oder deren
+  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist),
 - die Objekte des Profils und
 - Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
   Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).
+  Ebenso Verknüpfungen, deren Ziel sich ändert, weil sie einen Parameter dem Standardwert überlassen
+  und das neue Profil einen anderen Standard hat.
 
 Ein Profil wird beim Import genauso streng geprüft wie beim Speichern der Instanz: Ein Pfad
 mit Host, ein fest eingetragenes Zugangsdatum, ein Intervall unter 60 s, unbekannte Felder
