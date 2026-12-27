@@ -296,7 +296,7 @@ def test_update_check_settings_defaults_and_repository_validation():
     from obs.config import UpdateCheckSettings
 
     settings = UpdateCheckSettings()
-    assert (settings.enabled, settings.repository, settings.api_url) == (True, "abeggled/openbridgeserver", "https://api.github.com")
+    assert (settings.enabled, settings.repository, settings.api_url) == (True, "open-bridge-project/openbridgeserver", "https://api.github.com")
     assert UpdateCheckSettings(repository="me/fork-1.x").repository == "me/fork-1.x"
     for bad in ("no-slash", "a/b/c", "a/b?x=1", "../etc/passwd"):
         with pytest.raises(ValidationError):

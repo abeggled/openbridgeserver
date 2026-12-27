@@ -3,7 +3,7 @@
 ![**open bridge server** Logo](logo/obs_logo_light.svg#gh-light-mode-only)
 ![**open bridge server** Logo](logo/obs_logo_dark.svg#gh-dark-mode-only)
 
-![Version](https://img.shields.io/github/v/release/abeggled/openbridgeserver?style=for-the-badge)
+![Version](https://img.shields.io/github/v/release/open-bridge-project/openbridgeserver?style=for-the-badge)
 [![Tests][tests-badge]][tests]
 [![Coverage][coverage-badge]][coverage]
 
@@ -152,7 +152,7 @@ Auf dem Host wird nichts außer Docker benötigt.
 **Schritt 1 — Stack holen**
 
 ```bash
-git clone https://github.com/abeggled/openbridgeserver.git
+git clone https://github.com/open-bridge-project/openbridgeserver.git
 cd openbridgeserver
 cp .env.example .env      # optional — MQTT-Dienstpasswort, Host-Ports, Instanzname
 ```
@@ -302,7 +302,7 @@ Wenn ein Hostname wie `internal.example` auf eine private IP-Adresse auflöst, m
 
 OBS kann eine anonyme Nutzungsstatistik an das Projekt senden: Version, Installationsart, Architektur, Betriebssystem und Python-Version und, mit einer zweiten Zustimmung, die verwendeten Adapter-Typen und grobe Größenklassen. **Sie ist aus, bis ein Administrator zustimmt**, entweder bei der Ersteinrichtung, in der einmaligen Frage nach dem Login oder unter **Einstellungen → Nutzungsstatistik**. Dort steht auch das genaue JSON, und die Zustimmung lässt sich jederzeit zurückziehen. Namen, Adressen, Datenpunkte und Einstellungen werden nie gesendet.
 
-`OBS_TELEMETRY__ENABLED=false` (oder `telemetry.enabled: false` in der `config.yaml`) schaltet sie dauerhaft ab und blendet die Frage aus. Was wohin gesendet und wie lange gespeichert wird: [Hilfeseite](help/de/settings/telemetry.md), [Datenschutzerklärung](https://www.open-bridge.io/de/privacy/), [veröffentlichte Zahlen](https://github.com/abeggled/openbridgeserver-ops/tree/main/stats).
+`OBS_TELEMETRY__ENABLED=false` (oder `telemetry.enabled: false` in der `config.yaml`) schaltet sie dauerhaft ab und blendet die Frage aus. Was wohin gesendet und wie lange gespeichert wird: [Hilfeseite](help/de/settings/telemetry.md), [Datenschutzerklärung](https://www.open-bridge.io/de/privacy/), [veröffentlichte Zahlen](https://github.com/open-bridge-project/openbridgeserver-ops/tree/main/stats).
 
 ---
 
@@ -1436,7 +1436,7 @@ Falls nur eine der beiden Regeln zur eigenen Hardware passt, meldet `ls` für de
   lxc.mount.entry: /dev/bus/usb dev/bus/usb none bind,optional,create=dir
   ```
 
-  Den Busmaster nicht als Symlink per *Device Passthrough* durchreichen: Der Knoten existiert dann im Container nur unter dem Symlink-Namen, libusb sucht Busmaster aber ausschließlich unter `/dev/bus/usb/<bus>/<device>` — `owserver` bricht mit `LIBUSB_ERROR_NO_DEVICE` / `No valid 1-wire buses found` ab (https://github.com/abeggled/openbridgeserver/issues/1287). Der Bind-Mount deckt außerdem mehrere Busmaster und Umstecken ohne Container-Neustart ab (ein durchgereichter Pfad wird nur einmal beim Containerstart aufgelöst). Nach dem Eintragen den Container einmal neu starten (`pct reboot <CTID>`); beide Zeilen sind nötig — der Mount allein reicht nicht.
+  Den Busmaster nicht als Symlink per *Device Passthrough* durchreichen: Der Knoten existiert dann im Container nur unter dem Symlink-Namen, libusb sucht Busmaster aber ausschließlich unter `/dev/bus/usb/<bus>/<device>` — `owserver` bricht mit `LIBUSB_ERROR_NO_DEVICE` / `No valid 1-wire buses found` ab (https://github.com/open-bridge-project/openbridgeserver/issues/1287). Der Bind-Mount deckt außerdem mehrere Busmaster und Umstecken ohne Container-Neustart ab (ein durchgereichter Pfad wird nur einmal beim Containerstart aufgelöst). Nach dem Eintragen den Container einmal neu starten (`pct reboot <CTID>`); beide Zeilen sind nötig — der Mount allein reicht nicht.
 
   Hinweis: Mit der cgroup-Regel und dem Bind-Mount sieht der Container **alle** USB-Geräte des Hosts, nicht nur den Busmaster. Bei den üblichen Rechten unter `/dev/bus/usb` (`0664 root:root`) kann root im unprivilegierten Container sie nur lesen; vergeben andere udev-Regeln am Host lockerere Rechte (z. B. `MODE="0666"`), kann der Container auch diese Geräte benutzen.
 
@@ -2185,8 +2185,8 @@ Zukünftig möchten wir [Weblate](https://hosted.weblate.org/projects/open-bridg
 
 MIT — kostenlos und quelloffen.
 
-[tests]: https://github.com/abeggled/openbridgeserver/actions/workflows/unittest.yml
-[tests-badge]: https://img.shields.io/github/actions/workflow/status/abeggled/openbridgeserver/unittest.yml?style=for-the-badge&logo=github&logoColor=ccc&label=Tests
+[tests]: https://github.com/open-bridge-project/openbridgeserver/actions/workflows/unittest.yml
+[tests-badge]: https://img.shields.io/github/actions/workflow/status/open-bridge-project/openbridgeserver/unittest.yml?style=for-the-badge&logo=github&logoColor=ccc&label=Tests
 
-[coverage]: https://app.codecov.io/github/abeggled/openbridgeserver
-[coverage-badge]: https://img.shields.io/codecov/c/github/abeggled/openbridgeserver?style=for-the-badge&logo=codecov&logoColor=ccc&label=Coverage
+[coverage]: https://app.codecov.io/github/open-bridge-project/openbridgeserver
+[coverage-badge]: https://img.shields.io/codecov/c/github/open-bridge-project/openbridgeserver?style=for-the-badge&logo=codecov&logoColor=ccc&label=Coverage
