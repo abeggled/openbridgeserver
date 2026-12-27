@@ -391,7 +391,7 @@ Services initialize in this fixed order (reverse-order shutdown):
     `telemetry.enabled: false` switches it off for good and hides the question in the Admin GUI,
     which the integration test session and the E2E stack rely on. A payload key may only be added
     together with `ALLOWED_KEYS`, the JSON schema in `tests/contracts/` and in
-    `abeggled/openbridge-www` (the server first), the help page and the privacy policy.
+    `open-bridge-project/openbridge-www` (the server first), the help page and the privacy policy.
 
 ### Core Data Flow
 
@@ -515,7 +515,7 @@ PR/branch quality workflows:
 
 GitHub CI enforcement (required for merge gate):
 
-1. Open `Settings` → `Branches` in `abeggled/openbridgeserver`.
+1. Open `Settings` → `Branches` in `open-bridge-project/openbridgeserver`.
 2. Edit the branch protection rule for `main`.
 3. Enable `Require status checks to pass before merging`.
 4. Add `i18n-guard` as a required status check.
