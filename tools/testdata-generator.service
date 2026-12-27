@@ -1,6 +1,6 @@
 [Unit]
 Description=open bridge server — Test Data Generator
-Documentation=https://github.com/abeggled/openbridgeserver
+Documentation=https://github.com/open-bridge-project/openbridgeserver
 After=network.target
 
 [Service]

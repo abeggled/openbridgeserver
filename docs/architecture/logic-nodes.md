@@ -164,7 +164,7 @@ non-execution concerns; those are listed below and are the complete set.
 
 Extracting per-node executors out of the dispatcher is a separate, behaviour-preserving step and
 intentionally not part of the structural split (see issue
-[#1109](https://github.com/abeggled/openbridgeserver/issues/1109), migration step 6). When it
+[#1109](https://github.com/open-bridge-project/openbridgeserver/issues/1109), migration step 6). When it
 happens, a node module gains its own `execute()` and the registry maps `type → executor`; the node
 contract above is designed to absorb that without moving files again.
 
