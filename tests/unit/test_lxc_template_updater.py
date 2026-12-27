@@ -18,6 +18,11 @@ def _release_workflow_text() -> str:
     return (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
 
+def _ops_manifest_action_text() -> str:
+    root = Path(__file__).resolve().parents[2]
+    return (root / ".github" / "actions" / "update-ops-manifest" / "action.yml").read_text(encoding="utf-8")
+
+
 def _obs_update_text() -> str:
     root = Path(__file__).resolve().parents[2]
     return (root / "scripts" / "obs-update").read_text(encoding="utf-8")
@@ -196,7 +201,7 @@ def test_release_workflow_writes_docker_digest_to_canary_manifest():
     assert "id: build\n        uses: docker/build-push-action@v7" in workflow
     assert "uses: ./.github/actions/update-ops-manifest" in workflow
     assert "channel: canary" in workflow
-    assert "token: ${{ secrets.OPS_REPO_TOKEN }}" in workflow
+    assert "ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}" in workflow
     assert '"digest": "${{ steps.build.outputs.digest }}"' in workflow
     assert '"image": "ghcr.io/${{ github.repository }}"' in workflow
 
@@ -205,14 +210,42 @@ def test_release_workflow_skips_manifest_update_without_secret():
     workflow = _release_workflow_text()
 
     # secrets context is not allowed in `if:` — guard must go through a job-level env var
-    assert "HAS_OPS_TOKEN: ${{ secrets.OPS_REPO_TOKEN != '' }}" in workflow
-    assert "if: ${{ env.HAS_OPS_TOKEN == 'true' }}" in workflow
+    assert "HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}" in workflow
+    assert "if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}" in workflow
+
+
+def test_lxc_workflow_skips_manifest_update_without_deploy_key():
+    workflow = _workflow_text()
+
+    assert "HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}" in workflow
+    assert "if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}" in workflow
+    assert "ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}" in workflow
+
+
+def test_no_workflow_still_uses_the_personal_ops_token():
+    # The ops repo is written via a deploy key owned by that repo (#1337); a
+    # personal access token broke the release after the move to the org.
+    for text in (_workflow_text(), _release_workflow_text(), _ops_manifest_action_text()):
+        assert "OPS_REPO_TOKEN" not in text
+        assert "HAS_OPS_TOKEN" not in text
+
+
+def test_ops_manifest_action_checks_out_via_deploy_key():
+    action = _ops_manifest_action_text()
+
+    assert "repository: open-bridge-project/openbridgeserver-ops" in action
+    assert "ssh-key: ${{ inputs.ssh-key }}" in action
+    assert "ref: main" in action
+    assert "token:" not in action
+    # The push must reuse the key that checkout configured.
+    assert "persist-credentials: false" not in action
+    assert "git push origin HEAD:main" in action
 
 
 def test_lxc_workflow_writes_bundle_info_to_canary_manifest():
     workflow = _workflow_text()
 
-    assert "OPS_REPO: abeggled/openbridgeserver-ops" in workflow
+    assert "OPS_REPO: open-bridge-project/openbridgeserver-ops" in workflow
     assert 'BUNDLE_FILE="openbridgeserver-app-bundle_${VERSION}.tar.gz"' in workflow
     assert "uses: ./.github/actions/update-ops-manifest" in workflow
     assert '"lxc": {"version": "${{ steps.bundle-info.outputs.version }}"' in workflow
@@ -265,7 +298,7 @@ def test_channel_info_script_extracts_lxc_fields_from_full_manifest():
     manifest = {
         "channel": "stable",
         "version": "2026.7.0",
-        "docker": {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"},
+        "docker": {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"},
         "lxc": {
             "version": "2026.7.0",
             "asset_url": "https://example.invalid/openbridgeserver-app-bundle_2026.7.0.tar.gz",

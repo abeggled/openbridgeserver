@@ -65,7 +65,7 @@ sed -e "s|__REPO__|${REPO}|g" -e "s|__OPS_REPO__|${OPS_REPO}|g" \
 # Landing pad for in-place self-updates. obs-update 2026.4.5–2026.6.1 replaces
 # itself with `cp` while it is still running. bash reads a script piecewise and
 # continues at the same byte offset, now in the new file: after the cp at byte
-# 3081 (2026.4.5–2026.5.2) or 3643 (2026.6.x) for abeggled/openbridgeserver,
+# 3081 (2026.4.5–2026.5.2) or 3643 (2026.6.x) for open-bridge-project/openbridgeserver,
 # a few bytes less for shorter repo names. Without a pad the old process parses
 # arbitrary code there, aborts, and leaves the service stopped.
 # Every suffix of a ": : :" line is a valid no-op, so the old process runs

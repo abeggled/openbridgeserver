@@ -3,7 +3,7 @@
 ![**open bridge server** Logo](logo/obs_logo_light.svg#gh-light-mode-only)
 ![**open bridge server** Logo](logo/obs_logo_dark.svg#gh-dark-mode-only)
 
-![Version](https://img.shields.io/github/v/release/abeggled/openbridgeserver?style=for-the-badge)
+![Version](https://img.shields.io/github/v/release/open-bridge-project/openbridgeserver?style=for-the-badge)
 [![Tests][tests-badge]][tests]
 [![Coverage][coverage-badge]][coverage]
 
@@ -167,7 +167,7 @@ nothing but Docker on the host.
 **Step 1 — Fetch the stack**
 
 ```bash
-git clone https://github.com/abeggled/openbridgeserver.git
+git clone https://github.com/open-bridge-project/openbridgeserver.git
 cd openbridgeserver
 cp .env.example .env      # optional — MQTT service password, host ports, instance name
 ```
@@ -322,7 +322,7 @@ If a hostname such as `internal.example` resolves to a private IP address, allow
 
 OBS can send anonymous usage statistics to the project: version, kind of installation, architecture, operating system and Python version and, with a second consent, the adapter types in use and rough size classes. **It is off until an administrator agrees**, either in the setup, in the one-time question after login or under **Settings → Usage statistics**, where the exact JSON is shown and the consent can be withdrawn at any time. Names, addresses, data points and settings are never sent.
 
-`OBS_TELEMETRY__ENABLED=false` (or `telemetry.enabled: false` in `config.yaml`) switches it off for good and hides the question. What is sent, where to and for how long: [help page](help/en/settings/telemetry.md), [privacy policy](https://www.open-bridge.io/en/privacy/), [published numbers](https://github.com/abeggled/openbridgeserver-ops/tree/main/stats).
+`OBS_TELEMETRY__ENABLED=false` (or `telemetry.enabled: false` in `config.yaml`) switches it off for good and hides the question. What is sent, where to and for how long: [help page](help/en/settings/telemetry.md), [privacy policy](https://www.open-bridge.io/en/privacy/), [published numbers](https://github.com/open-bridge-project/openbridgeserver-ops/tree/main/stats).
 
 ---
 
@@ -1460,7 +1460,7 @@ If only one of the two rules applies to your hardware, `ls` reports `No such fil
   lxc.mount.entry: /dev/bus/usb dev/bus/usb none bind,optional,create=dir
   ```
 
-  Don't pass the busmaster through as a symlink via *Device Passthrough*: the node then only exists inside the container under the symlink name, while libusb looks for busmasters exclusively under `/dev/bus/usb/<bus>/<device>` — `owserver` fails with `LIBUSB_ERROR_NO_DEVICE` / `No valid 1-wire buses found` (https://github.com/abeggled/openbridgeserver/issues/1287). The bind mount also covers several busmasters and re-plugging without a container restart (a passed-through path is resolved only once, at container start). Restart the container (`pct reboot <CTID>`) once after adding the lines; both lines are required — the mount alone is not enough.
+  Don't pass the busmaster through as a symlink via *Device Passthrough*: the node then only exists inside the container under the symlink name, while libusb looks for busmasters exclusively under `/dev/bus/usb/<bus>/<device>` — `owserver` fails with `LIBUSB_ERROR_NO_DEVICE` / `No valid 1-wire buses found` (https://github.com/open-bridge-project/openbridgeserver/issues/1287). The bind mount also covers several busmasters and re-plugging without a container restart (a passed-through path is resolved only once, at container start). Restart the container (`pct reboot <CTID>`) once after adding the lines; both lines are required — the mount alone is not enough.
 
   Note that with the cgroup rule and the bind mount the container sees **all** USB devices of the host, not just the busmaster. With the usual permissions under `/dev/bus/usb` (`0664 root:root`), root inside the unprivileged container can only read them; but if other host udev rules grant looser modes (e.g. `MODE="0666"`), the container can use those devices as well.
 
@@ -2202,8 +2202,8 @@ We'd like to use [Weblate](https://hosted.weblate.org/projects/open-bridge-serve
 
 MIT — free and open source.
 
-[tests]: https://github.com/abeggled/openbridgeserver/actions/workflows/unittest.yml
-[tests-badge]: https://img.shields.io/github/actions/workflow/status/abeggled/openbridgeserver/unittest.yml?style=for-the-badge&logo=github&logoColor=ccc&label=Tests
+[tests]: https://github.com/open-bridge-project/openbridgeserver/actions/workflows/unittest.yml
+[tests-badge]: https://img.shields.io/github/actions/workflow/status/open-bridge-project/openbridgeserver/unittest.yml?style=for-the-badge&logo=github&logoColor=ccc&label=Tests
 
-[coverage]: https://app.codecov.io/github/abeggled/openbridgeserver
-[coverage-badge]: https://img.shields.io/codecov/c/github/abeggled/openbridgeserver?style=for-the-badge&logo=codecov&logoColor=ccc&label=Coverage
+[coverage]: https://app.codecov.io/github/open-bridge-project/openbridgeserver
+[coverage-badge]: https://img.shields.io/codecov/c/github/open-bridge-project/openbridgeserver?style=for-the-badge&logo=codecov&logoColor=ccc&label=Coverage
