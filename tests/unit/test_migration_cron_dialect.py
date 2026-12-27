@@ -36,8 +36,8 @@ async def _flow_of(db: Database, graph_id: str):
     return json.loads(row["flow_data"]), row["updated_at"]
 
 
-def test_v58_is_registered_last():
-    assert MIGRATIONS[-1] == (58, _migration_v58_cron_dialect)
+def test_v58_is_registered():
+    assert (58, _migration_v58_cron_dialect) in MIGRATIONS
 
 
 @pytest.mark.asyncio
