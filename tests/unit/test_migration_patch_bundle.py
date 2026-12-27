@@ -18,7 +18,7 @@ BUNDLE = f"openbridgeserver-app-bundle_{TAG}.tar.gz"
 
 # Byte offset right after `cp "$INSTALL_DIR/obs-update" /usr/local/bin/obs-update`
 # in the heredoc obs-update of 2026.4.5–2026.5.2 and 2026.6.x, for the test repo
-# starwarsfan/obs-ng and for abeggled/openbridgeserver. bash resumes reading the
+# starwarsfan/obs-ng and for open-bridge-project/openbridgeserver. bash resumes reading the
 # replaced script at exactly this offset.
 LEGACY_RESUME_OFFSETS = [3074, 3081, 3636, 3643]
 

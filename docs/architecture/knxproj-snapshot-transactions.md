@@ -2,7 +2,7 @@
 
 The device import SQL in `_import_knx_devices_and_comm_objects()` runs inside
 `Database.transaction()`. This fixes the import deadlock reported in
-[issue #1394](https://github.com/abeggled/openbridgeserver/issues/1394).
+[issue #1394](https://github.com/open-bridge-project/openbridgeserver/issues/1394).
 
 ## Failure mechanism
 

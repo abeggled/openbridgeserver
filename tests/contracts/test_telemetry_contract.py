@@ -1,7 +1,7 @@
 """The ping OBS builds is what the telemetry server accepts (issue #1235).
 
 ``telemetry-ping.schema.json`` is a copy of ``telemetry/ping.schema.json`` in
-abeggled/openbridge-www, which the server validates every ping against. Change
+open-bridge-project/openbridge-www, which the server validates every ping against. Change
 both together, the server first.
 """
 
