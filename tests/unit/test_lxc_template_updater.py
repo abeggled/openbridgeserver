@@ -212,7 +212,7 @@ def test_release_workflow_skips_manifest_update_without_secret():
 def test_lxc_workflow_writes_bundle_info_to_canary_manifest():
     workflow = _workflow_text()
 
-    assert "OPS_REPO: abeggled/openbridgeserver-ops" in workflow
+    assert "OPS_REPO: open-bridge-project/openbridgeserver-ops" in workflow
     assert 'BUNDLE_FILE="openbridgeserver-app-bundle_${VERSION}.tar.gz"' in workflow
     assert "uses: ./.github/actions/update-ops-manifest" in workflow
     assert '"lxc": {"version": "${{ steps.bundle-info.outputs.version }}"' in workflow
@@ -265,7 +265,7 @@ def test_channel_info_script_extracts_lxc_fields_from_full_manifest():
     manifest = {
         "channel": "stable",
         "version": "2026.7.0",
-        "docker": {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"},
+        "docker": {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"},
         "lxc": {
             "version": "2026.7.0",
             "asset_url": "https://example.invalid/openbridgeserver-app-bundle_2026.7.0.tar.gz",

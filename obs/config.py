@@ -105,7 +105,7 @@ class UpdateCheckSettings(BaseModel):
     """
 
     enabled: bool = True
-    repository: str = "abeggled/openbridgeserver"
+    repository: str = "open-bridge-project/openbridgeserver"
     api_url: str = "https://api.github.com"
 
     @field_validator("repository")
