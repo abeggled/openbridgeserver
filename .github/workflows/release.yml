@@ -30,7 +30,7 @@ jobs:
       contents: write
       packages: write
     env:
-      HAS_OPS_TOKEN: ${{ secrets.OPS_REPO_TOKEN != '' }}
+      HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -258,12 +258,12 @@ jobs:
             OBS_VERSION=${{ env.OBS_VERSION }}
 
       - name: Update canary channel manifest (docker)
-        if: ${{ env.HAS_OPS_TOKEN == 'true' }}
+        if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}
         uses: ./.github/actions/update-ops-manifest
         with:
           channel: canary
           version: ${{ env.VERSION }}
-          token: ${{ secrets.OPS_REPO_TOKEN }}
+          ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}
           patch-json: >-
             {"docker": {"image": "ghcr.io/${{ github.repository }}", "digest": "${{ steps.build.outputs.digest }}"}}
 

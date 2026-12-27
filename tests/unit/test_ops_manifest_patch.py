@@ -13,14 +13,14 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "ops_manifest_patch.py"
 def test_apply_patch_merges_docker_block_into_empty_manifest():
     result = apply_patch(
         None,
-        {"docker": {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"}},
+        {"docker": {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"}},
         channel="canary",
         version="2026.8.0",
         actor="release-ci",
         now="2026-07-24T10:00:00Z",
     )
 
-    assert result["docker"] == {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"}
+    assert result["docker"] == {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"}
     assert result["channel"] == "canary"
     assert result["version"] == "2026.8.0"
     assert result["promoted_at"] == "2026-07-24T10:00:00Z"
@@ -31,7 +31,7 @@ def test_apply_patch_preserves_docker_block_when_patching_lxc():
     existing = {
         "channel": "canary",
         "version": "2026.8.0",
-        "docker": {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"},
+        "docker": {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"},
         "lxc": None,
         "promoted_at": "2026-07-24T09:00:00Z",
         "promoted_by": "release-ci",
@@ -69,7 +69,7 @@ def test_cli_writes_and_merges_across_two_invocations(tmp_path):
             "--file",
             str(target),
             "--patch-json",
-            json.dumps({"docker": {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"}}),
+            json.dumps({"docker": {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"}}),
             "--channel",
             "canary",
             "--version",
@@ -105,7 +105,7 @@ def test_cli_writes_and_merges_across_two_invocations(tmp_path):
     assert second.returncode == 0, second.stderr
 
     written = json.loads(target.read_text(encoding="utf-8"))
-    assert written["docker"] == {"image": "ghcr.io/abeggled/openbridgeserver", "digest": "sha256:abc"}
+    assert written["docker"] == {"image": "ghcr.io/open-bridge-project/openbridgeserver", "digest": "sha256:abc"}
     assert written["lxc"] == {"version": "2026.8.0", "asset_url": "https://example.invalid/bundle.tar.gz", "sha256": "def"}
 
 

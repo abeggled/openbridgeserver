@@ -60,7 +60,7 @@ security:
 # internet access — no request to GitHub is made then, scheduled or manual.
 update_check:
   enabled: true
-  repository: abeggled/openbridgeserver
+  repository: open-bridge-project/openbridgeserver
   api_url: https://api.github.com
 
 # Anonymous usage statistics (Settings → Usage statistics in the Admin UI).
