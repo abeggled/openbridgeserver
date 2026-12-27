@@ -15,8 +15,12 @@ inputs:
   version:
     description: "Release version to stamp onto the manifest, e.g. 2026.8.0"
     required: true
-  token:
-    description: "Token with contents:write on open-bridge-project/openbridgeserver-ops"
+  ssh-key:
+    description: >
+      Private half of a write-enabled deploy key on
+      open-bridge-project/openbridgeserver-ops. A deploy key belongs to the ops
+      repository, not to a user account, so it neither expires nor breaks when
+      a maintainer's personal access token is revoked.
     required: true
 
 runs:
@@ -26,7 +30,12 @@ runs:
       uses: actions/checkout@v7
       with:
         repository: open-bridge-project/openbridgeserver-ops
-        token: ${{ inputs.token }}
+        # Explicit ref: without it checkout asks the REST API for the default
+        # branch, and the push below targets main anyway.
+        ref: main
+        # checkout keeps core.sshCommand configured (persist-credentials), so
+        # the `git push` in the last step authenticates with the same key.
+        ssh-key: ${{ inputs.ssh-key }}
         path: ops-repo
 
     - name: Merge patch into channel manifest

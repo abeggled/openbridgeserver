@@ -490,7 +490,7 @@ jobs:
     permissions:
       contents: write
     env:
-      HAS_OPS_TOKEN: ${{ secrets.OPS_REPO_TOKEN != '' }}
+      HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}
 
     steps:
       - name: Checkout Repository
@@ -611,11 +611,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Update canary channel manifest (lxc)
-        if: ${{ env.HAS_OPS_TOKEN == 'true' }}
+        if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}
         uses: ./.github/actions/update-ops-manifest
         with:
           channel: canary
           version: ${{ steps.bundle-info.outputs.version }}
-          token: ${{ secrets.OPS_REPO_TOKEN }}
+          ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}
           patch-json: >-
             {"lxc": {"version": "${{ steps.bundle-info.outputs.version }}", "asset_url": "${{ steps.bundle-info.outputs.asset_url }}", "sha256": "${{ steps.bundle-info.outputs.sha256 }}"}}
