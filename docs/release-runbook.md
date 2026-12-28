@@ -124,14 +124,17 @@ aktualisiert werden, an den Kanalzeiger im Repo `open-bridge-project/openbridges
 Rollback bedeutet: den Kanalzeiger auf eine vorherige Version zurücksetzen, nicht das
 Ausrollen einer neuen Version.
 
-1. Im Repo `open-bridge-project/openbridgeserver-ops` → **Actions → Promote channel → Run workflow**.
-2. `action: rollback`, `channel: staging` oder `stable` (der betroffene Kanal).
+1. Im Repo `open-bridge-project/openbridgeserver-ops` → **Actions → Roll back channel → Run workflow**.
+2. `channel: canary`, `staging` oder `stable` (der betroffene Kanal). Der Workflow lehnt einen
+   Stand ab, der nicht in den Kanal gehört (etwa ein RC in `stable`) oder unvollständig ist.
 3. `ref` optional: Git-SHA/Tag des gewünschten vorherigen Stands von
-   `channels/<channel>.json`. Leer gelassen wird automatisch der vorherige Commit
-   verwendet, der diese Datei geändert hat.
+   `channels/<channel>.json`. Leer gelassen nimmt der Workflow den neuesten früheren Stand,
+   in dem Docker- und LXC-Block zur selben, anderen Version gehören (der vorherige Build).
 4. Der Workflow committet das zurückgesetzte Manifest direkt auf `main` im Ops-Repo.
    Betroffene LXC-Hosts übernehmen den vorherigen Stand beim nächsten
    `obs-update --channel=<name>`-Lauf.
+5. Der nächste Build derselben Art (Nightly, RC oder Release) überschreibt den Kanal wieder.
+   Soll ein fehlerhaftes Release länger zurückgehalten werden, zügig ein Patch-Release taggen.
 
 Für Installationen, die noch nicht auf den Kanal-Modus umgestellt sind (kein
 `--channel`-Flag verwendet): weiterhin klassisches Rollback durch manuelles Ausführen von

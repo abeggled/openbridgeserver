@@ -20,6 +20,8 @@ jobs:
   docker:
     name: Build and push nightly Docker image
     runs-on: ubuntu-latest
+    env:
+      HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -64,6 +66,7 @@ jobs:
             type=raw,value=${{ steps.nightly.outputs.version }}
 
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -76,6 +79,19 @@ jobs:
           # the update check (#1370) cannot tell it is a nightly.
           build-args: |
             OBS_VERSION=${{ steps.nightly.outputs.version }}
+
+      - name: Update canary channel manifest (docker)
+        # The canary channel holds the latest nightly (#1639). Its version is the
+        # day's tag nightly-YYYYMMDD, which the image carries and under which
+        # nightly-lxc.yml publishes the LXC bundle of the same night.
+        if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}
+        uses: ./.github/actions/update-ops-manifest
+        with:
+          channel: canary
+          version: nightly-${{ steps.nightly.outputs.date }}
+          ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}
+          patch-json: >-
+            {"docker": {"image": "ghcr.io/${{ github.repository }}", "digest": "${{ steps.build.outputs.digest }}"}}
 
       - name: Prune old nightly container versions
         # Only runs when the build-and-push step succeeded, so a failed nightly
