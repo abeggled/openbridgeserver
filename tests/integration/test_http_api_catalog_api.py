@@ -401,3 +401,59 @@ async def test_editing_an_instance_without_origin_adds_none(client, auth_headers
     resp = await client.patch(f"{BASE}/{instance_id}", json={"config": {**stored, "profile": PROFILE}}, headers=auth_headers)
     assert resp.status_code == 200, resp.text
     assert "profile_origin" not in await _config(instance_id)
+
+
+# ── review #1629 ─────────────────────────────────────────────────────────
+
+
+def _as_a_browser_writes_it(value):
+    """``JSON.stringify(JSON.parse(...))``: a float holding a whole number comes back as an int."""
+    if isinstance(value, dict):
+        return {key: _as_a_browser_writes_it(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_as_a_browser_writes_it(item) for item in value]
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+async def test_a_catalog_profile_with_1_0_survives_the_browser_round_trip(client, auth_headers, remote):
+    """Review #1629: the form sends the entry back as the browser wrote it, ``1.0`` as ``1``."""
+    profile = copy.deepcopy(PROFILE)
+    profile["instance_fields"]["scale"] = {"type": "number", "default": 1.0}
+    remote[INDEX_URL] = json.dumps(_index(profile)).encode()
+    remote[PROFILE_URL] = _bytes(profile)
+    loaded = await client.get("/api/v1/adapters/http-api/catalog-entry", params={"id": "acme/heater"}, headers=auth_headers)
+    assert loaded.status_code == 200, loaded.text
+    assert loaded.json()["profile"]["instance_fields"]["scale"]["default"] == 1.0
+    chosen = _as_a_browser_writes_it(loaded.json())
+    assert type(chosen["profile"]["instance_fields"]["scale"]["default"]) is int
+    source = {key: chosen["entry"][key] for key in ("id", "sha256")}
+    code, body = await _create(client, auth_headers, profile=chosen["profile"], catalog_source=source)
+    assert code == 201, body
+    assert (await _config(body["id"]))["profile_origin"]["id"] == "acme/heater"
+
+
+async def test_the_test_data_keeps_an_item_a_negative_index_reads(client, auth_headers, tmp_path):
+    """Review #1629: ``samples.-1.power`` reads the last item; the export must keep it, and the check read it."""
+    from obs.adapters.http_api import check as check_cli
+    from obs.adapters.http_api.adapter import HttpApiAdapterConfig, PollGroup
+    from obs.adapters.http_api.render import Context, render_request
+
+    profile = copy.deepcopy(PROFILE)
+    profile["capabilities"]["power"]["value"] = "samples.-1.power"
+    instance_id = await _instance(client, auth_headers, profile)
+    row = await get_db().fetchone("SELECT config FROM adapter_instances WHERE id=?", (instance_id,))
+    parsed = HttpApiAdapterConfig(**json.loads(row["config"]))
+    capability = parsed.parsed_profile.capabilities["power"]
+    fingerprint = render_request(parsed.base_url, parsed.parsed_profile, capability, Context(parsed.resolved_values, {})).fingerprint()
+    body = json.dumps({"samples": [{"power": 12}, {"power": 23, "unused": 87}]}).encode()
+    await get_db().execute_and_commit(
+        "INSERT OR REPLACE INTO http_api_response_cache (instance_id, cache_key, fingerprint, fetched_at, body) VALUES (?, ?, ?, ?, ?)",
+        (instance_id, PollGroup("power", capability, {}).key, fingerprint, time.time(), body),
+    )
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    fixtures = resp.json()["fixtures"]
+    assert [answer["body"] for answer in fixtures["answers"]] == [{"samples": [None, {"power": 23}]}]
+    (tmp_path / "profile.json").write_text(json.dumps(profile))
+    (tmp_path / "fixtures.json").write_text(json.dumps(fixtures))
+    assert check_cli.main([str(tmp_path / "profile.json"), "--fixtures", str(tmp_path / "fixtures.json")]) == 0

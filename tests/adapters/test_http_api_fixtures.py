@@ -175,6 +175,23 @@ def test_taking_two_paths_merges_them_and_leaves_the_source_alone():
     assert _take({"a": 1}, ["b"], "kept") == "kept"
 
 
+def test_a_negative_index_is_read_as_the_poll_reads_it():
+    """Review #1629: ``samples.-1.power`` reads the last item; the trimmed answer must keep it there."""
+    raw = profile()
+    raw["capabilities"]["power"]["value"] = "samples.-1.power"
+    data = {"samples": [{"power": 12}, {"power": 23, "unused": 87}]}
+    trimmed = trim_answer(capability("power", raw), data, CTX)
+    assert trimmed == {"samples": [None, {"power": 23}]}
+    # The same path finds the same value in the trimmed answer.
+    assert _take(trimmed, ["samples", "-1", "power"], None) == {"samples": [None, {"power": 23}]}
+
+
+def test_list_positions_outside_the_list_add_nothing():
+    assert _take([1, 2], ["-2"], None) == [1, None]
+    assert _take([1, 2], ["-3"], "kept") == "kept"
+    assert _take([1, 2], ["2"], "kept") == "kept"
+
+
 # ── export ───────────────────────────────────────────────────────────────
 
 

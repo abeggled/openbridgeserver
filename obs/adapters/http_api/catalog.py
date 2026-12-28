@@ -151,8 +151,24 @@ class CatalogListing(BaseModel):
 
 
 def profile_digest(profile: Any) -> str:
-    """The SHA-256 of a profile's canonical JSON: the same profile, whatever its formatting."""
-    return hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    """The SHA-256 of a profile's canonical JSON: the same profile, whatever its formatting.
+
+    A whole number counts the same written as ``1`` or ``1.0``: a browser reads both as one
+    number and writes it back as ``1``, so a profile taken over unchanged from the catalog
+    still matches its entry (review #1629).
+    """
+    return hashlib.sha256(json.dumps(_whole_numbers(profile), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def _whole_numbers(value: Any) -> Any:
+    """*value* with every float that holds a whole number as an int, the way ``JSON.stringify`` writes it."""
+    if isinstance(value, dict):
+        return {key: _whole_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_whole_numbers(item) for item in value]
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
 
 
 def compatible(entry: CatalogEntry) -> bool:

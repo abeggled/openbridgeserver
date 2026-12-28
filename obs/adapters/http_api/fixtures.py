@@ -104,11 +104,25 @@ def _take(source: Any, parts: list[str], target: Any, leaf: Callable[[Any], Any]
         base = target if isinstance(target, dict) else {}
         base[key] = _take(source[key], rest, base.get(key), leaf)
         return base
-    if isinstance(source, list) and key.isdigit() and int(key) < len(source):
+    index = _list_index(key, len(source)) if isinstance(source, list) else None
+    if index is not None:
         base = target if isinstance(target, list) else [None] * len(source)
-        base[int(key)] = _take(source[int(key)], rest, base[int(key)], leaf)
+        base[index] = _take(source[index], rest, base[index], leaf)
         return base
     return target
+
+
+def _list_index(key: str, length: int) -> int | None:
+    """The position *key* names in a list of *length*, read as the poll reads it; None if it names none.
+
+    ``extract_json_path`` takes ``int(key)``, so ``-1`` is the last item. The trimmed list keeps every
+    position, so the same index still finds the item (review #1629).
+    """
+    try:
+        index = int(key)
+    except ValueError:
+        return None
+    return index % length if -length <= index < length else None
 
 
 def _keep(source: Any, path: str, target: Any, leaf: Callable[[Any], Any] = copy.deepcopy) -> Any:

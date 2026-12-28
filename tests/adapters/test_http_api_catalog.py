@@ -141,6 +141,17 @@ def test_the_digest_ignores_formatting_and_key_order():
     assert profile_digest(PROFILE) != profile_digest({**PROFILE, "version": "1.1"})
 
 
+def test_the_digest_reads_whole_numbers_as_a_browser_does():
+    """Review #1629: a browser writes ``1.0`` back as ``1``; the unchanged catalog profile must still match."""
+    written = {**PROFILE, "instance_fields": {"scale": {"type": "number", "default": 1.0}}, "limits": [2.0, [0.0]]}
+    read_back = {**PROFILE, "instance_fields": {"scale": {"type": "number", "default": 1}}, "limits": [2, [0]]}
+    assert profile_digest(written) == profile_digest(read_back)
+    # A fraction, a string and true stay what they are.
+    assert profile_digest({**PROFILE, "x": 1.5}) != profile_digest({**PROFILE, "x": 1})
+    assert profile_digest({**PROFILE, "x": "1"}) != profile_digest({**PROFILE, "x": 1})
+    assert profile_digest({**PROFILE, "x": True}) != profile_digest({**PROFILE, "x": 1})
+
+
 # ── listing ──────────────────────────────────────────────────────────────
 
 
