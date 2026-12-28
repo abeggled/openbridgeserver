@@ -2792,7 +2792,7 @@ class TestEtsImport:
                 if "FROM knx_space_device_links" in query:
                     return [_row(space_id="room", device_id="dev-1")]
                 if "FROM datapoints dp" in query:
-                    return [_row(id="dp-1")]
+                    return [_row(id="dp-1", address="1/2/3", adapter_instance_id="knx")]
                 return []
 
             async def execute_and_commit(self, query, params=()):
@@ -2951,7 +2951,7 @@ class TestEtsImport:
                 if "FROM knx_function_ga_links" in query:
                     return [_row(ga_address="1/2/3")]
                 if "FROM datapoints dp" in query:
-                    return [_row(id="dp-1")]
+                    return [_row(id="dp-1", address="1/2/3", adapter_instance_id="knx")]
                 return []
 
             async def execute_and_commit(self, query, params=()):

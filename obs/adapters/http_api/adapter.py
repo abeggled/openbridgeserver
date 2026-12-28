@@ -412,9 +412,9 @@ class HttpApiAdapter(AdapterBase):
         assert self._cfg is not None
         return Context(self._cfg.resolved_values, params, today=self._today(now), **value)
 
-    def _render(self, capability: Capability, params: dict[str, Any], **value: Any) -> RenderedRequest:
+    def _render(self, capability: Capability, params: dict[str, Any], now: float | None = None, **value: Any) -> RenderedRequest:
         assert self._cfg is not None
-        return render_request(self._cfg.base_url, self._cfg.parsed_profile, capability, self._context(params, **value))
+        return render_request(self._cfg.base_url, self._cfg.parsed_profile, capability, self._context(params, now, **value))
 
     async def _send(self, rendered: RenderedRequest, *, repeatable: bool) -> bytes:
         """Send *rendered* to the pinned target and return the body of a 2xx answer.
@@ -538,7 +538,10 @@ class HttpApiAdapter(AdapterBase):
                 await self._deliver(group, max(_now(), wake))
                 continue
             # The templates rendered once already; only ${date.*} can move, and that never fails.
-            rendered = self._render(group.capability, group.params)
+            # Rendered for the time the fetch was due: a sleep that ends a moment before midnight must
+            # not ask for the day that just ended again (review #1619).
+            due = max(_now(), wake)
+            rendered = self._render(group.capability, group.params, due)
             fingerprint = rendered.fingerprint()
             try:
                 body = await self._fetch(rendered, fingerprint)
@@ -562,7 +565,8 @@ class HttpApiAdapter(AdapterBase):
             group.fetch_error = None
             group.body = body
             await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
-            await self._deliver(group)
+            # A value path with ${date.*} reads the answer for the same day the request asked for.
+            await self._deliver(group, max(_now(), due))
             next_fetch = _now() + interval
 
     def _next_reevaluation(self, group: PollGroup, now: float) -> float | None:

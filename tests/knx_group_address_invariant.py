@@ -18,6 +18,7 @@ fields:
   (#1474; ``knx_bus_stats.top_repeat_pairs`` holds destinations built with
   ``normalize_ga`` too, but as JSON it is covered by its unit tests) —
   :func:`non_internal_group_addresses`;
+- ``knx_imported_dpts.address`` (#1313) — :func:`non_internal_group_addresses`;
 - ``adapter_bindings.config`` → ``group_address``/``state_group_address`` of KNX
   bindings — :func:`non_internal_group_addresses`;
 - ringbuffer entries: the binding snapshot in ``metadata`` and the
@@ -45,6 +46,7 @@ KNX_GA_COLUMNS = (
     ("knx_ga_monitoring", "group_address"),
     ("knx_ga_check_state", "group_address"),
     ("knx_diagnostic_events", "group_address"),
+    ("knx_imported_dpts", "address"),
 )
 BINDING_GA_KEYS = ("group_address", "state_group_address")
 
