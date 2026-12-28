@@ -196,10 +196,30 @@ def test_an_update_offers_new_objects_and_knows_existing_and_deleted_ones():
 
 
 def test_a_binding_with_the_same_capability_and_parameters_is_the_object():
-    bound = [{"capability": "power", "params": {}}, {"capability": "switch", "params": {"relay": 9}}, {"capability": "power", "params": "bad"}]
+    bound = [
+        ("SOURCE", {"capability": "power", "params": {}}),
+        ("DEST", {"capability": "switch", "params": {"relay": 9}}),
+        ("SOURCE", {"capability": "power", "params": "bad"}),
+    ]
     # params {} resolves to the default relay 0: the same as power_0. relay 9 is no option and matches nothing.
     candidates = plan_objects(parse_profile(profile()), [link("switch_0", exists=False)], bound, first_import=False)
     assert statuses(candidates) == {"power_0": ("exists", False), "power_1": ("new", False), "switch_0": ("deleted", False)}
+
+
+def test_a_binding_kept_with_the_old_direction_is_not_the_object():
+    """Review #1620: after poll became command, the kept SOURCE binding blocked the new DEST object."""
+    raw = profile()
+    raw["capabilities"]["power"] = raw["capabilities"]["switch"]
+    bound = [
+        ("SOURCE", {"capability": "power", "params": {"relay": 0}}),  # was a poll, the capability is a command now
+        ("SOURCE", {"capability": "gone", "params": {}}),  # a capability the profile no longer has
+    ]
+    candidates = plan_objects(parse_profile(raw), [], bound, first_import=False)
+    assert statuses(candidates)["power_0"] == ("new", False)
+    assert candidates[0].direction == "DEST"
+    # The same binding in the direction of the new kind is the object again.
+    candidates = plan_objects(parse_profile(raw), [], [("DEST", {"capability": "power", "params": {"relay": 0}})], first_import=False)
+    assert statuses(candidates)["power_0"] == ("exists", False)
 
 
 def test_binding_identity():

@@ -577,6 +577,40 @@ async def test_a_date_in_the_query_is_rendered_per_fetch(mock_bus, clock, api):
     assert [request.url.params["date"] for request in api.requests] == ["2026-12-26", "2026-12-27"]
 
 
+def early_by(clock, monkeypatch, seconds):
+    """The event loop's clock wakes *seconds* before every requested time."""
+
+    async def early_sleep(delay):
+        clock.delays.append(delay)
+        if len(clock.delays) >= clock.limit:
+            raise Stop
+        clock.now += delay - seconds
+
+    monkeypatch.setattr(http_api, "_sleep", early_sleep)
+
+
+async def test_a_fetch_due_at_midnight_asks_for_the_new_day_also_when_the_sleep_ends_early(mock_bus, clock, api, monkeypatch):
+    """Review #1619: woken 4 ms before midnight, the query still named the day that just ended."""
+    api.answers.extend([httpx.Response(200, json={"v": 25}), httpx.Response(200, json={"v": 26})])
+    clock.now, clock.limit = at("2026-12-25T23:00:00+01:00"), 2
+    early_by(clock, monkeypatch, 0.004)
+    adapter, group = await poll(mock_bus, {"value": "v", "interval_s": 3600}, query={"day": "${date.today}"})
+    await run(adapter, group)
+    assert [request.url.params["day"] for request in api.requests] == ["2026-12-25", "2026-12-26"]
+    assert published(mock_bus) == [(25, "good"), (26, "good")]
+
+
+async def test_a_fetch_due_at_midnight_reads_the_new_day_s_value_also_when_the_sleep_ends_early(mock_bus, clock, api, monkeypatch):
+    """The value path of the same fetch reads the day the request was due for, not the one that ended."""
+    api.answers.append(httpx.Response(200, json={"day": {"2026-12-25": 25, "2026-12-26": 26}}))
+    clock.now, clock.limit = at("2026-12-25T23:00:00+01:00"), 2
+    early_by(clock, monkeypatch, 0.004)
+    adapter, group = await poll(mock_bus, {"value": "day.${date.today}", "interval_s": 3600})
+    await run(adapter, group)
+    assert len(api.requests) == 2
+    assert published(mock_bus) == [(25, "good"), (26, "good")]
+
+
 async def test_a_cached_answer_of_yesterday_s_query_is_fetched_anew(mock_bus, clock, api):
     api.answers.append(httpx.Response(200, json={"v": 2}))
     clock.now = at("2026-12-25T23:30:00+01:00")

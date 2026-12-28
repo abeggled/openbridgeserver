@@ -2081,7 +2081,7 @@ async def _http_api_objects_plan(db: Database, instance_id: str, config: dict[st
     except (ProfileError, ValidationError) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Die Instanz hat kein gültiges Profil: {exc}") from None
     links = await _http_api_links(db, instance_id)
-    bound = [binding_config for *_rest, binding_config in await _http_api_bindings(db, instance_id)]
+    bound = [(direction, binding_config) for *_rest, direction, binding_config in await _http_api_bindings(db, instance_id)]
     return http_api_sharing.plan_objects(profile, links, bound, first_import=not links)
 
 

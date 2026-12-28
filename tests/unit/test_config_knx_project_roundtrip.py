@@ -164,3 +164,74 @@ async def test_import_still_skips_a_knx_binding_with_an_invalid_command_address(
     result = await _import(db, bindings=[binding])
     assert result.bindings_created == 0
     assert len(result.errors) == 1 and "'-'" in result.errors[0]
+
+
+async def _imported_dpts(db):
+    return [(int(r["binding_id"][-1]), r["address"], r["dpt"]) for r in await db.fetchall("SELECT * FROM knx_imported_dpts ORDER BY binding_id")]
+
+
+def _knx_binding(number: int, address: str, dpt: str) -> dict:
+    return {
+        "id": f"66666666-6666-6666-6666-{number:012d}",
+        "datapoint_id": "55555555-5555-5555-5555-555555555555",
+        "adapter_type": "KNX",
+        "adapter_instance_id": "knx-1",
+        "direction": "DEST",
+        "config": {"group_address": address, "dpt_id": dpt},
+        "enabled": True,
+    }
+
+
+async def test_restore_brings_back_the_dpts_of_the_last_project_import(db):
+    """#1313: with the state of a later import, the next one would take a DPT set by hand for outdated.
+
+    Only the bindings in the document count: the others keep what the next import compares
+    with, also on the same address.
+    """
+    await db.execute_and_commit(
+        "INSERT INTO adapter_instances (id, adapter_type, name, config, created_at, updated_at) VALUES ('knx-1', 'KNX', 'knx-1', '{}', 'x', 'x')"
+    )
+    await db.execute_and_commit(
+        """INSERT INTO datapoints (id, name, data_type, mqtt_topic, created_at, updated_at)
+           VALUES ('55555555-5555-5555-5555-555555555555', 'DP', 'FLOAT', 't', 'x', 'x')"""
+    )
+    bindings = [_knx_binding(1, "1/0/1", "DPT5.001"), _knx_binding(2, "1/0/2", "DPT5.001"), _knx_binding(3, "1/0/2", "DPT5.010")]
+    assert (await _import(db, bindings=bindings)).errors == []
+    ids = [b["id"] for b in bindings]
+    await db.execute_and_commit("INSERT INTO knx_imported_dpts VALUES (?, '1/0/1', 'DPT5.001')", (ids[0],))
+    export = await _export(db)
+    assert [e.model_dump() for e in export.knx_imported_binding_dpts] == [{"binding_id": ids[0], "address": "1/0/1", "dpt": "DPT5.001"}]
+
+    async def later_import():
+        for b in bindings:
+            await db.execute_and_commit("INSERT OR REPLACE INTO knx_imported_dpts VALUES (?, ?, 'DPT9.001')", (b["id"], b["config"]["group_address"]))
+
+    # The document's DPT replaces the later one of its bindings; without one it is unknown
+    await later_import()
+    result = await _import(
+        db,
+        bindings=bindings[:2],
+        knx_imported_binding_dpts=[
+            {"binding_id": ids[0], "address": "2049", "dpt": "DPT5.001"},
+            {"binding_id": ids[1], "address": "1/2/x", "dpt": "DPT5.001"},
+            {"binding_id": ids[2], "address": "1/0/2", "dpt": "DPT5.001"},  # not among the bindings of the document
+        ],
+    )
+    assert len(result.errors) == 1 and "1/2/x" in result.errors[0]
+    assert await _imported_dpts(db) == [(1, "1/0/1", "DPT5.001"), (3, "1/0/2", "DPT9.001")]
+
+    # An older export has none: unknown for its bindings, whether it changes them or not
+    for restored in (bindings[1], _knx_binding(2, "1/0/2", "DPT9.001")):
+        await later_import()
+        assert (await _import(db, bindings=[restored])).errors == []
+        assert await _imported_dpts(db) == [(1, "1/0/1", "DPT9.001"), (3, "1/0/2", "DPT9.001")]
+
+
+async def test_bindings_of_other_adapters_have_no_imported_dpt(db):
+    await db.execute_and_commit(
+        """INSERT INTO datapoints (id, name, data_type, mqtt_topic, created_at, updated_at)
+           VALUES ('55555555-5555-5555-5555-555555555555', 'DP', 'FLOAT', 't', 'x', 'x')"""
+    )
+    binding = {**_knx_binding(1, "1/0/1", "DPT5.001"), "adapter_type": "MQTT", "adapter_instance_id": None, "config": {"topic": "a"}}
+    result = await _import(db, bindings=[binding])
+    assert (result.errors, result.bindings_created) == ([], 1)

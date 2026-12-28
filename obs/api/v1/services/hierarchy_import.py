@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid as uuid_mod
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
@@ -71,6 +72,37 @@ async def _replace_existing_ets_trees(db: Database, mode: str) -> int:
 
 async def replace_existing_ets_trees(db: Database, mode: str) -> int:
     return await _replace_existing_ets_trees(db, mode)
+
+
+async def _datapoints_for_group_addresses(db: Database, group_addresses: Iterable[str]) -> list[str]:
+    """DataPoints whose KNX bindings serve the given group addresses.
+
+    A state GA counts only where the adapter instance has no DataPoint with the address as its
+    own ``group_address``: the import creates none for it (#1313), so the DataPoint using it
+    stands in. If several of the instance share the state GA (a central status), none is
+    linked, as in the group address modes.
+    """
+    addresses = list(group_addresses)
+    placeholders = ",".join("?" * len(addresses))
+    datapoint_ids: dict[str, None] = {}
+    owned: set[tuple[str, str | None]] = set()
+    for key in ("group_address", "state_group_address"):
+        rows = await db.fetchall(
+            f"""SELECT DISTINCT dp.id, ab.adapter_instance_id, JSON_EXTRACT(ab.config, '$.{key}') AS address
+                FROM datapoints dp
+                JOIN adapter_bindings ab ON ab.datapoint_id = dp.id
+                WHERE UPPER(ab.adapter_type) = 'KNX'
+                  AND JSON_EXTRACT(ab.config, '$.{key}') IN ({placeholders})""",
+            addresses,
+        )
+        users: dict[tuple[str, str | None], list[str]] = {}
+        for row in rows:
+            users.setdefault((row["address"], row["adapter_instance_id"]), []).append(row["id"])
+        for place, ids in users.items():
+            if key == "group_address" or (place not in owned and len(ids) == 1):
+                datapoint_ids.update(dict.fromkeys(ids))
+        owned.update(users)
+    return list(datapoint_ids)
 
 
 async def create_ets_hierarchy(db: Database, request: EtsImportRequest) -> ImportResult:
@@ -247,18 +279,9 @@ async def create_ets_hierarchy(db: Database, request: EtsImportRequest) -> Impor
                 node_id = loc_to_node.get(space_id)
                 if not node_id or not gas:
                     continue
-                placeholders = ",".join("?" * len(gas))
-                dp_rows = await db.fetchall(
-                    f"""SELECT DISTINCT dp.id
-                        FROM datapoints dp
-                        JOIN adapter_bindings ab ON ab.datapoint_id = dp.id
-                        WHERE UPPER(ab.adapter_type) = 'KNX'
-                          AND JSON_EXTRACT(ab.config, '$.group_address') IN ({placeholders})""",
-                    list(gas),
-                )
-                for dp in dp_rows:
+                for dp_id in await _datapoints_for_group_addresses(db, gas):
                     links_created += 1
-                    inserts.append(("__link__", node_id, dp["id"]))
+                    inserts.append(("__link__", node_id, dp_id))
 
         device_rows = await db.fetchall("SELECT space_id, device_id FROM knx_space_device_links")
         for row in device_rows:
@@ -328,18 +351,9 @@ async def create_ets_hierarchy(db: Database, request: EtsImportRequest) -> Impor
                 if not gas:
                     continue
 
-                placeholders = ",".join("?" * len(gas))
-                dp_rows = await db.fetchall(
-                    f"""SELECT DISTINCT dp.id
-                        FROM datapoints dp
-                        JOIN adapter_bindings ab ON ab.datapoint_id = dp.id
-                        WHERE UPPER(ab.adapter_type) = 'KNX'
-                          AND JSON_EXTRACT(ab.config, '$.group_address') IN ({placeholders})""",
-                    gas,
-                )
-                for dp in dp_rows:
+                for dp_id in await _datapoints_for_group_addresses(db, gas):
                     links_created += 1
-                    inserts.append(("__link__", fn_nid, dp["id"]))
+                    inserts.append(("__link__", fn_nid, dp_id))
 
     node_inserts = [t for t in inserts if t[0] != "__link__"]
     link_sentinels = [t for t in inserts if t[0] == "__link__"]
