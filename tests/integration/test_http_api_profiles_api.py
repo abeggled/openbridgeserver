@@ -384,6 +384,50 @@ async def test_an_update_that_refuses_a_binding_s_parameters_needs_a_confirmatio
     assert applied.status_code == 200, applied.text
 
 
+def _poll_turned_command() -> dict:
+    """An update in which ``power`` becomes a command and offers an object to set it."""
+    update = _profile(version="2.0")
+    update["capabilities"]["power"] = update["capabilities"]["switch"]
+    update["objects"] = {"set_power": {"name": "Set power", "capability": "power", "params": {"relay": 0}}}
+    return update
+
+
+async def test_a_source_binding_kept_after_a_direction_change_does_not_block_the_new_object(client, auth_headers):
+    """Review #1620: the kept SOURCE binding of the old poll counted as the new DEST object."""
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    route = f"{BASE}/{instance_id}/http-api"
+    update = _poll_turned_command()
+
+    preview = (await client.post(f"{route}/profile-preview", json={"profile": update}, headers=auth_headers)).json()
+    assert [item["capability"] for item in preview["affected_bindings"]] == ["power"]
+    assert _status(preview["objects"]) == {"set_power": "new"}
+    applied = await client.post(
+        f"{route}/profile", json={"profile": update, "confirm_removed_capabilities": True, "objects": ["set_power"]}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["created"] == 1
+    assert sorted(binding["direction"] for binding in await _bindings(client, auth_headers, instance_id)) == ["DEST", "SOURCE"]
+
+
+async def test_after_a_direction_change_the_objects_route_offers_and_creates_the_new_object(client, auth_headers):
+    """The same check where the objects of the stored profile are listed and created later."""
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    route = f"{BASE}/{instance_id}/http-api"
+    applied = await client.post(
+        f"{route}/profile", json={"profile": _poll_turned_command(), "confirm_removed_capabilities": True}, headers=auth_headers
+    )
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["created"] == 0  # an update creates nothing unchosen
+
+    plan = (await client.post(f"{route}/objects-preview", json={}, headers=auth_headers)).json()
+    assert _status(plan["objects"]) == {"set_power": "new"}
+    created = await _create_objects(client, auth_headers, instance_id, objects=["set_power"])
+    assert created["created"] == 1
+    assert _status(created["objects"]) == {"set_power": "exists"}
+
+
 async def test_an_enabled_instance_restarts_with_the_new_profile(client, auth_headers):
     instance_id = await _instance(client, auth_headers)
     assert (await client.patch(f"{BASE}/{instance_id}", json={"enabled": True}, headers=auth_headers)).status_code == 200

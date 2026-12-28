@@ -4,8 +4,9 @@
  * One flow through the real Admin GUI:
  *  1. on instance A, "Profil & Objekte" proposes the profile's objects; create them
  *  2. export the profile: the download is the profile and nothing of the instance
- *  3. on instance B, import the downloaded file: the preview lists the capabilities and
- *     objects, taking it over creates the same objects there
+ *  3. on instance B, which has a profile already, import the downloaded file: the preview lists
+ *     the capabilities and offers the objects unchosen (an update); choosing both and taking the
+ *     profile over creates the same objects there
  *
  * Both instances stay disabled, so no request leaves OBS.
  */
@@ -95,7 +96,13 @@ test('HTTP-API: Objekte anlegen, Profil exportieren und auf einer zweiten Instan
       await expect(preview).toContainText('E2E Shelly')
       await expect(page.locator('[data-testid="http-api-capability-power"]')).toContainText('Neu')
       await expect(page.locator('[data-testid="http-api-capability-x"]')).toContainText('Entfällt')
-      await expect(page.locator('[data-testid="http-api-preview-object-power_1"] input')).toBeChecked()
+      // Instance B has a profile already: the import is an update, which offers new objects
+      // without choosing them (review #1620). Choose both, so the same objects come about.
+      for (const objectId of ['power_1', 'switch_1']) {
+        const choice = page.locator(`[data-testid="http-api-preview-object-${objectId}"] input`)
+        await expect(choice).not.toBeChecked()
+        await choice.check()
+      }
       await page.click('[data-testid="http-api-apply"]')
       await expect(page.locator('[data-testid="http-api-apply-result"]')).toContainText('2 Objekte angelegt.')
       await expect(preview).toHaveCount(0)

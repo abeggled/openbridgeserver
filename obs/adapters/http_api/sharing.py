@@ -121,18 +121,32 @@ def binding_identity(profile: HttpApiProfile, config: dict[str, Any]) -> str | N
     return json.dumps([config.get("capability"), params], sort_keys=True, separators=(",", ":"))
 
 
-def plan_objects(profile: HttpApiProfile, links: list[ObjectLink], bound: list[dict[str, Any]], *, first_import: bool) -> list[ObjectCandidate]:
+def _matches_direction(profile: HttpApiProfile, direction: str, config: dict[str, Any]) -> bool:
+    """Whether a binding's direction is the one its capability has in *profile*."""
+    capability = profile.capabilities.get(str(config.get("capability")))
+    return capability is not None and direction == direction_of(capability)
+
+
+def plan_objects(
+    profile: HttpApiProfile, links: list[ObjectLink], bound: list[tuple[str, dict[str, Any]]], *, first_import: bool
+) -> list[ObjectCandidate]:
     """Every object of *profile* with what an import would do to it.
 
-    *bound* holds the configs of the instance's bindings. A binding with the
-    object's capability and parameters counts as the object, also without a
-    link (e.g. after a configuration import, which does not carry the links).
+    *bound* holds direction and config of the instance's bindings. A binding with
+    the object's capability, parameters and direction counts as the object, also
+    without a link (e.g. after a configuration import, which does not carry the
+    links). A binding kept with the old direction after a capability changed its
+    kind does not: it cannot read or write what the object would (review #1620).
     A new object is proposed on the first import (variant a of the RFC) and
     only offered on an update. A deleted object is never proposed: only
     ``restore_missing`` brings it back.
     """
     by_id = {link.object_id: link for link in links}
-    identities = {identity for config in bound if (identity := binding_identity(profile, config)) is not None}
+    identities = {
+        identity
+        for direction, config in bound
+        if _matches_direction(profile, direction, config) and (identity := binding_identity(profile, config)) is not None
+    }
     result = []
     for object_id, obj in profile.objects.items():
         capability = profile.capabilities[obj.capability]
@@ -319,7 +333,7 @@ def preview_profile(
         capabilities=capabilities,
         # Only an instance without a profile gets the objects preselected: an update keeps them opt-in,
         # also when no object was ever created from the current profile (review #1620).
-        objects=plan_objects(new, links, [config for *_rest, config in bindings], first_import=current is None),
+        objects=plan_objects(new, links, [(direction, config) for *_rest, direction, config in bindings], first_import=current is None),
         affected_bindings=affected,
         missing_values=missing,
         dropped_values=sorted(set(values) - set(new.instance_fields)),
