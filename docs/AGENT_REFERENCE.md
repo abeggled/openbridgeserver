@@ -529,6 +529,22 @@ Two workflows run on every tag push (`push: tags: '*'`):
 
 `lxc-template.yml` never creates a release — it only uploads assets to the release that `release.yml` already created. The LXC build takes several minutes, so no race condition exists.
 
+### Update channels
+
+The repository `open-bridge-project/openbridgeserver-ops` holds one manifest per update channel under
+`channels/<channel>.json`, one channel per kind of build (#1639):
+
+| Channel | Holds | Written by |
+|---|---|---|
+| `canary` | latest nightly, version `nightly-YYYYMMDD` | `nightly-docker.yml` (docker block), `nightly-lxc.yml` (lxc block) |
+| `staging` | latest RC, `YYYY.M.P-RC<n>` | `release.yml` (docker), `lxc-template.yml` (lxc) on an RC tag |
+| `stable` | latest release, `YYYY.M.P` | the same two workflows on a release tag — the tag is the approval |
+
+- All four workflows go through `.github/actions/update-ops-manifest`, which runs `tools/ops_manifest_patch.py` and pushes with the deploy key `OPS_REPO_DEPLOY_KEY` (without the secret the step is skipped).
+- `ops_manifest_patch.py` refuses a build of another kind (no RC or nightly in `stable`, no nightly in `staging`) and stamps the version into every block it writes. A version older than the channel's (a patch of an older line) leaves the file alone with a `::warning::`, so the release itself stays green.
+- `scripts/obs-update --channel=<name>` reads only the lxc block and refuses a manifest whose top-level `version` differs from the lxc block's — the window between the docker and the lxc write, or a failed second write.
+- Rollback: `rollback.yml` ("Roll back channel") in the ops repo, for every channel. Without a `ref` it takes the newest earlier complete build with another version and checks the same kind rules. There is no promotion between channels any more.
+
 ### Versioning
 
 - The version is derived from the **topmost `## ` headline in `RELEASENOTES.md`**, with the RC suffix (e.g. `-RC1`) appended from the git tag when applicable.
@@ -557,7 +573,7 @@ RCs never receive the `latest` tag.
 - App installs to `/opt/obs/`, Python venv at `/opt/obs/venv/`, data volume at `/data/`
 - Installed version tracked in `/opt/obs/version` (written by `obs-update` after each install)
 - `/opt/obs/install-kind` holds `lxc` (the Docker image sets `OBS_INSTALL_KIND=docker` instead); `obs/core/platform_info.py` reads it. The template build writes it, the app bundle must not contain it, so `obs-update` never touches it
-- `obs-update` script at `/usr/local/bin/obs-update` presents an interactive version picker (all RCs + up to two stable releases, sorted semantically). It self-updates on every install by copying the `obs-update` from the extracted bundle.
+- `obs-update` script at `/usr/local/bin/obs-update` presents an interactive version picker (all RCs + up to two stable releases, sorted semantically; `--nightly` adds the nightlies). `--channel=<canary|staging|stable>` installs a channel's build without asking (see "Update channels"), `--help` lists the options. It self-updates on every install by copying the `obs-update` from the extracted bundle.
 
 #### Mosquitto in the LXC template
 
