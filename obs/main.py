@@ -402,6 +402,11 @@ def create_app() -> FastAPI:
 
     app.include_router(router, prefix="/api/v1")
 
+    if settings.trmnl.base_url is not None:
+        from obs.api.trmnl import create_router as create_trmnl_router
+
+        app.include_router(create_trmnl_router(settings.trmnl, settings.security.jwt_secret))
+
     @app.middleware("http")
     async def _setup_gate(request: Request, call_next):
         """Reduce the whole HTTP surface to the setup page while no owner exists.
