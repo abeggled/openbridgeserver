@@ -31,18 +31,48 @@ if [[ "$CURRENT" == "$MIGRATION_PATCH_TAG" && -s "$INSTALL_DIR/obs/version" ]]; 
     echo "$CURRENT" > "$INSTALL_DIR/version"
 fi
 
+usage() {
+    cat <<'USAGE'
+Usage: obs-update [--nightly | -n] [--channel=<canary|staging|stable>]
+
+Without options, obs-update lists the releases and RCs and asks which one to install.
+  -n, --nightly        also list the nightly builds of the last days
+  --channel=<name>     install the build a channel points to, without asking:
+                         stable   the latest release
+                         staging  the latest release candidate (RC)
+                         canary   the latest nightly build
+                       --nightly has no effect together with --channel.
+  -h, --help           show this help
+USAGE
+}
+
 SHOW_NIGHTLIES=false
 CHANNEL=""
 for arg in "$@"; do
     case "$arg" in
         --nightly|-n) SHOW_NIGHTLIES=true ;;
         --channel=*) CHANNEL="${arg#--channel=}" ;;
+        --help|-h) usage; exit 0 ;;
+        *) echo "Error: unknown option '$arg'" >&2; usage >&2; exit 1 ;;
     esac
 done
 
 if [[ -n "$CHANNEL" ]]; then
+    case "$CHANNEL" in
+        canary|staging|stable) ;;
+        *) echo "Error: unknown channel '$CHANNEL', expected canary, staging or stable." >&2; exit 1 ;;
+    esac
+    if [[ "$SHOW_NIGHTLIES" == true ]]; then
+        echo "Note: --nightly has no effect together with --channel."
+    fi
     echo "Fetching channel manifest ($CHANNEL)..."
-    MANIFEST=$(curl -sfL "https://raw.githubusercontent.com/${OPS_REPO}/main/channels/${CHANNEL}.json")
+    if ! MANIFEST=$(curl -sfL "https://raw.githubusercontent.com/${OPS_REPO}/main/channels/${CHANNEL}.json"); then
+        echo "Error: could not fetch the manifest of channel '$CHANNEL'." >&2
+        exit 1
+    fi
+    # Lines: lxc version, bundle URL, SHA-256, the manifest's own version. The lxc
+    # block carries the version it was built as (#1639); a manifest whose
+    # version differs is being updated or half written and is not installed.
     CHANNEL_INFO=$(echo "$MANIFEST" | python3 -c "
 import sys, json
 data = json.load(sys.stdin)
@@ -50,12 +80,18 @@ lxc = data.get('lxc') or {}
 print(lxc.get('version') or '')
 print(lxc.get('asset_url') or '')
 print(lxc.get('sha256') or '')
+print(data.get('version') or '')
 ")
     TARGET=$(echo "$CHANNEL_INFO" | sed -n '1p')
     CHANNEL_BUNDLE_URL=$(echo "$CHANNEL_INFO" | sed -n '2p')
     CHANNEL_SHA256=$(echo "$CHANNEL_INFO" | sed -n '3p')
+    CHANNEL_VERSION=$(echo "$CHANNEL_INFO" | sed -n '4p')
     if [[ -z "$TARGET" ]]; then
         echo "Error: channel '$CHANNEL' has no published version yet." >&2
+        exit 1
+    fi
+    if [[ "$TARGET" != "$CHANNEL_VERSION" ]]; then
+        echo "Error: channel '$CHANNEL' is being updated (manifest names ${CHANNEL_VERSION:-no version}, the LXC bundle is $TARGET). Try again later." >&2
         exit 1
     fi
 else
