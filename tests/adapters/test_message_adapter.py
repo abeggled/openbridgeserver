@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
+from collections import deque
 from datetime import UTC, datetime
+from functools import partial
 from typing import ClassVar, Self
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
+from obs import log_buffer
 from obs.adapters.message.adapter import (
     MessageAdapter,
     MessageAdapterConfig,
@@ -1474,6 +1479,68 @@ async def test_pushover_provider_rejects_priority_two_before_posting(monkeypatch
     assert result.ok is False
     assert result.detail == "invalid Pushover options: Pushover emergency priority (2) requires retry and expire"
     assert _FakeAsyncClient.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "diagnostic"),
+    [
+        ("success", "200 OK"),
+        ("http_error", "403 Forbidden"),
+        ("echoed_reason", "403 Rejected"),
+        ("connect_error", "ConnectError"),
+        ("url_in_error", "ConnectError"),
+        ("api_error", "Rejected"),
+    ],
+)
+async def test_telegram_request_logs(bus, monkeypatch, caplog, case, diagnostic):
+    token = "123456:synthetic_test-token"
+    telegram = {"enabled": True, "bot_token": token, "targets": {"demo": {"chat_id": "demo"}}}
+    adapter = MessageAdapter(event_bus=bus, config={"providers": {"telegram": telegram}})
+    cfg = MessageBindingConfig(providers=[{"provider": "telegram", "target": "demo"}])
+    binding = make_binding(cfg.model_dump())
+    event = DataValueEvent(datapoint_id=binding.datapoint_id, value=True, quality="good", source_adapter="test")
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if case == "connect_error":
+            raise httpx.ConnectError("connection refused")
+        if case == "url_in_error":
+            raise httpx.ConnectError(f"cannot connect to {request.url}")
+        if case == "echoed_reason":
+            return httpx.Response(403, extensions={"reason_phrase": f"Rejected {token}".encode()})
+        if case == "api_error":
+            return httpx.Response(200, json={"ok": False, "description": f"Rejected {request.url}"})
+        return httpx.Response(403 if case == "http_error" else 200, json={"ok": True})
+
+    # Keep HTTPX's own request logging and the adapter's exception handling active.
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", partial(client, transport=httpx.MockTransport(respond)))
+    httpx_logger = logging.getLogger("httpx")
+    monkeypatch.setattr(httpx_logger, "filters", httpx_logger.filters.copy())
+    caplog.set_level(logging.INFO)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [*root.handlers, log_buffer.LogBufferHandler()])
+    monkeypatch.setattr(log_buffer, "_buffer", deque())
+    monkeypatch.setattr(log_buffer, "_loop", None)
+
+    (result,) = await adapter._send_to_targets(cfg, binding, event, "Hello")
+    async with client(transport=httpx.MockTransport(lambda _: httpx.Response(204))) as other:
+        await other.get("https://example.org/health")
+
+    assert [str(req.url) for req in requests] == [f"https://api.telegram.org/bot{token}/sendMessage"]
+    assert result.ok is (case == "success")
+    buffered = "\n".join(entry["message"] for entry in log_buffer.get_log_buffer())
+    for output in (caplog.text, buffered):
+        assert token not in output
+        assert "GET https://example.org/health" in output
+        if case not in {"connect_error", "url_in_error"}:
+            assert "POST https://api.telegram.org/bot[redacted]/sendMessage" in output
+    assert diagnostic in caplog.text
+    assert token not in result.detail
+    if case in {"http_error", "echoed_reason"}:
+        assert result.detail == "HTTP 403"
 
 
 @pytest.mark.asyncio
