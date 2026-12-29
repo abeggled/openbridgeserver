@@ -21,6 +21,7 @@ from obs.adapters.http_api.adapter import (
     _retry_after,
     check_binding,
     coerce,
+    error_label,
     secret_value_fields,
 )
 from obs.adapters.http_api.cache import CachedResponse, ResponseCache
@@ -125,6 +126,11 @@ def server(monkeypatch):
 
 def statuses(bus):
     return [call.args[0] for call in bus.publish.call_args_list if isinstance(call.args[0], AdapterStatusEvent)]
+
+
+def errors(adapter):
+    """The adapter's errors by the capability the status names (the keys also carry the parameters)."""
+    return {error_label(key): error for key, error in adapter._errors.items()}
 
 
 def values(bus):
@@ -263,7 +269,7 @@ async def test_a_failure_backs_off_and_shows_in_the_status(mock_bus, server, sle
     assert values(mock_bus) == []  # a failed refetch keeps the last value
     status = statuses(mock_bus)[-1]
     assert (status.severity, status.detail_code) == ("warning", "httpApiCapabilityErrors")
-    assert adapter._errors["price"].code == code
+    assert errors(adapter)["price"].code == code
     assert SECRET not in status.detail and "s3cr3t%2Fkey" not in status.detail
 
 
@@ -302,7 +308,7 @@ async def test_a_rate_limit_waits_for_retry_after_and_at_least_the_interval(mock
     with pytest.raises(Stop):
         await adapter._poll_loop(group_of(adapter))
     assert delays == [7200.0, 900.0, 900.0, 900.0]
-    assert "price" not in adapter._errors
+    assert "price" not in errors(adapter)
     assert statuses(mock_bus)[-1].detail_code == "httpApiReady"
 
 
@@ -340,7 +346,7 @@ async def test_an_unusable_answer_marks_the_value_bad(mock_bus, server, sleeps, 
         await adapter._poll_loop(group)
     event = values(mock_bus)[0]
     assert (event.value, event.quality) == (None, "bad")
-    assert adapter._errors["price"].code == code
+    assert errors(adapter)["price"].code == code
 
 
 async def test_a_text_answer_is_the_value(mock_bus, server, sleeps):
@@ -371,7 +377,7 @@ async def test_a_text_answer_that_is_no_number_marks_the_value_bad_and_polling_g
     with pytest.raises(Stop):
         await adapter._poll_loop(group)
     assert [(event.value, event.quality) for event in values(mock_bus)] == [(None, "bad"), (42, "good")]
-    assert "count" not in adapter._errors
+    assert "count" not in errors(adapter)
 
 
 async def test_each_binding_transforms_the_shared_value(mock_bus, server, sleeps):
@@ -395,7 +401,7 @@ async def test_a_request_that_cannot_be_rendered_stops_its_loop(mock_bus, server
     adapter = await started(mock_bus, cfg)
     await adapter._poll_loop(group_of(adapter, params={"relay": ".."}))
     assert api.requests == []
-    assert adapter._errors["price"].code == "httpApiInvalidRequest"
+    assert errors(adapter)["price"].code == "httpApiInvalidRequest"
 
 
 async def test_a_value_path_that_cannot_be_rendered_sends_nothing_and_marks_the_value_bad(mock_bus, server):
@@ -409,7 +415,7 @@ async def test_a_value_path_that_cannot_be_rendered_sends_nothing_and_marks_the_
     group.bindings.append(make_binding({"capability": "price"}))
     await adapter._poll_loop(group)
     assert api.requests == []
-    assert adapter._errors["price"].code == "httpApiInvalidRequest"
+    assert errors(adapter)["price"].code == "httpApiInvalidRequest"
     assert [(event.value, event.quality) for event in values(mock_bus)] == [(None, "bad")]
 
 
@@ -435,7 +441,7 @@ async def test_an_answer_that_does_not_decode_marks_the_value_bad_and_polling_go
         await adapter._poll_loop(group)
     assert slept == [http_api.BACKOFF_BASE_S]  # the failure went through the backoff
     assert [event.quality for event in values(mock_bus)] == ["good"]
-    assert "price" not in adapter._errors
+    assert "price" not in errors(adapter)
 
 
 async def test_a_blocked_target_is_never_contacted(mock_bus, monkeypatch, sleeps):
@@ -447,8 +453,8 @@ async def test_a_blocked_target_is_never_contacted(mock_bus, monkeypatch, sleeps
     with pytest.raises(Stop):
         await adapter._poll_loop(group_of(adapter))
     assert calls == []
-    assert adapter._errors["price"].code == "httpApiTargetBlocked"
-    assert adapter._errors["price"].params == {"host": "127.0.0.1"}
+    assert errors(adapter)["price"].code == "httpApiTargetBlocked"
+    assert errors(adapter)["price"].params == {"host": "127.0.0.1"}
 
 
 async def test_a_target_that_cannot_be_resolved_is_refused(mock_bus, monkeypatch, sleeps):
@@ -461,7 +467,7 @@ async def test_a_target_that_cannot_be_resolved_is_refused(mock_bus, monkeypatch
     adapter = await started(mock_bus)
     with pytest.raises(Stop):
         await adapter._poll_loop(group_of(adapter))
-    assert adapter._errors["price"].params == {"host": "api.example"}
+    assert errors(adapter)["price"].params == {"host": "api.example"}
 
 
 async def test_the_next_resolved_address_is_tried(mock_bus, monkeypatch, sleeps):
@@ -527,7 +533,7 @@ async def test_a_command_goes_to_the_next_address_only_when_it_cannot_have_arriv
     else:
         await adapter.write(binding, True)
     assert seen == hosts
-    assert (adapter._errors["command:relay"].code if code else adapter._errors) == (code or {})
+    assert (errors(adapter)["command:relay"].code if code else errors(adapter)) == (code or {})
 
 
 async def test_a_get_command_is_not_sent_twice_either(mock_bus, monkeypatch):
@@ -851,7 +857,7 @@ async def test_a_command_sends_the_written_value(mock_bus, server):
     await adapter.write(make_binding({"capability": "relay", "params": {"relay": 2}}, direction="DEST"), True)
     request = api.requests[0]
     assert (request.method, str(request.url), json.loads(request.content)) == ("POST", "https://api.example/relay/2", {"on": True})
-    assert adapter._errors == {}
+    assert errors(adapter) == {}
 
 
 async def test_a_failed_command_shows_in_the_status_and_recovers(mock_bus, server):
@@ -862,9 +868,9 @@ async def test_a_failed_command_shows_in_the_status_and_recovers(mock_bus, serve
     with pytest.raises(FetchError) as failed:
         await adapter.write(binding, False)
     assert failed.value.code == "httpApiHttpError"
-    assert adapter._errors["command:relay"].code == "httpApiHttpError"
+    assert errors(adapter)["command:relay"].code == "httpApiHttpError"
     await adapter.write(binding, False)
-    assert adapter._errors == {}
+    assert errors(adapter) == {}
 
 
 @pytest.mark.parametrize(
@@ -877,7 +883,7 @@ async def test_an_invalid_command_binding_sends_nothing(mock_bus, server, bindin
     with pytest.raises(FetchError):
         await adapter.write(make_binding(binding_config, direction="DEST"), 1)
     assert api.requests == []
-    assert next(iter(adapter._errors.values())).code == "httpApiInvalidRequest"
+    assert next(iter(errors(adapter).values())).code == "httpApiInvalidRequest"
 
 
 async def test_a_command_with_a_non_dict_config_is_reported(mock_bus, server):
@@ -887,7 +893,7 @@ async def test_a_command_with_a_non_dict_config_is_reported(mock_bus, server):
     binding.config = None
     with pytest.raises(FetchError):
         await adapter.write(binding, 1)
-    assert "command:?" in adapter._errors
+    assert "command:?" in errors(adapter)
 
 
 # ── helpers and validation hooks ──────────────────────────────────────────
@@ -1045,3 +1051,122 @@ async def test_cache_failures_are_logged_not_raised(monkeypatch, caplog):
     assert await cache.load("k") is None
     await cache.store("k", CachedResponse("fp", 1.0, b"x"))
     assert "could not be read" in caplog.text and "could not be cached" in caplog.text
+
+
+# ── errors per request, Retry-After across reloads (review #1618) ─────────
+
+
+def channel_config():
+    cfg = config()
+    cfg["profile"]["binding_fields"] = {"channel": {"type": "integer"}, "relay": {"type": "integer", "required": False}}
+    cfg["profile"]["instance_fields"]["room"] = {"required": False, "default": "hall"}
+    cfg["profile"]["capabilities"]["power"] = {
+        "kind": "poll",
+        "interval_s": 60,
+        "value": "power",
+        "request": {"path": "/power", "query": {"channel": "${binding.channel}"}, "headers": {"X-Room": "${instance.room}"}},
+    }
+    return cfg
+
+
+def channel(number):
+    return make_binding({"capability": "power", "params": {"channel": number}})
+
+
+@pytest.fixture
+def parked(monkeypatch):
+    """Every poll sleeps forever; the queue gets each delay it asked for."""
+    delays: asyncio.Queue[float] = asyncio.Queue()
+
+    async def park(delay):
+        delays.put_nowait(delay)
+        await asyncio.Future()
+
+    monkeypatch.setattr(http_api, "_sleep", park)
+    return delays
+
+
+async def test_a_reload_keeps_the_wait_of_retry_after(mock_bus, server, parked):
+    api = server(httpx.Response(429, headers={"Retry-After": "1800"}))
+    adapter = await started(mock_bus, channel_config())
+    try:
+        await adapter.reload_bindings([channel(0)])
+        assert await asyncio.wait_for(parked.get(), 3) == 1800.0
+        # A second binding for the same request restarts the poll: it keeps waiting, and says why.
+        await adapter.reload_bindings([channel(0), channel(0)])
+        assert await asyncio.wait_for(parked.get(), 3) == pytest.approx(1800.0, abs=5)
+        assert [request.url.params["channel"] for request in api.requests] == ["0"]
+        assert statuses(mock_bus)[-1].detail_code == "httpApiCapabilityErrors"
+        assert errors(adapter)["power"].code == "httpApiRateLimited"
+    finally:
+        await adapter.disconnect()
+
+
+async def test_a_reload_after_retry_after_ran_out_asks_again(mock_bus, server, parked, monkeypatch):
+    api = server(httpx.Response(429, headers={"Retry-After": "1800"}), httpx.Response(200, json={"power": 7}))
+    adapter = await started(mock_bus, channel_config())
+    try:
+        await adapter.reload_bindings([channel(0)])
+        assert await asyncio.wait_for(parked.get(), 3) == 1800.0
+        later = http_api._now() + 1801
+        monkeypatch.setattr(http_api, "_now", lambda: later)
+        await adapter.reload_bindings([channel(0)])
+        assert await asyncio.wait_for(parked.get(), 3) == 60.0
+        assert len(api.requests) == 2
+        assert [event.value for event in values(mock_bus)] == [7]
+        assert adapter._holds == {}
+        assert statuses(mock_bus)[-1].detail_code == "httpApiReady"
+    finally:
+        await adapter.disconnect()
+
+
+async def test_an_answering_channel_does_not_clear_the_error_of_another(mock_bus, server, parked):
+    def answer():
+        return httpx.Response(503) if api.requests[-1].url.params["channel"] == "0" else httpx.Response(200, json={"power": 42})
+
+    api = server(answer)
+    adapter = await started(mock_bus, channel_config())
+    try:
+        await adapter.reload_bindings([channel(0), channel(1)])
+        for _ in range(2):
+            await asyncio.wait_for(parked.get(), 3)
+        assert sorted(request.url.params["channel"] for request in api.requests) == ["0", "1"]
+        assert [event.value for event in values(mock_bus)] == [42]
+        status = statuses(mock_bus)[-1]
+        assert status.detail_code == "httpApiCapabilityErrors"
+        # The text names the capability once, however many of its requests fail.
+        assert (status.detail_params["count"], status.detail_params["capabilities"]) == (1, "power")
+        assert len(adapter._errors) == 1
+    finally:
+        await adapter.disconnect()
+
+
+async def test_a_header_value_outside_ascii_is_an_invalid_request(mock_bus, server, parked):
+    api = server(httpx.Response(200, json={"power": 1}))
+    cfg = channel_config()
+    cfg["values"]["room"] = "K\u00fcche"
+    binding = channel(0)
+    adapter = await started(mock_bus, cfg)
+    try:
+        await adapter.reload_bindings([binding])
+        (task,) = adapter._tasks
+        await asyncio.wait_for(task, 3)
+        assert api.requests == []
+        assert errors(adapter)["power"].code == "httpApiInvalidRequest"
+        assert statuses(mock_bus)[-1].detail_code == "httpApiCapabilityErrors"
+        assert [(event.value, event.quality) for event in values(mock_bus)] == [(None, "bad")]
+    finally:
+        await adapter.disconnect()
+
+
+async def test_a_command_that_works_does_not_clear_the_error_of_another_relay(mock_bus, server):
+    def answer():
+        return httpx.Response(500) if api.requests[-1].url.path.endswith("/1") else httpx.Response(204)
+
+    api = server(answer)
+    adapter = await started(mock_bus)
+    with pytest.raises(FetchError):
+        await adapter.write(make_binding({"capability": "relay", "params": {"relay": 1}}, direction="DEST"), True)
+    await adapter.write(make_binding({"capability": "relay", "params": {"relay": 2}}, direction="DEST"), True)
+    assert errors(adapter)["command:relay"].code == "httpApiHttpError"
+    assert statuses(mock_bus)[-1].detail_params == {"count": 1, "capabilities": "command:relay", "error": "HTTP 500"}

@@ -162,6 +162,8 @@ def test_api_key_placement_rules(auth, match):
         ({"path": "/x", "headers": {"Authorization": "Basic abc"}}, "cannot set the header"),
         ({"path": "/x", "headers": {"Bad Header": "1"}}, "Invalid header name"),
         ({"path": "/x", "headers": {"X-Ok": "a\r\nInjected: 1"}}, "control characters"),
+        # httpx sends header values as ASCII; a profile must not get as far as the request (review #1618).
+        ({"path": "/x", "headers": {"X-Room": "K\u00fcche"}}, "outside ASCII"),
         ({"path": "/x", "query": {"a=b": "1"}}, "Invalid query parameter name"),
         ({"method": "GET", "path": "/x", "body": {"a": 1}}, "has no body"),
         ({"method": "POST", "path": "/x", "body": {"a": "x" * 20000}}, "exceeds"),
@@ -288,6 +290,15 @@ def test_a_placeholder_cannot_break_a_header():
     profile["capabilities"]["price"]["request"]["headers"] = {"X-Site": "${instance.site}"}
     with pytest.raises(ProfileError, match="line break"):
         render(profile, "price", {"token": "t", "site": "a\r\nInjected: 1"})
+
+
+def test_a_placeholder_cannot_put_non_ascii_into_a_header():
+    """Review #1618: httpx would fail while building the request, after the status said ready."""
+    profile = base_profile()
+    profile["capabilities"]["price"]["request"]["headers"] = {"X-Site": "${instance.site}"}
+    with pytest.raises(ProfileError, match="outside ASCII"):
+        render(profile, "price", {"token": "t", "site": "K\u00fcche"})
+    assert render(profile, "price", {"token": "t", "site": "Kueche"}).headers["X-Site"] == "Kueche"
 
 
 def test_every_sign_in_kind_lands_where_it_belongs():

@@ -92,6 +92,9 @@ def _render_header(template: str, context: Context) -> str:
     value = render_text(template, context)
     if any(char in value for char in "\r\n\x00"):
         raise ProfileError("A placeholder put a line break into a header")
+    if not value.isascii():
+        # httpx encodes header values as ASCII and would fail while building the request.
+        raise ProfileError("A header value has characters outside ASCII")
     return value
 
 

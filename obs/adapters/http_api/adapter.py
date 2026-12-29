@@ -227,6 +227,17 @@ def _retry_after(header: str | None) -> float | None:
     return min(max(seconds, 0.0), MAX_RETRY_AFTER_S)
 
 
+def group_key(capability_id: str, params: dict[str, Any]) -> str:
+    """``<capability>:<hash of the parameters>``: one key per request a capability sends."""
+    text = json.dumps(params, sort_keys=True, separators=(",", ":"))
+    return f"{capability_id}:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+
+
+def error_label(key: str) -> str:
+    """The capability an error key of ``_errors`` names, as the status shows it."""
+    return key.rsplit(":", 1)[0]
+
+
 @dataclass
 class PollGroup:
     """All bindings on one capability with the same parameters: one request for all of them."""
@@ -239,8 +250,7 @@ class PollGroup:
 
     @property
     def key(self) -> str:
-        params = json.dumps(self.params, sort_keys=True, separators=(",", ":"))
-        return f"{self.capability_id}:{hashlib.sha256(params.encode()).hexdigest()[:16]}"
+        return group_key(self.capability_id, self.params)
 
 
 @register
@@ -261,7 +271,11 @@ class HttpApiAdapter(AdapterBase):
         self._cache = ResponseCache(str(self._instance_id) if self._instance_id else None)
         self._tasks: list[asyncio.Task] = []
         self._groups: dict[str, PollGroup] = {}
+        # One entry per poll group and per command with its parameters (see group_key): a channel that
+        # answers must not clear the error of another channel of the same capability (review #1618).
         self._errors: dict[str, FetchError] = {}
+        # Retry-After of a request, by fingerprint: a reload of the bindings must not send it early.
+        self._holds: dict[str, tuple[float, FetchError]] = {}
         self._binding_issues: list[str] = []
         self._running = False
         # One request at a time per instance; polls with the same request share one answer.
@@ -335,14 +349,15 @@ class HttpApiAdapter(AdapterBase):
         if not self._running:
             return
         if self._errors:
-            names = ", ".join(sorted(self._errors))
+            labels = sorted({error_label(key) for key in self._errors})
+            names = ", ".join(labels)
             first = self._errors[min(self._errors)]
             await self._publish_status(
                 True,
-                f"{len(self._errors)} Fähigkeit(en) mit Fehler: {names} — {first.detail}",
+                f"{len(labels)} Fähigkeit(en) mit Fehler: {names} — {first.detail}",
                 "warning",
                 code="httpApiCapabilityErrors",
-                params={"count": len(self._errors), "capabilities": names, "error": first.detail},
+                params={"count": len(labels), "capabilities": names, "error": first.detail},
             )
         elif self._binding_issues:
             await self._publish_status(
@@ -464,7 +479,7 @@ class HttpApiAdapter(AdapterBase):
                 assert self._cfg is not None
                 render_value_path(group.capability, Context(self._cfg.resolved_values, group.params))
         except ProfileError as exc:
-            await self._set_error(group.capability_id, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
+            await self._set_error(group.key, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
             await self._publish_bindings(group, None, "bad")
             return
         fingerprint = rendered.fingerprint()
@@ -473,6 +488,10 @@ class HttpApiAdapter(AdapterBase):
         if cached is not None and cached.fingerprint == fingerprint:
             await self._deliver(group, cached.body)
             delay = min(max(0.0, interval - (_now() - cached.fetched_at)), interval)
+        hold = self._holds.get(fingerprint)
+        if hold is not None and hold[0] > _now():
+            await self._set_error(group.key, hold[1])
+            delay = max(delay, hold[0] - _now())
         failures = 0
         while True:
             if delay > 0:
@@ -482,14 +501,16 @@ class HttpApiAdapter(AdapterBase):
             except FetchError as exc:
                 failures += 1
                 logger.warning("HTTP_API %s: %s failed: %s", self._instance_name, group.capability_id, exc.detail)
-                await self._set_error(group.capability_id, exc)
+                await self._set_error(group.key, exc)
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
                     delay = max(interval, exc.retry_after or 0.0)
+                    self._holds[fingerprint] = (_now() + delay, exc)
                 else:
                     # Capped before the power: 2 ** 1024 no longer fits a float.
                     delay = min(interval, BACKOFF_BASE_S * 2 ** min(failures - 1, BACKOFF_MAX_EXPONENT))
                 continue
             failures = 0
+            self._holds.pop(fingerprint, None)
             await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
             await self._deliver(group, body)
             delay = interval
@@ -520,11 +541,11 @@ class HttpApiAdapter(AdapterBase):
         try:
             value = self._evaluate(group, body)
         except FetchError as exc:
-            await self._set_error(group.capability_id, exc)
+            await self._set_error(group.key, exc)
             group.value = None
             await self._publish_bindings(group, None, "bad")
             return
-        await self._set_error(group.capability_id, None)
+        await self._set_error(group.key, None)
         group.value = value
         await self._publish_bindings(group, value, "good")
 
@@ -570,11 +591,14 @@ class HttpApiAdapter(AdapterBase):
     async def write(self, binding: Any, value: Any) -> None:
         if self._cfg is None:
             return
-        key = f"command:{binding.config.get('capability', '?') if isinstance(binding.config, dict) else '?'}"
+        raw = binding.config if isinstance(binding.config, dict) else {}
+        # Until the parameters are known, the key carries a placeholder hash; error_label() still names the capability.
+        key = f"command:{raw.get('capability', '?')}:-"
         try:
             config = HttpApiBindingConfig(**binding.config)
             # Only DEST bindings are written; check_binding rejects any other capability than a command.
             capability, params = check_binding(config, "DEST", self._cfg.parsed_profile)
+            key = "command:" + group_key(config.capability, params)
             rendered = self._render(capability, params, value=value)
             await self._send(rendered, repeatable=False)
         except (ValidationError, ProfileError, TypeError) as exc:
