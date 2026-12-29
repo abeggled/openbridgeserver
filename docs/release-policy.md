@@ -74,15 +74,24 @@ Betrifft ein Fehler das aktuelle Release:
 Kein „fix direkt auf main und dann hoffen" — Divergenz zwischen `main` und dem Bugfix-Branch
 führt zu Chaos beim nächsten Forward-Merge.
 
-## 8. Kanäle (Phase 2, #945)
+## 8. Kanäle (Phase 2, #945; neu zugeordnet in #1639)
 
 Docker- und LXC-Artefakte werden zusätzlich zum Tag-Vertrag (§5) über kanalbasierte
-Manifeste im separaten Repo `open-bridge-project/openbridgeserver-ops` ausgeliefert
-(`canary → staging → stable`). `canary` wird nach jedem erfolgreichen Release-Tag-Push
-automatisch befüllt (Docker-Digest aus `release.yml`, LXC-Bundle-Info aus
-`lxc-template.yml`); `staging`/`stable` werden manuell per `workflow_dispatch`
-(„Promote channel") im Ops-Repo promotet. `obs-update --channel=<name>` löst auf LXC-Hosts
-gegen diese Manifeste auf. Details, Schema und Setup: README des Ops-Repos; Rollback-Ablauf:
+Manifeste im separaten Repo `open-bridge-project/openbridgeserver-ops` ausgeliefert. Jeder
+Kanal enthält genau eine Art von Build:
+
+| Kanal | Inhalt | Befüllt durch |
+|---|---|---|
+| `canary` | letzte Nightly (`nightly-YYYYMMDD`) | `nightly-docker.yml`, `nightly-lxc.yml` |
+| `staging` | letzter RC (`YYYY.M.P-RC<N>`) | `release.yml`, `lxc-template.yml` bei einem RC-Tag |
+| `stable` | letztes Release (`YYYY.M.P`) | dieselben Workflows bei einem Release-Tag |
+
+Ein Release-Tag ist zugleich die Freigabe für `stable`; einen zusätzlichen Promote-Schritt
+gibt es nicht. Ein RC oder eine Nightly kommt nie nach `stable`, eine Nightly nie nach
+`staging`, und ein Kanal geht nie auf eine ältere Version zurück. Ein Patch-Release einer
+älteren Linie wird veröffentlicht, lässt `stable` aber auf dem neueren Release.
+`obs-update --channel=<name>` löst auf LXC-Hosts gegen diese Manifeste auf. Details, Schema
+und Setup: README des Ops-Repos; Rollback-Ablauf:
 [release-runbook.md §G](release-runbook.md#g-rollback-kanalzeiger-zurücksetzen).
 
 ## 9. Nicht in Scope (nachrüstbar)
@@ -92,7 +101,6 @@ Folgendes wurde bewusst für ein späteres Release zurückgestellt:
 - CODEOWNERS (sinnvoll wenn das Team wächst)
 - Milestone-CI-Enforcement (blockierender Gate)
 - Merge Queue
-- Automatische Promotion-Zeitfenster / Health-Gates (Kanal-Promotion selbst ist seit
-  Phase 2 vorhanden — siehe §8; automatische Zeitfenster/Health-Checks vor einer
-  Promotion bleiben zurückgestellt)
+- Zeitfenster / Health-Gates, bevor ein Build in einen Kanal kommt (die Kanäle selbst
+  gibt es seit Phase 2, siehe §8; seit #1639 befüllt sie der Build bzw. der Tag direkt)
 - Supply-Chain-Signatur / Attestation

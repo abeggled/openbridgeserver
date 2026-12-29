@@ -610,11 +610,13 @@ jobs:
             echo "sha256=${SHA256}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Update canary channel manifest (lxc)
+      - name: Update channel manifest (lxc)
         if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}
         uses: ./.github/actions/update-ops-manifest
         with:
-          channel: canary
+          # One channel per kind of build (#1639): an RC goes to staging, a
+          # release to stable. Nightlies write canary in nightly-lxc.yml.
+          channel: ${{ contains(github.ref_name, '-RC') && 'staging' || 'stable' }}
           version: ${{ steps.bundle-info.outputs.version }}
           ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}
           patch-json: >-

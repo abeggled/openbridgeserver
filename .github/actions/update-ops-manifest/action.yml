@@ -2,18 +2,20 @@ name: "Update ops manifest"
 description: >
   Checks out open-bridge-project/openbridgeserver-ops and merges a JSON patch into
   channels/<channel>.json via tools/ops_manifest_patch.py, then commits and
-  pushes the result to main. Used by release.yml (docker block) and
-  lxc-template.yml (lxc block) to keep the canary channel manifest current.
+  pushes the result to main. One channel per kind of build (#1639): the nightly
+  workflows write canary, release.yml (docker block) and lxc-template.yml (lxc
+  block) write staging for an RC tag and stable for a release tag. The script
+  refuses a build that does not belong into the channel.
 
 inputs:
   channel:
-    description: "Target channel, e.g. canary"
+    description: "Target channel: canary (nightly), staging (RC) or stable (release)"
     required: true
   patch-json:
     description: 'JSON object to shallow-merge, e.g. {"docker": {"image": "...", "digest": "..."}}'
     required: true
   version:
-    description: "Release version to stamp onto the manifest, e.g. 2026.8.0"
+    description: "Version to stamp onto the manifest and the patched block, e.g. 2026.8.0, 2027.1.0-RC3 or nightly-20261228"
     required: true
   ssh-key:
     description: >

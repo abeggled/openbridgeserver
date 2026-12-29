@@ -23,6 +23,16 @@ def _ops_manifest_action_text() -> str:
     return (root / ".github" / "actions" / "update-ops-manifest" / "action.yml").read_text(encoding="utf-8")
 
 
+def _nightly_docker_text() -> str:
+    root = Path(__file__).resolve().parents[2]
+    return (root / ".github" / "workflows" / "nightly-docker.yml").read_text(encoding="utf-8")
+
+
+def _nightly_lxc_text() -> str:
+    root = Path(__file__).resolve().parents[2]
+    return (root / ".github" / "workflows" / "nightly-lxc.yml").read_text(encoding="utf-8")
+
+
 def _obs_update_text() -> str:
     root = Path(__file__).resolve().parents[2]
     return (root / "scripts" / "obs-update").read_text(encoding="utf-8")
@@ -194,13 +204,18 @@ def test_checksum_injection_is_idempotent(tmp_path):
     assert second_run.count(fake_hash) == 1
 
 
-def test_release_workflow_writes_docker_digest_to_canary_manifest():
+RELEASE_CHANNEL = "channel: ${{ contains(github.ref_name, '-RC') && 'staging' || 'stable' }}"
+
+
+def test_release_workflow_writes_docker_digest_to_the_channel_of_the_tag():
     workflow = _release_workflow_text()
 
     # docker/build-push-action needs an id for steps.build.outputs.digest to exist
     assert "id: build\n        uses: docker/build-push-action@v7" in workflow
     assert "uses: ./.github/actions/update-ops-manifest" in workflow
-    assert "channel: canary" in workflow
+    # #1639: an RC tag writes staging, a release tag stable; canary is the nightlies' channel.
+    assert RELEASE_CHANNEL in workflow
+    assert "channel: canary" not in workflow
     assert "ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}" in workflow
     assert '"digest": "${{ steps.build.outputs.digest }}"' in workflow
     assert '"image": "ghcr.io/${{ github.repository }}"' in workflow
@@ -242,8 +257,11 @@ def test_ops_manifest_action_checks_out_via_deploy_key():
     assert "git push origin HEAD:main" in action
 
 
-def test_lxc_workflow_writes_bundle_info_to_canary_manifest():
+def test_lxc_workflow_writes_bundle_info_to_the_channel_of_the_tag():
     workflow = _workflow_text()
+
+    assert RELEASE_CHANNEL in workflow
+    assert "channel: canary" not in workflow
 
     assert "OPS_REPO: open-bridge-project/openbridgeserver-ops" in workflow
     assert 'BUNDLE_FILE="openbridgeserver-app-bundle_${VERSION}.tar.gz"' in workflow
@@ -314,6 +332,7 @@ def test_channel_info_script_extracts_lxc_fields_from_full_manifest():
         "2026.7.0",
         "https://example.invalid/openbridgeserver-app-bundle_2026.7.0.tar.gz",
         "d" * 64,
+        "2026.7.0",
     ]
 
 
@@ -323,7 +342,110 @@ def test_channel_info_script_yields_empty_lines_when_lxc_not_yet_published():
 
     lines = _run_channel_info_script(obs_update, manifest)
 
-    assert lines == ["", "", ""]
+    assert lines == ["", "", "", ""]
+
+
+# ── update channels, one per kind of build (#1639) ───────────────────────
+
+
+def test_nightly_docker_writes_its_digest_to_canary():
+    workflow = _nightly_docker_text()
+
+    assert "id: build\n        uses: docker/build-push-action@v7" in workflow
+    assert "HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}" in workflow
+    assert "if: ${{ env.HAS_OPS_DEPLOY_KEY == 'true' }}" in workflow
+    assert "channel: canary" in workflow
+    # The day's tag, the same version nightly-lxc.yml publishes the bundle under.
+    assert "version: nightly-${{ steps.nightly.outputs.date }}" in workflow
+    assert '"digest": "${{ steps.build.outputs.digest }}"' in workflow
+    assert "ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}" in workflow
+
+
+def test_nightly_lxc_writes_the_published_bundle_to_canary():
+    workflow = _nightly_lxc_text()
+
+    # The composite action and tools/ops_manifest_patch.py need the checkout.
+    assert "uses: actions/checkout@v7" in workflow
+    assert "channel: canary" in workflow
+    assert 'VERSION="nightly-${NIGHTLY_DATE}"' in workflow
+    assert 'BUNDLE_FILE="openbridgeserver-app-bundle_${VERSION}.tar.gz"' in workflow
+    assert "releases/download/${VERSION}/${BUNDLE_FILE}" in workflow
+    assert "if: ${{ success() && env.HAS_OPS_DEPLOY_KEY == 'true' }}" in workflow
+    # Written after the release exists, so the asset URL resolves.
+    assert workflow.index("name: Publish nightly release") < workflow.index("name: Update canary channel manifest (lxc)")
+
+
+def test_channel_info_script_hands_over_the_manifest_version():
+    manifest = {"version": "nightly-20261228", "lxc": {"version": "nightly-20261227", "asset_url": "u", "sha256": "s"}}
+
+    assert _run_channel_info_script(_obs_update_text(), manifest) == ["nightly-20261227", "u", "s", "nightly-20261228"]
+
+
+def _run_obs_update(tmp_path, *args, manifest=None):
+    """Run obs-update up to the version check against a fake curl; nothing gets installed."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    curl = bindir / "curl"
+    if manifest is None:
+        curl.write_text("#!/bin/sh\nexit 22\n")
+    else:
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+        curl.write_text(f"#!/bin/sh\ncat {tmp_path / 'manifest.json'}\n")
+    curl.chmod(0o755)
+    script = tmp_path / "obs-update"
+    # The version check comes before anything touches /opt/obs: a missing
+    # version file reads as "unknown".
+    script.write_text(_obs_update_text().replace('INSTALL_DIR="/opt/obs"', f'INSTALL_DIR="{tmp_path / "obs"}"'))
+    (tmp_path / "obs").mkdir(exist_ok=True)
+    (tmp_path / "obs" / "version").write_text("nightly-20261228\n")
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, env=env, check=False)
+
+
+def test_updater_help_and_unknown_options(tmp_path):
+    shown = _run_obs_update(tmp_path, "--help")
+    assert shown.returncode == 0
+    assert "--channel=<name>" in shown.stdout and "canary   the latest nightly build" in shown.stdout
+
+    unknown = _run_obs_update(tmp_path, "--chanel=stable")
+    assert unknown.returncode == 1
+    assert "unknown option '--chanel=stable'" in unknown.stderr
+
+
+def test_updater_refuses_an_unknown_channel_and_an_unreachable_manifest(tmp_path):
+    unknown = _run_obs_update(tmp_path, "--channel=beta")
+    assert unknown.returncode == 1 and "unknown channel 'beta'" in unknown.stderr
+
+    unreachable = _run_obs_update(tmp_path, "--channel=stable")
+    assert unreachable.returncode == 1 and "could not fetch the manifest of channel 'stable'" in unreachable.stderr
+
+
+def test_updater_refuses_a_half_written_channel(tmp_path):
+    """#1639: the docker block already names tonight's nightly, the LXC bundle is still last night's."""
+    manifest = {"version": "nightly-20261229", "lxc": {"version": "nightly-20261228", "asset_url": "u", "sha256": "s"}}
+
+    result = _run_obs_update(tmp_path, "--channel=canary", "--nightly", manifest=manifest)
+
+    assert result.returncode == 1
+    assert "Note: --nightly has no effect together with --channel." in result.stdout
+    assert "channel 'canary' is being updated (manifest names nightly-20261229, the LXC bundle is nightly-20261228)" in result.stderr
+
+
+def test_updater_accepts_a_consistent_channel(tmp_path):
+    # The installed version equals the channel's, so it stops before downloading.
+    manifest = {"version": "nightly-20261228", "lxc": {"version": "nightly-20261228", "asset_url": "u", "sha256": "s"}}
+
+    result = _run_obs_update(tmp_path, "--channel=canary", manifest=manifest)
+
+    assert result.returncode == 0, result.stderr
+    assert "nightly-20261228 is already installed." in result.stdout
+
+
+def test_updater_without_a_published_version_in_the_channel(tmp_path):
+    result = _run_obs_update(tmp_path, "--channel=stable", manifest={"version": None, "lxc": None})
+
+    assert result.returncode == 1
+    assert "channel 'stable' has no published version yet" in result.stderr
 
 
 def _run_version_list_script(releases: list[dict], *, show_nightlies: bool) -> list[str]:
