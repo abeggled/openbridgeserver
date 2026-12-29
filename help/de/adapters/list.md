@@ -761,7 +761,8 @@ der Export ab, wenn ein geheimer Wert der Instanz oder die Basis-URL darin steht
 Fähigkeiten, deren Antwort OBS noch nicht gespeichert hat, nennt die Vorschau den Namen; lass
 die Instanz dann einmal abfragen und exportiere erneut. Das gilt auch für eine gespeicherte
 Antwort auf eine frühere Fassung der Anfrage, etwa nachdem du Pfad, Query oder Body im Profil
-geändert hast.
+geändert hast, und für einen Wertpfad, den die Instanz nicht mehr bilden kann, etwa weil das
+optionale Feld darin leer ist.
 
 Nutzt ein Wertpfad ein Instanzfeld wie `${instance.meter}`, steht dessen Wert unter `instance` in
 den Testdaten, damit die Prüfung die Antworten genauso liest wie deine Instanz. Geheime Felder

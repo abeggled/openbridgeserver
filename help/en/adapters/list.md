@@ -721,7 +721,8 @@ as the device's serial number, IP addresses or wireless network name. Like the p
 the export stops when a secret value of the instance or the base URL is in it. For capabilities
 whose answer OBS has not stored yet, the preview names them; let the instance poll once and
 export again. The same goes for a stored answer to an earlier form of the request, e.g. after
-you changed the path, query or body in the profile.
+you changed the path, query or body in the profile, and for a value path the instance can no
+longer build, e.g. because the optional field in it is empty.
 
 If a value path uses an instance field such as `${instance.meter}`, its value goes into the test
 data under `instance`, so the check reads the answers the way your instance does. Secret fields

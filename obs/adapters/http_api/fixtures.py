@@ -222,6 +222,13 @@ def export_fixtures(
             except (ValueError, RecursionError):
                 missing.append(group.capability_id)
                 continue
+        try:
+            body = trim_answer(group.capability, data, context)
+        except ProfileError:
+            # A value path the instance can no longer render, e.g. ${instance.channel} of an optional field
+            # left empty: the poll cannot read this answer either, so it is no test data (review #1629).
+            missing.append(group.capability_id)
+            continue
         path_fields.update(
             ref.partition(".")[2] for text in group.capability.value_paths() if text for ref in placeholders(text) if ref.startswith("instance.")
         )
@@ -229,8 +236,9 @@ def export_fixtures(
             {
                 "capability": group.capability_id,
                 "params": group.params,
-                "fetched_at": datetime.fromtimestamp(entry.fetched_at, tz).isoformat(timespec="seconds"),
-                "body": trim_answer(group.capability, data, context),
+                # With its fraction: a slot can begin within a second, and the check reads the answer for this time.
+                "fetched_at": datetime.fromtimestamp(entry.fetched_at, tz).isoformat(),
+                "body": body,
             }
         )
     answers.sort(key=lambda answer: (answer["capability"], json.dumps(answer["params"], sort_keys=True)))

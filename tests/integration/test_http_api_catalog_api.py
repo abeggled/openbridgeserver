@@ -457,3 +457,61 @@ async def test_the_test_data_keeps_an_item_a_negative_index_reads(client, auth_h
     (tmp_path / "profile.json").write_text(json.dumps(profile))
     (tmp_path / "fixtures.json").write_text(json.dumps(fixtures))
     assert check_cli.main([str(tmp_path / "profile.json"), "--fixtures", str(tmp_path / "fixtures.json")]) == 0
+
+
+async def test_the_export_keeps_the_answer_of_a_poll_due_at_midnight(client, auth_headers, monkeypatch):
+    """Review #1629: woken 4 ms before midnight, the poll asked for the new day but stored the old day's time."""
+    import asyncio
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+
+    from obs.adapters.http_api import adapter as runtime
+    from obs.core.event_bus import DataValueEvent
+    from tests.adapters.conftest import make_binding
+
+    profile = copy.deepcopy(PROFILE)
+    capability = profile["capabilities"]["power"]
+    capability["interval_s"] = 3600
+    capability["request"]["query"] = {"day": "${date.today}"}
+    instance_id = await _instance(client, auth_headers, profile)
+    midnight = datetime.fromisoformat("2026-12-26T00:00:00+00:00").timestamp()
+    clock = {"now": midnight - 3600}
+    days, values = [], []
+    done = asyncio.Event()
+
+    def upstream(request):
+        days.append(request.url.params["day"])
+        return httpx.Response(200, json={"power": int(days[-1][-2:])})
+
+    async def sleep(delay):
+        if len(days) == 2:
+            done.set()
+            await asyncio.Future()
+        clock["now"] += delay - 0.004
+
+    async def publish(event):
+        if isinstance(event, DataValueEvent):
+            values.append(event.value)
+
+    bus = AsyncMock()
+    bus.publish.side_effect = publish
+    transport = httpx.MockTransport(upstream)
+    monkeypatch.setattr(runtime, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(runtime, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
+    monkeypatch.setattr(runtime, "_now", lambda: clock["now"])
+    monkeypatch.setattr(runtime, "_sleep", sleep)
+    monkeypatch.setattr(runtime, "server_timezone", AsyncMock(return_value=UTC))
+    adapter = runtime.HttpApiAdapter(bus, await _config(instance_id), instance_id=instance_id)
+    await adapter.connect()
+    try:
+        await adapter.reload_bindings([make_binding({"capability": "power"})])
+        await asyncio.wait_for(done.wait(), 5)
+    finally:
+        await adapter.disconnect()
+    assert days == ["2026-12-25", "2026-12-26"] and values == [25, 26]
+    assert clock["now"] < midnight
+
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert [answer["body"] for answer in resp.json()["fixtures"]["answers"]] == [{"power": 26}]
+    assert resp.json()["missing"] == []

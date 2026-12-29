@@ -439,3 +439,37 @@ def test_the_command_line_names_missing_or_unreadable_files(files, tmp_path, cap
     assert check_cli.main([path, "--fixtures", str(tmp_path / "none.json")]) == 1
     assert check_cli.main([path, "--fixtures", files("f.json", "{")]) == 1
     assert capsys.readouterr().out.count("FAIL ") == 3
+
+
+# ── review #1629, round 4 ────────────────────────────────────────────────
+
+
+def test_a_value_path_the_instance_no_longer_renders_counts_as_missing():
+    """The optional field behind ${instance.channel} was emptied: the export goes on without that answer."""
+    raw = profile()
+    raw["instance_fields"]["channel"] = {"required": False}
+    raw["capabilities"]["power"]["value"] = "${instance.channel}.power"
+    cfg = config(profile=raw, values={"token": SECRET})
+    result = export_fixtures(cfg, [], {key("power"): cached({"meter": {"power": 42}}, cfg=cfg), key("price"): cached(PRICES, "price")}, TZ)
+    assert "power" in result.missing
+    assert [answer["capability"] for answer in result.fixtures["answers"]] == ["price"]
+
+
+def test_the_export_keeps_the_fraction_of_the_time_an_answer_was_fetched_for():
+    """A slot that begins within a second: the check must read the answer at its real time."""
+    raw = profile()
+    raw["capabilities"]["power"].pop("value")
+    raw["capabilities"]["power"]["current_slot"] = {"series": "slots", "value": "power", "slot": {"start": "s", "end": "e"}}
+    raw["objects"] = {"power": {"capability": "power", "name": "Leistung", "data_type": "FLOAT"}}
+    cfg = config(profile=raw)
+    body = {"slots": [{"s": 1800000000.25, "e": 1800003600.25, "power": 23}]}
+    entry = CachedResponse(fingerprint("power", cfg=cfg), 1800000000.5, json.dumps(body).encode())
+    result = export_fixtures(cfg, [], {key("power"): entry}, TZ)
+    (answer,) = result.fixtures["answers"]
+    assert answer["fetched_at"] == datetime.fromtimestamp(1800000000.5, TZ).isoformat()
+    assert answer["fetched_at"].endswith(".500000+01:00")
+    checked, problems = check_fixtures(parse_profile(raw), result.fixtures)
+    assert problems == [] and checked == ["answers[0] power = 23.0"]
+    # A whole second keeps its short form.
+    whole = export_fixtures(cfg, [], {key("power"): CachedResponse(entry.fingerprint, 1800000001.0, entry.body)}, TZ)
+    assert whole.fixtures["answers"][0]["fetched_at"] == datetime.fromtimestamp(1800000001, TZ).isoformat(timespec="seconds")
