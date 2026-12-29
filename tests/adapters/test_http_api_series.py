@@ -36,6 +36,7 @@ from obs.adapters.http_api.series import (
 )
 from obs.core.event_bus import AdapterStatusEvent, DataValueEvent
 from tests.adapters.conftest import make_binding
+from tests.adapters.test_http_api_adapter import errors
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "http_api"
 ZURICH = ZoneInfo("Europe/Zurich")
@@ -469,7 +470,7 @@ async def test_a_failed_fetch_at_a_slot_boundary_still_delivers_the_new_slot(moc
     assert len(api.requests) == 2
     assert published(mock_bus) == [(1, "good"), (2, "good")]
     assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"  # the failure stays visible
-    assert adapter._errors["now"].code == "httpApiRateLimited"
+    assert errors(adapter)["now"].code == "httpApiRateLimited"
 
 
 async def test_a_fetch_that_fails_after_a_slot_boundary_still_delivers_the_new_slot(mock_bus, clock, monkeypatch):
@@ -502,7 +503,7 @@ async def test_a_value_from_the_stored_answer_keeps_the_fetch_failure_as_the_sta
     assert len(api.requests) == 2  # at 1000 and 1800, none at 1900
     assert published(mock_bus) == [(1, "good"), (2, "good")]
     assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"
-    assert adapter._errors["now"].code == "httpApiRateLimited"
+    assert errors(adapter)["now"].code == "httpApiRateLimited"
 
 
 async def test_a_failed_fetch_before_a_slot_boundary_delivers_nothing_new(mock_bus, clock, api):
@@ -512,7 +513,7 @@ async def test_a_failed_fetch_before_a_slot_boundary_delivers_nothing_new(mock_b
     await run(adapter, group)
     assert len(api.requests) == 2
     assert published(mock_bus) == [(1, "good")]
-    assert adapter._errors["now"].code == "httpApiHttpError"
+    assert errors(adapter)["now"].code == "httpApiHttpError"
 
 
 async def test_data_out_of_date_shows_in_the_status_and_keeps_the_value(mock_bus, clock, api):
@@ -523,7 +524,7 @@ async def test_data_out_of_date_shows_in_the_status_and_keeps_the_value(mock_bus
     # 600: the series ended; then the next fetch at 300 + 3600 gives the same stale answer.
     assert clock.delays == [300.0, 3300.0]
     assert published(mock_bus) == [(1, "good")]
-    assert adapter._errors["now"].code == "httpApiNoCurrentData"
+    assert errors(adapter)["now"].code == "httpApiNoCurrentData"
     status = last_status(mock_bus)
     assert (status.severity, status.detail_code) == ("warning", "httpApiCapabilityErrors")
     assert "no current data" in status.detail
@@ -536,7 +537,7 @@ async def test_an_unreadable_series_is_a_bad_value(mock_bus, clock, api):
     adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "slot": {"start": "s", "end": "e"}}})
     await run(adapter, group)
     assert published(mock_bus) == [(None, "bad")]
-    assert adapter._errors["now"].code == "httpApiSeriesInvalid"
+    assert errors(adapter)["now"].code == "httpApiSeriesInvalid"
     assert clock.delays == [3600.0]  # no slot to wait for
 
 
@@ -546,7 +547,7 @@ async def test_a_missing_value_in_the_current_entry_is_a_bad_value(mock_bus, clo
     adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}})
     await run(adapter, group)
     assert published(mock_bus) == [(None, "bad")]
-    assert adapter._errors["now"].code == "httpApiValueNotFound"
+    assert errors(adapter)["now"].code == "httpApiValueNotFound"
 
 
 async def test_placeholders_in_the_entry_paths(mock_bus, clock, api):

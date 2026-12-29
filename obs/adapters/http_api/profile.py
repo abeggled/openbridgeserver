@@ -238,6 +238,9 @@ class Request(BaseModel):
                 raise ProfileError(f"A profile cannot set the header {name!r}")
             if _CONTROL.search(value):
                 raise ProfileError(f"The header {name!r} has control characters")
+            if not value.isascii():
+                # HTTP sends header values as ASCII; httpx refuses anything else when it builds the request.
+                raise ProfileError(f"The header {name!r} has characters outside ASCII")
         return headers
 
     @model_validator(mode="after")

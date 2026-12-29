@@ -508,7 +508,8 @@ Sicherheit*.
   Wunsch mit `options`.
 - **`capabilities`**: Eine Fähigkeit ist entweder `poll` (lesen) oder `command` (schreiben).
   `request` enthält `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`,
-  `headers` und für `POST`, `PUT` und `PATCH` einen festen JSON-`body`.
+  `headers` und für `POST`, `PUT` und `PATCH` einen festen JSON-`body`. Header-Werte
+  bestehen nur aus ASCII-Zeichen, auch nach dem Einsetzen der Platzhalter.
 - **Nur bei `poll`**:
   - `value`: Pfad zum Wert, in derselben Schreibweise wie beim Baustein *JSON Extractor*, z. B.
     `items[0].price`. Leer bedeutet: die ganze Antwort.
@@ -587,7 +588,8 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
 - **Fehler**:
   - Nach einem Fehler wartet OBS 60 s, dann jeweils doppelt so lange, höchstens ein
     Intervall.
-  - Bei `429` gilt `Retry-After`, mindestens ein Intervall.
+  - Bei `429` gilt `Retry-After`, mindestens ein Intervall. Die Wartezeit gilt auch dann
+    weiter, wenn Verknüpfungen hinzukommen oder sich ändern.
   - Weiterleitungen werden nicht verfolgt.
   - Eine Antwort darf höchstens 1 MB groß sein.
 - Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
@@ -598,8 +600,9 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
   die Reihe eine Lücke hat, erfindet OBS keinen Wert: Das Objekt behält seinen letzten Wert,
   und der Status nennt die Fähigkeit mit „no current data“. Bei forecast.solar ist das nachts
   vor dem ersten Eintrag eines Tages der Fall.
-- Der Status der Instanz nennt die betroffenen Fähigkeiten. Geheime Werte erscheinen weder
-  dort noch im Log oder im Support-Paket.
+- Der Status der Instanz nennt die betroffenen Fähigkeiten. Eine Fähigkeit bleibt dort, solange
+  eine ihrer Anfragen scheitert, auch wenn dieselbe Fähigkeit mit anderen Parametern antwortet.
+  Geheime Werte erscheinen weder dort noch im Log oder im Support-Paket.
 
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}
 
