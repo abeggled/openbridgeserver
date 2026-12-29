@@ -478,7 +478,8 @@ Every target passes the same check as the API client: a device on the local netw
   `options`.
 - **`capabilities`**: a capability is either `poll` (read) or `command` (write). `request`
   holds `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`, `headers` and, for
-  `POST`, `PUT` and `PATCH`, a fixed JSON `body`.
+  `POST`, `PUT` and `PATCH`, a fixed JSON `body`. Header values consist of ASCII characters only,
+  also once the placeholders are filled in.
 - **For `poll` only**:
   - `value`: path to the value, in the same notation as the *JSON Extractor* block, e.g.
     `items[0].price`. Empty means the whole answer.
@@ -557,19 +558,23 @@ the *Transformation* tab work as with other adapters.
   thus spends none of the API's quota.
 - **Errors**:
   - After an error OBS waits 60 s, then twice as long each time, at most one interval.
-  - On `429`, `Retry-After` applies, at least one interval.
+  - On `429`, `Retry-After` applies, at least one interval. The wait also holds when bindings
+    are added or changed.
   - Redirects are not followed.
   - An answer may be at most 1 MB.
 - If a new fetch fails, the object keeps its last value. If an answer does not fit the value
   path or the data type, the value is reported as *bad*.
 - OBS evaluates **time series** again at every slot boundary, and value paths with `${date.*}`
   at midnight, both without a new request. A new request still follows only the interval.
+- When the request itself names a date (`${date.*}` in `query`), its answer holds for that date,
+  also when it arrives after midnight.
 - If no slot holds the current time, e.g. because the stored answer is out of date or the
   series has a gap, OBS makes up no value: the object keeps its last value, and the status names
   the capability with "no current data". With forecast.solar this happens at night before the
   first entry of a day.
-- The instance status names the affected capabilities. Secret values appear neither there nor
-  in the log or the support package.
+- The instance status names the affected capabilities. A capability stays there while one of its
+  requests fails, even when the same capability answers with other parameters. Secret values
+  appear neither there nor in the log or the support package.
 
 ## HTTP API: share and update profiles {#adapters-http-api-sharing}
 
