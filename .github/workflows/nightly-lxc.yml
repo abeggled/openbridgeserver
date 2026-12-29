@@ -21,7 +21,13 @@ jobs:
   dispatch:
     name: Dispatch LXC template build
     runs-on: ubuntu-latest
+    env:
+      HAS_OPS_DEPLOY_KEY: ${{ secrets.OPS_REPO_DEPLOY_KEY != '' }}
     steps:
+      - name: Checkout repository
+        # For the update-ops-manifest action and tools/ops_manifest_patch.py.
+        uses: actions/checkout@v7
+
       - name: Dispatch existing LXC template workflow
         id: dispatch
         env:
@@ -138,6 +144,40 @@ jobs:
             "${ASSETS[@]}"
 
           echo "Published $TAG with ${#ASSETS[@]} assets."
+
+      - name: Resolve app bundle asset info
+        id: bundle-info
+        if: success()
+        env:
+          REPO: ${{ github.repository }}
+          NIGHTLY_DATE: ${{ steps.dispatch.outputs.nightly_date }}
+        run: |
+          set -euo pipefail
+
+          VERSION="nightly-${NIGHTLY_DATE}"
+          BUNDLE_FILE="openbridgeserver-app-bundle_${VERSION}.tar.gz"
+          SHA256="$(cut -d' ' -f1 "artifacts/app-bundle/${BUNDLE_FILE}.sha256")"
+          if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "No SHA-256 for ${BUNDLE_FILE} in the build artifacts." >&2
+            exit 1
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "asset_url=https://github.com/${REPO}/releases/download/${VERSION}/${BUNDLE_FILE}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update canary channel manifest (lxc)
+        # The canary channel holds the latest nightly (#1639); obs-update
+        # --channel=canary installs this bundle.
+        if: ${{ success() && env.HAS_OPS_DEPLOY_KEY == 'true' }}
+        uses: ./.github/actions/update-ops-manifest
+        with:
+          channel: canary
+          version: ${{ steps.bundle-info.outputs.version }}
+          ssh-key: ${{ secrets.OPS_REPO_DEPLOY_KEY }}
+          patch-json: >-
+            {"lxc": {"asset_url": "${{ steps.bundle-info.outputs.asset_url }}", "sha256": "${{ steps.bundle-info.outputs.sha256 }}"}}
 
       - name: Prune old nightly releases
         # Only runs when the build and publish succeeded, so a failed nightly
