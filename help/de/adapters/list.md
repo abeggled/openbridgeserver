@@ -689,7 +689,9 @@ dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorsch
 - jede Fähigkeit mit Methode, Pfad, Query-Feldern und Intervall, markiert als *Neu*,
   *Geändert*, *Unverändert* oder *Entfällt*,
 - Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben, oder deren
-  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist),
+  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist).
+  Ein Feld mit Standardwert oder ein optionales Feld darf leer bleiben; es erhält dann den
+  Standardwert des Profils bzw. keinen Wert,
 - die Objekte des Profils und
 - Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
   Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).

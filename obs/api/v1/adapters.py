@@ -1496,6 +1496,7 @@ async def _create_imported_objects(
     async with adapter_registry.deferred_binding_reloads(db):
         for spec in specs:
             dp = None
+            restored = None
             try:
                 if spec.existing_datapoint_id is not None:
                     # Not created here, so a failing binding leaves it alone
@@ -1507,10 +1508,12 @@ async def _create_imported_objects(
                         principal,
                         db,
                     )
-                    created += 1
+                    restored = binding.id
                     # Binding a DataPoint again only happens for a restore, which records the new binding
                     assert on_created is not None
                     await on_created(spec, spec.existing_datapoint_id, str(binding.id))
+                    # Counted once recorded: a failure below rolls the object back (review #1620).
+                    created += 1
                     continue
                 dp = await registry.create(
                     DataPointCreate(
@@ -1535,12 +1538,18 @@ async def _create_imported_objects(
                     principal,
                     db,
                 )
-                created += 1
                 if on_created is not None:
                     await on_created(spec, str(dp.id), str(binding.id))
+                created += 1
             except Exception as exc:
                 logger.exception("%s-Import fehlgeschlagen für %s", label, spec.key)
                 errors.append(f"{spec.key}: {exc.detail if isinstance(exc, HTTPException) else exc}")
+                if restored is not None:
+                    # The DataPoint was there before: only the new binding goes again.
+                    try:
+                        await db.execute_and_commit("DELETE FROM adapter_bindings WHERE id=?", (str(restored),))
+                    except Exception:
+                        logger.exception("%s-Import: Verknüpfung %s konnte nicht entfernt werden", label, restored)
                 if dp is not None:
                     try:
                         await registry.delete(dp.id)
@@ -2066,7 +2075,9 @@ async def _http_api_objects_plan(db: Database, instance_id: str, config: dict[st
     except (ProfileError, ValidationError) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Die Instanz hat kein gültiges Profil: {exc}") from None
     links = await _http_api_links(db, instance_id)
-    bound = [(direction, binding_config) for *_rest, direction, binding_config in await _http_api_bindings(db, instance_id)]
+    bound = [
+        (binding_id, direction, binding_config) for binding_id, _dp, _name, direction, binding_config in await _http_api_bindings(db, instance_id)
+    ]
     return http_api_sharing.plan_objects(profile, links, bound, first_import=not links)
 
 

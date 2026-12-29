@@ -653,7 +653,8 @@ may do this, as the profile decides what the instance sends. The preview shows
 - every capability with method, path, query fields and interval, marked *New*, *Changed*,
   *Unchanged* or *Removed*,
 - instance fields the new profile requires that have no value yet, or whose stored value it no
-  longer accepts (e.g. text in a field that is now a number),
+  longer accepts (e.g. text in a field that is now a number). A field with a default or an
+  optional field may stay empty; it then takes the profile's default or no value,
 - the profile's objects, and
 - bindings the new profile no longer accepts: their capability is removed or has another
   direction, or a parameter is no longer allowed (e.g. a channel that drops out of the options).

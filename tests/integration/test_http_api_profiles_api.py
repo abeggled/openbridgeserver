@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import sqlite3
 import uuid
 
 import pytest
 
 from obs.api.auth import create_access_token
+from obs.db.database import get_db
 
 pytestmark = pytest.mark.integration
 
@@ -463,3 +465,82 @@ async def test_round_trip_export_import_on_a_second_instance(client, auth_header
     assert shape(await _bindings(client, auth_headers, second)) == shape(await _bindings(client, auth_headers, first))
     again = (await client.get(f"{BASE}/{second}/http-api/profile", headers=auth_headers)).json()
     assert again == exported
+
+
+# ── review #1620, round 4 ─────────────────────────────────────────────────
+
+
+async def test_two_objects_on_one_request_can_be_created_one_after_the_other(client, auth_headers):
+    """Once W was created, its binding counted as kW too, and kW could not be created any more."""
+    profile = _profile()
+    power = profile["objects"]["power_0"]
+    profile["objects"] = {
+        "watts": {**power, "name": "Leistung W", "unit": "W", "value_formula": "x"},
+        "kilowatts": {**power, "name": "Leistung kW", "unit": "kW", "value_formula": "x / 1000"},
+    }
+    instance_id = await _instance(client, auth_headers, profile=profile)
+    first = await _create_objects(client, auth_headers, instance_id, objects=["watts"])
+    status = {item["object_id"]: item["status"] for item in first["objects"]}
+    second = await _create_objects(client, auth_headers, instance_id, objects=["kilowatts"])
+    assert (first["created"], status["kilowatts"], second["created"]) == (1, "new", 1)
+    assert len(await _bindings(client, auth_headers, instance_id)) == 2
+
+
+async def test_an_object_whose_link_cannot_be_stored_is_not_counted(client, auth_headers, monkeypatch):
+    instance_id = await _instance(client, auth_headers)
+    db = get_db()
+    execute = db.execute_and_commit
+
+    async def write(sql, parameters=()):
+        if sql.lstrip().startswith("INSERT INTO http_api_profile_objects"):
+            raise sqlite3.OperationalError("simulated write failure")
+        return await execute(sql, parameters)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "execute_and_commit", write)
+        result = await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    assert (result["created"], result["errors"]) == (0, ["power_0: simulated write failure"])
+    assert await _bindings(client, auth_headers, instance_id) == []
+
+
+async def test_a_restore_whose_link_cannot_be_stored_takes_its_binding_back(client, auth_headers, monkeypatch):
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    (power,) = await _bindings(client, auth_headers, instance_id)
+    deleted = await client.delete(f"/api/v1/datapoints/{power['datapoint_id']}/bindings/{power['id']}", headers=auth_headers)
+    assert deleted.status_code == 204, deleted.text
+    db = get_db()
+    execute = db.execute_and_commit
+
+    async def write(sql, parameters=()):
+        if sql.lstrip().startswith("INSERT INTO http_api_profile_objects"):
+            raise sqlite3.OperationalError("simulated write failure")
+        return await execute(sql, parameters)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "execute_and_commit", write)
+        result = await _create_objects(client, auth_headers, instance_id, objects=[], restore_missing=True)
+    assert (result["created"], result["errors"]) == (0, ["power_0: simulated write failure"])
+    # The DataPoint was there before and stays; the binding the restore made goes again.
+    assert await _bindings(client, auth_headers, instance_id) == []
+    assert (await client.get(f"/api/v1/datapoints/{power['datapoint_id']}", headers=auth_headers)).status_code == 200
+
+
+async def test_a_restore_that_cannot_take_its_binding_back_still_reports_the_error(client, auth_headers, monkeypatch, caplog):
+    instance_id = await _instance(client, auth_headers)
+    await _create_objects(client, auth_headers, instance_id, objects=["power_0"])
+    (power,) = await _bindings(client, auth_headers, instance_id)
+    await client.delete(f"/api/v1/datapoints/{power['datapoint_id']}/bindings/{power['id']}", headers=auth_headers)
+    db = get_db()
+    execute = db.execute_and_commit
+
+    async def write(sql, parameters=()):
+        if sql.lstrip().startswith(("INSERT INTO http_api_profile_objects", "DELETE FROM adapter_bindings")):
+            raise sqlite3.OperationalError("simulated write failure")
+        return await execute(sql, parameters)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "execute_and_commit", write)
+        result = await _create_objects(client, auth_headers, instance_id, objects=[], restore_missing=True)
+    assert (result["created"], result["errors"]) == (0, ["power_0: simulated write failure"])
+    assert "konnte nicht entfernt werden" in caplog.text
