@@ -508,7 +508,8 @@ Sicherheit*.
   Wunsch mit `options`.
 - **`capabilities`**: Eine Fähigkeit ist entweder `poll` (lesen) oder `command` (schreiben).
   `request` enthält `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`,
-  `headers` und für `POST`, `PUT` und `PATCH` einen festen JSON-`body`.
+  `headers` und für `POST`, `PUT` und `PATCH` einen festen JSON-`body`. Header-Werte
+  bestehen nur aus ASCII-Zeichen, auch nach dem Einsetzen der Platzhalter.
 - **Nur bei `poll`**:
   - `value`: Pfad zum Wert, in derselben Schreibweise wie beim Baustein *JSON Extractor*, z. B.
     `items[0].price`. Leer bedeutet: die ganze Antwort.
@@ -589,19 +590,23 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
 - **Fehler**:
   - Nach einem Fehler wartet OBS 60 s, dann jeweils doppelt so lange, höchstens ein
     Intervall.
-  - Bei `429` gilt `Retry-After`, mindestens ein Intervall.
+  - Bei `429` gilt `Retry-After`, mindestens ein Intervall. Die Wartezeit gilt auch dann
+    weiter, wenn Verknüpfungen hinzukommen oder sich ändern.
   - Weiterleitungen werden nicht verfolgt.
   - Eine Antwort darf höchstens 1 MB groß sein.
 - Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
   nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet.
 - **Zeitreihen** wertet OBS an jeder Slot-Grenze neu aus, und Wertpfade mit `${date.*}` um
   Mitternacht, beides ohne neue Anfrage. Neu abgefragt wird weiterhin nur nach dem Intervall.
+- Nennt die Anfrage selbst ein Datum (`${date.*}` in `query`), gilt ihre Antwort für dieses
+  Datum, auch wenn sie erst nach Mitternacht eintrifft.
 - Liegt die aktuelle Zeit in keinem Slot, etwa weil die gespeicherte Antwort veraltet ist oder
   die Reihe eine Lücke hat, erfindet OBS keinen Wert: Das Objekt behält seinen letzten Wert,
   und der Status nennt die Fähigkeit mit „no current data“. Bei forecast.solar ist das nachts
   vor dem ersten Eintrag eines Tages der Fall.
-- Der Status der Instanz nennt die betroffenen Fähigkeiten. Geheime Werte erscheinen weder
-  dort noch im Log oder im Support-Paket.
+- Der Status der Instanz nennt die betroffenen Fähigkeiten. Eine Fähigkeit bleibt dort, solange
+  eine ihrer Anfragen scheitert, auch wenn dieselbe Fähigkeit mit anderen Parametern antwortet.
+  Geheime Werte erscheinen weder dort noch im Log oder im Support-Paket.
 
 ## HTTP-API: Profile teilen und aktualisieren {#adapters-http-api-sharing}
 
@@ -684,7 +689,9 @@ dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorsch
 - jede Fähigkeit mit Methode, Pfad, Query-Feldern und Intervall, markiert als *Neu*,
   *Geändert*, *Unverändert* oder *Entfällt*,
 - Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben, oder deren
-  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist),
+  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist).
+  Ein Feld mit Standardwert oder ein optionales Feld darf leer bleiben; es erhält dann den
+  Standardwert des Profils bzw. keinen Wert,
 - die Objekte des Profils und
 - Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
   Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).

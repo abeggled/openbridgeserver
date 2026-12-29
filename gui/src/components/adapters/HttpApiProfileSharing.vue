@@ -113,6 +113,7 @@
               :type="fieldInputType(fieldOf(name))"
               :step="fieldOf(name).type === 'integer' ? '1' : 'any'"
               :value="values[name] ?? ''"
+              :placeholder="fieldOf(name).default == null ? '' : String(fieldOf(name).default)"
               autocomplete="off"
               class="input text-sm"
               :data-testid="`http-api-value-${name}`"
@@ -323,8 +324,11 @@ const applyResult = ref(null)
 const versionText = computed(() => preview.value.previous_version === null || preview.value.previous_version === undefined
   ? preview.value.version
   : t('adapters.httpApi.sharing.versionUpdate', { from: preview.value.previous_version, to: preview.value.version }))
+// Left empty, a field takes the profile's default, or stays without a value when it is optional (review #1620).
+const isEmpty = name => String(values[name] ?? '') === ''
+const mayStayEmpty = name => fieldOf(name).required === false || fieldOf(name).default != null
 const canApply = computed(() => (!preview.value.affected_bindings.length || confirmRemoved.value)
-  && preview.value.missing_values.every(name => String(values[name] ?? '') !== ''))
+  && preview.value.missing_values.every(name => !isEmpty(name) || mayStayEmpty(name)))
 
 function fieldOf(name) {
   return candidate.value?.instance_fields?.[name] || {}
@@ -394,7 +398,8 @@ async function apply() {
   try {
     const body = {
       profile: candidate.value,
-      values: Object.fromEntries(preview.value.missing_values.map(name => [name, values[name]])),
+      // null drops the stored value that no longer fits: the server then takes the default.
+      values: Object.fromEntries(preview.value.missing_values.map(name => [name, isEmpty(name) ? null : values[name]])),
       objects: previewChoice.value,
       restore_missing: previewRestore.value,
       confirm_removed_capabilities: confirmRemoved.value,

@@ -245,6 +245,9 @@ class Request(BaseModel):
                 raise ProfileError(f"A profile cannot set the header {name!r}")
             if _CONTROL.search(value):
                 raise ProfileError(f"The header {name!r} has control characters")
+            if not value.isascii():
+                # HTTP sends header values as ASCII; httpx refuses anything else when it builds the request.
+                raise ProfileError(f"The header {name!r} has characters outside ASCII")
         return headers
 
     @model_validator(mode="after")
@@ -376,6 +379,10 @@ class Capability(BaseModel):
     def uses_date(self) -> bool:
         """Whether the value paths move on at midnight."""
         return any(ref.startswith("date.") for text in self.value_paths() for ref in placeholders(text))
+
+    def request_uses_date(self) -> bool:
+        """Whether the request names a date: its answer then belongs to that date."""
+        return any(ref.startswith("date.") for text in self.request.query.values() for ref in placeholders(text))
 
 
 class ProfileObject(BaseModel):

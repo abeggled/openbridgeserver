@@ -45,6 +45,15 @@ class Slot:
     entry: Any
 
 
+def _float(value: float, what: str) -> float:
+    """A JSON integer beyond the float range is a broken answer, not a crash of the poll (review #1619)."""
+    try:
+        return float(value)
+    except OverflowError:
+        # Without the value: a long one makes str() itself fail (int max str digits).
+        raise SeriesError(f"A {what} is beyond the range of a number") from None
+
+
 def parse_time(value: Any, tz: tzinfo) -> float:
     """Epoch seconds of an ISO 8601 time or an epoch value in seconds or milliseconds."""
     if isinstance(value, bool):
@@ -52,7 +61,7 @@ def parse_time(value: Any, tz: tzinfo) -> float:
     if isinstance(value, str) and _NUMBER.match(value.strip()):
         value = float(value)
     if isinstance(value, (int, float)):
-        number = float(value)
+        number = _float(value, "time")
         if not math.isfinite(number):
             raise SeriesError(f"{value!r} is no time")
         return number / 1000.0 if abs(number) >= EPOCH_MS_THRESHOLD else number
@@ -72,7 +81,7 @@ def parse_duration(value: Any) -> float:
     if isinstance(value, bool):
         raise SeriesError(f"{value!r} is no duration")
     if isinstance(value, (int, float)):
-        seconds = float(value)
+        seconds = _float(value, "duration")
     elif isinstance(value, str) and (match := _DURATION.match(value.strip())):
         weeks, days, hours, minutes, secs = (float(part) if part else 0.0 for part in match.groups())
         seconds = (weeks * 7 + days) * 86400 + hours * 3600 + minutes * 60 + secs

@@ -197,9 +197,9 @@ def test_an_update_offers_new_objects_and_knows_existing_and_deleted_ones():
 
 def test_a_binding_with_the_same_capability_and_parameters_is_the_object():
     bound = [
-        ("SOURCE", {"capability": "power", "params": {}}),
-        ("DEST", {"capability": "switch", "params": {"relay": 9}}),
-        ("SOURCE", {"capability": "power", "params": "bad"}),
+        ("b1", "SOURCE", {"capability": "power", "params": {}}),
+        ("b2", "DEST", {"capability": "switch", "params": {"relay": 9}}),
+        ("b3", "SOURCE", {"capability": "power", "params": "bad"}),
     ]
     # params {} resolves to the default relay 0: the same as power_0. relay 9 is no option and matches nothing.
     candidates = plan_objects(parse_profile(profile()), [link("switch_0", exists=False)], bound, first_import=False)
@@ -211,15 +211,41 @@ def test_a_binding_kept_with_the_old_direction_is_not_the_object():
     raw = profile()
     raw["capabilities"]["power"] = raw["capabilities"]["switch"]
     bound = [
-        ("SOURCE", {"capability": "power", "params": {"relay": 0}}),  # was a poll, the capability is a command now
-        ("SOURCE", {"capability": "gone", "params": {}}),  # a capability the profile no longer has
+        ("b1", "SOURCE", {"capability": "power", "params": {"relay": 0}}),  # was a poll, the capability is a command now
+        ("b2", "SOURCE", {"capability": "gone", "params": {}}),  # a capability the profile no longer has
     ]
     candidates = plan_objects(parse_profile(raw), [], bound, first_import=False)
     assert statuses(candidates)["power_0"] == ("new", False)
     assert candidates[0].direction == "DEST"
     # The same binding in the direction of the new kind is the object again.
-    candidates = plan_objects(parse_profile(raw), [], [("DEST", {"capability": "power", "params": {"relay": 0}})], first_import=False)
+    candidates = plan_objects(parse_profile(raw), [], [("b1", "DEST", {"capability": "power", "params": {"relay": 0}})], first_import=False)
     assert statuses(candidates)["power_0"] == ("exists", False)
+
+
+def two_objects_on_one_request():
+    raw = profile()
+    power = raw["objects"]["power_0"]
+    raw["objects"] = {
+        "watts": {**power, "name": "Power W", "unit": "W"},
+        "kilowatts": {**power, "name": "Power kW", "unit": "kW", "value_formula": "x / 1000"},
+    }
+    return parse_profile(raw)
+
+
+def test_a_binding_linked_to_one_object_is_not_another_object_on_the_same_request():
+    """Review #1620: once W was created, its binding made kW "exists" as well."""
+    bound = [("b-watts", "SOURCE", {"capability": "power", "params": {"relay": 0}})]
+    candidates = plan_objects(two_objects_on_one_request(), [link("watts")], bound, first_import=False)
+    assert statuses(candidates) == {"watts": ("exists", False), "kilowatts": ("new", False)}
+
+
+def test_a_binding_without_a_link_counts_for_one_object_at_most():
+    one = [("b1", "SOURCE", {"capability": "power", "params": {"relay": 0}})]
+    candidates = plan_objects(two_objects_on_one_request(), [], one, first_import=False)
+    assert statuses(candidates) == {"watts": ("exists", False), "kilowatts": ("new", False)}
+    two = [*one, ("b2", "SOURCE", {"capability": "power", "params": {}})]
+    candidates = plan_objects(two_objects_on_one_request(), [], two, first_import=False)
+    assert statuses(candidates) == {"watts": ("exists", False), "kilowatts": ("exists", False)}
 
 
 def test_binding_identity():

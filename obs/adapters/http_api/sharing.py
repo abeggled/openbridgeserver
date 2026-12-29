@@ -20,6 +20,7 @@ module decides. The preview and the import therefore share exactly one plan.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
@@ -130,32 +131,40 @@ def _matches_direction(profile: HttpApiProfile, direction: str, config: dict[str
 
 
 def plan_objects(
-    profile: HttpApiProfile, links: list[ObjectLink], bound: list[tuple[str, dict[str, Any]]], *, first_import: bool
+    profile: HttpApiProfile, links: list[ObjectLink], bound: list[tuple[str, str, dict[str, Any]]], *, first_import: bool
 ) -> list[ObjectCandidate]:
     """Every object of *profile* with what an import would do to it.
 
-    *bound* holds direction and config of the instance's bindings. A binding with
-    the object's capability, parameters and direction counts as the object, also
-    without a link (e.g. after a configuration import, which does not carry the
-    links). A binding kept with the old direction after a capability changed its
-    kind does not: it cannot read or write what the object would (review #1620).
+    *bound* holds binding id, direction and config of the instance's bindings. A
+    binding with the object's capability, parameters and direction counts as the
+    object, also without a link (e.g. after a configuration import, which does not
+    carry the links). A binding kept with the old direction after a capability
+    changed its kind does not: it cannot read or write what the object would
+    (review #1620). A binding linked to an object is that object's, and a binding
+    without a link counts for one object at most: two objects on the same request,
+    e.g. W and kW, are two objects (review #1620).
     A new object is proposed on the first import (variant a of the RFC) and
     only offered on an update. A deleted object is never proposed: only
     ``restore_missing`` brings it back.
     """
     by_id = {link.object_id: link for link in links}
-    identities = {
+    linked = {link.binding_id for link in links}
+    free = Counter(
         identity
-        for direction, config in bound
-        if _matches_direction(profile, direction, config) and (identity := binding_identity(profile, config)) is not None
-    }
+        for binding_id, direction, config in bound
+        if binding_id not in linked and _matches_direction(profile, direction, config) and (identity := binding_identity(profile, config)) is not None
+    )
     result = []
     for object_id, obj in profile.objects.items():
         capability = profile.capabilities[obj.capability]
         link = by_id.get(object_id)
         config = {"capability": obj.capability, "params": dict(obj.params)}
         status: Literal["new", "exists", "deleted"]
-        if (link is not None and link.binding_exists) or binding_identity(profile, config) in identities:
+        identity = binding_identity(profile, config)
+        if link is not None and link.binding_exists:
+            status = "exists"
+        elif free[identity] > 0:
+            free[identity] -= 1
             status = "exists"
         else:
             status = "new" if link is None else "deleted"
@@ -335,7 +344,9 @@ def preview_profile(
         capabilities=capabilities,
         # Only an instance without a profile gets the objects preselected: an update keeps them opt-in,
         # also when no object was ever created from the current profile (review #1620).
-        objects=plan_objects(new, links, [(direction, config) for *_rest, direction, config in bindings], first_import=current is None),
+        objects=plan_objects(
+            new, links, [(binding_id, direction, config) for binding_id, _dp, _name, direction, config in bindings], first_import=current is None
+        ),
         affected_bindings=affected,
         missing_values=missing,
         dropped_values=sorted(set(values) - set(new.instance_fields)),

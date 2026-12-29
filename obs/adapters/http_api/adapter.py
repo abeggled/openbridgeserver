@@ -316,6 +316,17 @@ def evaluate_answer(capability: Capability, body: bytes, context: Context, tz: t
     return value_at(capability, data, context, slots, now)
 
 
+def group_key(capability_id: str, params: dict[str, Any]) -> str:
+    """``<capability>:<hash of the parameters>``: one key per request a capability sends."""
+    text = json.dumps(params, sort_keys=True, separators=(",", ":"))
+    return f"{capability_id}:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+
+
+def error_label(key: str) -> str:
+    """The capability an error key of ``_errors`` names, as the status shows it."""
+    return key.rsplit(":", 1)[0]
+
+
 @dataclass
 class PollGroup:
     """All bindings on one capability with the same parameters: one request for all of them."""
@@ -334,8 +345,7 @@ class PollGroup:
 
     @property
     def key(self) -> str:
-        params = json.dumps(self.params, sort_keys=True, separators=(",", ":"))
-        return f"{self.capability_id}:{hashlib.sha256(params.encode()).hexdigest()[:16]}"
+        return group_key(self.capability_id, self.params)
 
 
 @register
@@ -359,7 +369,11 @@ class HttpApiAdapter(AdapterBase):
         self._cache = ResponseCache(str(self._instance_id) if self._instance_id else None)
         self._tasks: list[asyncio.Task] = []
         self._groups: dict[str, PollGroup] = {}
+        # One entry per poll group and per command with its parameters (see group_key): a channel that
+        # answers must not clear the error of another channel of the same capability (review #1618).
         self._errors: dict[str, FetchError] = {}
+        # Retry-After of a request, by fingerprint: a reload of the bindings must not send it early.
+        self._holds: dict[str, tuple[float, FetchError]] = {}
         self._binding_issues: list[str] = []
         self._running = False
         self._tz: tzinfo = ZoneInfo(DEFAULT_TIMEZONE)
@@ -435,14 +449,15 @@ class HttpApiAdapter(AdapterBase):
         if not self._running:
             return
         if self._errors:
-            names = ", ".join(sorted(self._errors))
+            labels = sorted({error_label(key) for key in self._errors})
+            names = ", ".join(labels)
             first = self._errors[min(self._errors)]
             await self._publish_status(
                 True,
-                f"{len(self._errors)} Fähigkeit(en) mit Fehler: {names} — {first.detail}",
+                f"{len(labels)} Fähigkeit(en) mit Fehler: {names} — {first.detail}",
                 "warning",
                 code="httpApiCapabilityErrors",
-                params={"count": len(self._errors), "capabilities": names, "error": first.detail},
+                params={"count": len(labels), "capabilities": names, "error": first.detail},
             )
         elif self._binding_issues:
             await self._publish_status(
@@ -572,7 +587,7 @@ class HttpApiAdapter(AdapterBase):
                 if text:
                     render_text(text, context)
         except ProfileError as exc:
-            await self._set_error(group.capability_id, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
+            await self._set_error(group.key, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
             await self._publish_bindings(group, None, "bad")
             return
         next_fetch = _now()
@@ -581,10 +596,17 @@ class HttpApiAdapter(AdapterBase):
             group.body = cached.body
             await self._deliver(group)
             next_fetch += min(max(0.0, interval - (next_fetch - cached.fetched_at)), interval)
+        hold = self._holds.get(rendered.fingerprint())
+        if hold is not None and hold[0] > _now():
+            await self._set_error(group.key, hold[1])
+            next_fetch = max(next_fetch, hold[0])
         failures = 0
+        # The time the last value was evaluated for. A sleep may end a moment before it: the next
+        # boundary counts from there, or the slot just delivered would come again (review #1619).
+        evaluated_for = _now()
         while True:
             now = _now()
-            boundary = self._next_reevaluation(group, now)
+            boundary = self._next_reevaluation(group, max(now, evaluated_for))
             wake = next_fetch if boundary is None else min(boundary, next_fetch)
             refetch = wake >= next_fetch
             if wake > now:
@@ -592,7 +614,8 @@ class HttpApiAdapter(AdapterBase):
             if not refetch:
                 # The stored answer, at a slot boundary or midnight. Evaluated for the boundary itself:
                 # a sleep that ends a moment early must not deliver the slot that just ended again.
-                await self._deliver(group, max(_now(), wake))
+                evaluated_for = max(_now(), wake)
+                await self._deliver(group, evaluated_for)
                 continue
             # The templates rendered once already; only ${date.*} can move, and that never fails.
             # Rendered for the time the fetch was due: a sleep that ends a moment before midnight must
@@ -609,10 +632,12 @@ class HttpApiAdapter(AdapterBase):
                 # A slot boundary that was due with the fetch, or passed while it ran: the stored answer
                 # still knows the new slot (review #1619).
                 if boundary is not None and boundary <= max(wake, _now()):
-                    await self._deliver(group, max(_now(), boundary))
-                await self._set_error(group.capability_id, exc)
+                    evaluated_for = max(_now(), boundary)
+                    await self._deliver(group, evaluated_for)
+                await self._set_error(group.key, exc)
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
                     delay = max(interval, exc.retry_after or 0.0)
+                    self._holds[fingerprint] = (_now() + delay, exc)
                 else:
                     # Capped before the power: 2 ** 1024 no longer fits a float.
                     delay = min(interval, BACKOFF_BASE_S * 2 ** min(failures - 1, BACKOFF_MAX_EXPONENT))
@@ -621,9 +646,15 @@ class HttpApiAdapter(AdapterBase):
             failures = 0
             group.fetch_error = None
             group.body = body
-            await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
-            # A value path with ${date.*} reads the answer for the same day the request asked for.
-            await self._deliver(group, max(_now(), due))
+            self._holds.pop(fingerprint, None)
+            # Stored for the time the request was rendered for: whoever renders it again from
+            # fetched_at, e.g. the test data export, gets the request that was sent (review #1629).
+            await self._cache.store(group.key, CachedResponse(fingerprint, due, body))
+            evaluated_for = max(_now(), due)
+            # An answer to a request that named a date is read for that date, also when it arrives after
+            # midnight (review #1619). Without a date in the request, the answer is read for now.
+            dated = due if group.capability.request_uses_date() else None
+            await self._deliver(group, evaluated_for, date_at=dated)
             next_fetch = _now() + interval
 
     def _next_reevaluation(self, group: PollGroup, now: float) -> float | None:
@@ -636,10 +667,10 @@ class HttpApiAdapter(AdapterBase):
             times.append(boundary)
         return min(times, default=None)
 
-    def _evaluate(self, group: PollGroup, body: bytes, now: float) -> Any:
+    def _evaluate(self, group: PollGroup, body: bytes, now: float, date_at: float | None = None) -> Any:
         capability = group.capability
         data = parse_answer(capability, body)
-        context = self._context(group.params, now)
+        context = self._context(group.params, now if date_at is None else date_at)
         if capability.current_slot is not None:
             try:
                 group.slots = series_slots(capability.current_slot, data, context, self._tz)
@@ -648,18 +679,18 @@ class HttpApiAdapter(AdapterBase):
                 raise
         return value_at(capability, data, context, group.slots, now)
 
-    async def _deliver(self, group: PollGroup, now: float | None = None) -> None:
+    async def _deliver(self, group: PollGroup, now: float | None = None, *, date_at: float | None = None) -> None:
         assert group.body is not None
         try:
-            value = self._evaluate(group, group.body, _now() if now is None else now)
+            value = self._evaluate(group, group.body, _now() if now is None else now, date_at)
         except FetchError as exc:
-            await self._set_error(group.capability_id, exc)
+            await self._set_error(group.key, exc)
             if exc.code == "httpApiNoCurrentData":
                 return  # nothing is made up: the DataPoint keeps its last value
             group.value = None
             await self._publish_bindings(group, None, "bad")
             return
-        await self._set_error(group.capability_id, group.fetch_error)
+        await self._set_error(group.key, group.fetch_error)
         group.value = value
         await self._publish_bindings(group, value, "good")
 
@@ -705,11 +736,14 @@ class HttpApiAdapter(AdapterBase):
     async def write(self, binding: Any, value: Any) -> None:
         if self._cfg is None:
             return
-        key = f"command:{binding.config.get('capability', '?') if isinstance(binding.config, dict) else '?'}"
+        raw = binding.config if isinstance(binding.config, dict) else {}
+        # Until the parameters are known, the key carries a placeholder hash; error_label() still names the capability.
+        key = f"command:{raw.get('capability', '?')}:-"
         try:
             config = HttpApiBindingConfig(**binding.config)
             # Only DEST bindings are written; check_binding rejects any other capability than a command.
             capability, params = check_binding(config, "DEST", self._cfg.parsed_profile)
+            key = "command:" + group_key(config.capability, params)
             rendered = self._render(capability, params, value=value)
             await self._send(rendered, repeatable=False)
         except (ValidationError, ProfileError, TypeError) as exc:

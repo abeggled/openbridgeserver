@@ -36,6 +36,7 @@ from obs.adapters.http_api.series import (
 )
 from obs.core.event_bus import AdapterStatusEvent, DataValueEvent
 from tests.adapters.conftest import make_binding
+from tests.adapters.test_http_api_adapter import errors
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "http_api"
 ZURICH = ZoneInfo("Europe/Zurich")
@@ -72,7 +73,8 @@ def test_time_forms(value, expected):
     assert parse_time(value, ZURICH) == expected
 
 
-@pytest.mark.parametrize("value", [True, None, {"t": 1}, "yesterday", float("nan"), "2026-13-01T00:00:00"])
+# 10**309 and -10**309: JSON integers beyond the float range (review #1619).
+@pytest.mark.parametrize("value", [True, None, {"t": 1}, "yesterday", float("nan"), "2026-13-01T00:00:00", 10**309, -(10**309)])
 def test_what_is_no_time(value):
     with pytest.raises(SeriesError):
         parse_time(value, ZURICH)
@@ -86,7 +88,7 @@ def test_duration_forms(value, seconds):
     assert parse_duration(value) == seconds
 
 
-@pytest.mark.parametrize("value", [True, None, ["PT1H"], "30m", "P", "PT", "PT0S", 0, -60, "P40D", float("inf")])
+@pytest.mark.parametrize("value", [True, None, ["PT1H"], "30m", "P", "PT", "PT0S", 0, -60, "P40D", float("inf"), 10**309])
 def test_what_is_no_duration(value):
     with pytest.raises(SeriesError):
         parse_duration(value)
@@ -469,7 +471,7 @@ async def test_a_failed_fetch_at_a_slot_boundary_still_delivers_the_new_slot(moc
     assert len(api.requests) == 2
     assert published(mock_bus) == [(1, "good"), (2, "good")]
     assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"  # the failure stays visible
-    assert adapter._errors["now"].code == "httpApiRateLimited"
+    assert errors(adapter)["now"].code == "httpApiRateLimited"
 
 
 async def test_a_fetch_that_fails_after_a_slot_boundary_still_delivers_the_new_slot(mock_bus, clock, monkeypatch):
@@ -502,7 +504,7 @@ async def test_a_value_from_the_stored_answer_keeps_the_fetch_failure_as_the_sta
     assert len(api.requests) == 2  # at 1000 and 1800, none at 1900
     assert published(mock_bus) == [(1, "good"), (2, "good")]
     assert last_status(mock_bus).detail_code == "httpApiCapabilityErrors"
-    assert adapter._errors["now"].code == "httpApiRateLimited"
+    assert errors(adapter)["now"].code == "httpApiRateLimited"
 
 
 async def test_a_failed_fetch_before_a_slot_boundary_delivers_nothing_new(mock_bus, clock, api):
@@ -512,7 +514,7 @@ async def test_a_failed_fetch_before_a_slot_boundary_delivers_nothing_new(mock_b
     await run(adapter, group)
     assert len(api.requests) == 2
     assert published(mock_bus) == [(1, "good")]
-    assert adapter._errors["now"].code == "httpApiHttpError"
+    assert errors(adapter)["now"].code == "httpApiHttpError"
 
 
 async def test_data_out_of_date_shows_in_the_status_and_keeps_the_value(mock_bus, clock, api):
@@ -523,7 +525,7 @@ async def test_data_out_of_date_shows_in_the_status_and_keeps_the_value(mock_bus
     # 600: the series ended; then the next fetch at 300 + 3600 gives the same stale answer.
     assert clock.delays == [300.0, 3300.0]
     assert published(mock_bus) == [(1, "good")]
-    assert adapter._errors["now"].code == "httpApiNoCurrentData"
+    assert errors(adapter)["now"].code == "httpApiNoCurrentData"
     status = last_status(mock_bus)
     assert (status.severity, status.detail_code) == ("warning", "httpApiCapabilityErrors")
     assert "no current data" in status.detail
@@ -536,7 +538,7 @@ async def test_an_unreadable_series_is_a_bad_value(mock_bus, clock, api):
     adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "slot": {"start": "s", "end": "e"}}})
     await run(adapter, group)
     assert published(mock_bus) == [(None, "bad")]
-    assert adapter._errors["now"].code == "httpApiSeriesInvalid"
+    assert errors(adapter)["now"].code == "httpApiSeriesInvalid"
     assert clock.delays == [3600.0]  # no slot to wait for
 
 
@@ -546,7 +548,7 @@ async def test_a_missing_value_in_the_current_entry_is_a_bad_value(mock_bus, clo
     adapter, group = await poll(mock_bus, {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}})
     await run(adapter, group)
     assert published(mock_bus) == [(None, "bad")]
-    assert adapter._errors["now"].code == "httpApiValueNotFound"
+    assert errors(adapter)["now"].code == "httpApiValueNotFound"
 
 
 async def test_placeholders_in_the_entry_paths(mock_bus, clock, api):
@@ -664,3 +666,83 @@ async def test_connect_takes_the_server_time_zone(mock_bus, monkeypatch):
     adapter, _ = await poll(mock_bus, {"value": "v"})
     assert adapter._tz == ZoneInfo("America/New_York")
     assert adapter._today() == datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
+
+
+# ── review #1619, round 4 ────────────────────────────────────────────────
+
+
+TWO_SLOTS = {"x": [{"s": 0, "e": 600, "v": 1}, {"s": 600, "e": 7200, "v": 2}]}
+SLOTS = {"current_slot": {"series": "x", "value": "v", "slot": {"start": "s", "end": "e"}}, "interval_s": 3600}
+
+
+async def test_a_sleep_that_ends_early_delivers_the_new_slot_only_once(mock_bus, clock, api, monkeypatch):
+    api.answers.append(httpx.Response(200, json=TWO_SLOTS))
+    clock.now, clock.limit = 300.0, 2
+    early_by(clock, monkeypatch, 0.004)
+    adapter, group = await poll(mock_bus, SLOTS)
+    await run(adapter, group)
+    # Woken 4 ms before 600: slot 2 once, then the wait for the next fetch, not 4 ms for slot 2 again.
+    assert published(mock_bus) == [(1, "good"), (2, "good")]
+    assert clock.delays == [300.0, pytest.approx(3300.004)]
+    assert len(api.requests) == 1
+
+
+async def test_a_failed_fetch_that_delivered_a_boundary_does_not_deliver_it_again(mock_bus, clock, api, monkeypatch):
+    api.answers.extend([httpx.Response(200, json={"x": [{"s": 0, "e": 3600, "v": 1}, {"s": 3600, "e": 9000, "v": 2}]}), httpx.Response(500)])
+    clock.now, clock.limit = 0.0, 2
+    early_by(clock, monkeypatch, 0.004)
+    adapter, group = await poll(mock_bus, SLOTS)
+    await run(adapter, group)
+    # Fetch and boundary both fall on 3600: the failed fetch delivers slot 2 once and backs off.
+    assert published(mock_bus) == [(1, "good"), (2, "good")]
+    assert clock.delays == [3600.0, pytest.approx(60.0)]
+
+
+def late(clock, monkeypatch, body, seconds):
+    """The answer arrives *seconds* after the request was sent."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        clock.now += seconds
+        return httpx.Response(200, json=body)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(http_api, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(http_api, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
+    return requests
+
+
+async def test_an_answer_after_midnight_is_read_for_the_date_its_request_named(mock_bus, clock, monkeypatch):
+    clock.now = at("2026-12-25T23:59:59+01:00")
+    requests = late(clock, monkeypatch, {"days": {"2026-12-25": 25}}, 2)
+    stored = []
+    adapter, group = await poll(mock_bus, {"value": "days.${date.today}", "interval_s": 3600}, query={"day": "${date.today}"})
+
+    async def store(key, entry):
+        stored.append(entry.fetched_at)
+
+    monkeypatch.setattr(adapter._cache, "store", store)
+    await run(adapter, group)
+    assert [request.url.params["day"] for request in requests] == ["2026-12-25"]
+    assert published(mock_bus) == [(25, "good")]
+    # The cache keeps the time the request was rendered for, so it renders to the same request again.
+    assert stored == [at("2026-12-25T23:59:59+01:00")]
+
+
+async def test_an_answer_after_midnight_without_a_date_in_its_request_is_read_for_now(mock_bus, clock, monkeypatch):
+    clock.now = at("2026-12-25T23:59:59+01:00")
+    late(clock, monkeypatch, {"days": {"2026-12-25": 25, "2026-12-26": 26}}, 2)
+    adapter, group = await poll(mock_bus, {"value": "days.${date.today}", "interval_s": 3600})
+    await run(adapter, group)
+    assert published(mock_bus) == [(26, "good")]
+
+
+async def test_a_time_beyond_the_float_range_is_a_bad_answer_and_the_poll_goes_on(mock_bus, clock, api):
+    broken = {"x": [{"s": 10**309, "e": 600, "v": 1}]}
+    api.answers.extend([httpx.Response(200, json=broken), httpx.Response(200, json=TWO_SLOTS)])
+    clock.now, clock.limit = 300.0, 2
+    adapter, group = await poll(mock_bus, SLOTS)
+    await run(adapter, group)
+    assert len(api.requests) == 2
+    assert published(mock_bus) == [(None, "bad"), (2, "good")]

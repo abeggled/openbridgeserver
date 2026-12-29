@@ -322,6 +322,40 @@ describe('HttpApiProfileSharing import and update', () => {
     await flushPromises()
     expect(api.httpApiApplyProfile.mock.lastCall[1].values).toStrictEqual({ site: 42, factor: 1.5, eco: true, label: 'Büro' })
   })
+
+  // Review #1620: an emptied field falls back to the new default instead of blocking the update.
+  it('lets a field with a default or an optional one stay empty', async () => {
+    api.httpApiProfilePreview.mockResolvedValue({
+      data: preview({ affected_bindings: [], objects: [], missing_values: ['site', 'note', 'token'] }),
+    })
+    const fields = {
+      name: 'Defaults',
+      instance_fields: {
+        site: { type: 'integer', required: false, default: 42 },
+        note: { type: 'string', required: false },
+        token: { type: 'string', default: 'abc' },
+      },
+    }
+    const wrapper = await mountIt()
+    await choose(wrapper, JSON.stringify(fields))
+    const field = name => wrapper.find(`[data-testid="http-api-value-${name}"]`)
+    expect(field('site').attributes('placeholder')).toBe('42')
+    expect(field('note').attributes('placeholder')).toBe('')
+    const applyButton = () => wrapper.find('[data-testid="http-api-apply"]')
+    expect(applyButton().attributes('disabled')).toBeUndefined()
+
+    api.httpApiApplyProfile.mockResolvedValue({ data: { preview: preview(), created: 0, errors: [] } })
+    await applyButton().trigger('click')
+    await flushPromises()
+    expect(api.httpApiApplyProfile.mock.lastCall[1].values).toStrictEqual({ site: null, note: null, token: null })
+  })
+
+  it('still asks for a required field without a default', async () => {
+    api.httpApiProfilePreview.mockResolvedValue({ data: preview({ affected_bindings: [], objects: [], missing_values: ['site'] }) })
+    const wrapper = await mountIt()
+    await choose(wrapper, JSON.stringify({ name: 'Required', instance_fields: { site: { type: 'integer' } } }))
+    expect(wrapper.find('[data-testid="http-api-apply"]').attributes('disabled')).toBeDefined()
+  })
 })
 
 describe('HttpApiProfileSharing test data (#1627)', () => {
