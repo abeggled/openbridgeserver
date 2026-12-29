@@ -541,9 +541,12 @@ class HttpApiAdapter(AdapterBase):
             await self._set_error(group.key, hold[1])
             next_fetch = max(next_fetch, hold[0])
         failures = 0
+        # The time the last value was evaluated for. A sleep may end a moment before it: the next
+        # boundary counts from there, or the slot just delivered would come again (review #1619).
+        evaluated_for = _now()
         while True:
             now = _now()
-            boundary = self._next_reevaluation(group, now)
+            boundary = self._next_reevaluation(group, max(now, evaluated_for))
             wake = next_fetch if boundary is None else min(boundary, next_fetch)
             refetch = wake >= next_fetch
             if wake > now:
@@ -551,7 +554,8 @@ class HttpApiAdapter(AdapterBase):
             if not refetch:
                 # The stored answer, at a slot boundary or midnight. Evaluated for the boundary itself:
                 # a sleep that ends a moment early must not deliver the slot that just ended again.
-                await self._deliver(group, max(_now(), wake))
+                evaluated_for = max(_now(), wake)
+                await self._deliver(group, evaluated_for)
                 continue
             # The templates rendered once already; only ${date.*} can move, and that never fails.
             # Rendered for the time the fetch was due: a sleep that ends a moment before midnight must
@@ -568,7 +572,8 @@ class HttpApiAdapter(AdapterBase):
                 # A slot boundary that was due with the fetch, or passed while it ran: the stored answer
                 # still knows the new slot (review #1619).
                 if boundary is not None and boundary <= max(wake, _now()):
-                    await self._deliver(group, max(_now(), boundary))
+                    evaluated_for = max(_now(), boundary)
+                    await self._deliver(group, evaluated_for)
                 await self._set_error(group.key, exc)
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
                     delay = max(interval, exc.retry_after or 0.0)
@@ -582,9 +587,14 @@ class HttpApiAdapter(AdapterBase):
             group.fetch_error = None
             group.body = body
             self._holds.pop(fingerprint, None)
-            await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
-            # A value path with ${date.*} reads the answer for the same day the request asked for.
-            await self._deliver(group, max(_now(), due))
+            # Stored for the time the request was rendered for: whoever renders it again from
+            # fetched_at, e.g. the test data export, gets the request that was sent (review #1629).
+            await self._cache.store(group.key, CachedResponse(fingerprint, due, body))
+            evaluated_for = max(_now(), due)
+            # An answer to a request that named a date is read for that date, also when it arrives after
+            # midnight (review #1619). Without a date in the request, the answer is read for now.
+            dated = due if group.capability.request_uses_date() else None
+            await self._deliver(group, evaluated_for, date_at=dated)
             next_fetch = _now() + interval
 
     def _next_reevaluation(self, group: PollGroup, now: float) -> float | None:
@@ -597,7 +607,7 @@ class HttpApiAdapter(AdapterBase):
             times.append(boundary)
         return min(times, default=None)
 
-    def _evaluate(self, group: PollGroup, body: bytes, now: float) -> Any:
+    def _evaluate(self, group: PollGroup, body: bytes, now: float, date_at: float | None = None) -> Any:
         capability = group.capability
         if capability.response == "text":
             try:
@@ -608,7 +618,7 @@ class HttpApiAdapter(AdapterBase):
             data = json.loads(body)
         except (ValueError, RecursionError):
             raise FetchError("httpApiInvalidJson", "The answer is no JSON") from None
-        context = self._context(group.params, now)
+        context = self._context(group.params, now if date_at is None else date_at)
         if capability.current_slot is not None:
             data, path = self._current_entry(group, data, context, now)
         else:
@@ -640,10 +650,10 @@ class HttpApiAdapter(AdapterBase):
             raise FetchError("httpApiNoCurrentData", "No entry of the series covers the current time: no current data")
         return slot.entry, render_text(selector.value, context)
 
-    async def _deliver(self, group: PollGroup, now: float | None = None) -> None:
+    async def _deliver(self, group: PollGroup, now: float | None = None, *, date_at: float | None = None) -> None:
         assert group.body is not None
         try:
-            value = self._evaluate(group, group.body, _now() if now is None else now)
+            value = self._evaluate(group, group.body, _now() if now is None else now, date_at)
         except FetchError as exc:
             await self._set_error(group.key, exc)
             if exc.code == "httpApiNoCurrentData":

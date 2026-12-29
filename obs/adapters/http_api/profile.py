@@ -373,6 +373,10 @@ class Capability(BaseModel):
         """Whether the value paths move on at midnight."""
         return any(ref.startswith("date.") for text in self.value_paths() for ref in placeholders(text))
 
+    def request_uses_date(self) -> bool:
+        """Whether the request names a date: its answer then belongs to that date."""
+        return any(ref.startswith("date.") for text in self.request.query.values() for ref in placeholders(text))
+
 
 class HttpApiProfile(BaseModel):
     model_config = _STRICT
