@@ -89,6 +89,7 @@ def test_trmnl_fresh_device_and_changed_image(build_client, setup_path):
 def test_optional_routes_and_device_validation(build_client):
     disabled, _ = build_client(enabled=False)
     assert disabled.get("/api/setup", headers=_DEVICE).status_code == 404
+    assert disabled.get("/api/trmnl/image").status_code == 404
     gated, _ = build_client(needs_owner=True)
     assert gated.get("/api/setup", headers=_DEVICE).status_code == 503
     client, _ = build_client()

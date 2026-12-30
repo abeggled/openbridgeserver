@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
-import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,10 +15,12 @@ from fastapi import APIRouter, Header, HTTPException, Response
 from fastapi.responses import JSONResponse
 
 from obs.config import TrmnlSettings
+from obs.db.database import Database, get_db
+from obs.eink import Display, DisplaySettings, normalize_mac, page_is_renderable, read_display_settings
+from obs.eink_render import DisplayRenderer
 
 _IMAGE_PATH = "/api/trmnl/image"
 _MAX_IMAGE_BYTES = 750_000
-_MAC_ADDRESS = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|[0-9a-f]{12}", re.ASCII | re.IGNORECASE)
 _NO_CACHE = {"Cache-Control": "no-store"}
 
 
@@ -65,28 +67,55 @@ def _read_screen(path: Path) -> Screen:
 
 
 def _device_id(header: str) -> str:
-    if not _MAC_ADDRESS.fullmatch(header):
-        raise HTTPException(400, "TRMNL request requires a MAC address in the ID header")
-    return header.replace(":", "").upper()
+    try:
+        return normalize_mac(header)
+    except ValueError as exc:
+        raise HTTPException(400, "TRMNL request requires a MAC address in the ID header") from exc
 
 
-def create_router(settings: TrmnlSettings, secret: str) -> APIRouter:
+async def _managed_settings() -> tuple[Database | None, DisplaySettings | None]:
+    try:
+        db = get_db()
+    except RuntimeError:
+        return None, None
+    return db, await read_display_settings(db)
+
+
+def create_router(settings: TrmnlSettings, secret: str, renderer: DisplayRenderer) -> APIRouter:
     router = APIRouter(include_in_schema=False)
-    image_url = f"{settings.base_url}{_IMAGE_PATH}"
 
     def api_key(mac: str) -> str:
         payload = f"obs:trmnl:device:{mac}".encode()
         return hmac.digest(secret.encode(), payload, "sha256").hex()[:32]
 
-    def authenticate(device: str, token: str) -> None:
-        expected = api_key(_device_id(device))
-        if not hmac.compare_digest(token.encode(), expected.encode()):
+    def authenticate(mac: str, token: str) -> None:
+        if not hmac.compare_digest(token.encode(), api_key(mac).encode()):
             raise HTTPException(403, "Invalid TRMNL device token")
+
+    async def resolve(device: str, *, needs_page: bool = True) -> tuple[str, str, Display | None]:
+        db, managed = await _managed_settings()
+        base_url = settings.base_url if managed is None else managed.base_url
+        if not base_url:
+            raise HTTPException(404, "TRMNL is not configured")
+        mac = _device_id(device)
+        profile = None
+        if managed is not None:
+            renderer.discard_unconfigured(managed.devices)
+            profile = next((item for item in managed.devices if item.mac == mac), None)
+            if profile is None:
+                raise HTTPException(403, "TRMNL device is not configured")
+            if needs_page and not await page_is_renderable(db, profile.page_id):
+                raise HTTPException(403, "Visu page is not available for rendering")
+        return mac, f"{base_url}{_IMAGE_PATH}", profile
 
     @router.get("/api/setup")
     @router.get("/api/setup/")
-    def setup(device: Annotated[str, Header(alias="ID")] = "") -> JSONResponse:
-        mac = _device_id(device)
+    async def setup(device: Annotated[str, Header(alias="ID")] = "") -> JSONResponse:
+        mac, image_url, profile = await resolve(device)
+        if profile is not None:
+            rendered, _ = renderer.get(profile, refresh=True)
+            if rendered is None:
+                image_url = ""
         return JSONResponse(
             {
                 "status": 200,
@@ -101,14 +130,26 @@ def create_router(settings: TrmnlSettings, secret: str) -> APIRouter:
         )
 
     @router.get("/api/display")
-    def display(
+    async def display(
         device: Annotated[str, Header(alias="ID")] = "",
         token: Annotated[str, Header(alias="Access-Token")] = "",
         width: Annotated[int | None, Header()] = None,
         height: Annotated[int | None, Header()] = None,
     ) -> JSONResponse:
-        authenticate(device, token)
-        screen = _read_screen(settings.image_path)
+        mac, image_url, profile = await resolve(device)
+        authenticate(mac, token)
+        refresh_rate = settings.refresh_rate
+        if profile is None:
+            screen = await asyncio.to_thread(_read_screen, settings.image_path)
+        else:
+            refresh_rate = profile.refresh_rate
+            if (width is not None and width != profile.width) or (height is not None and height != profile.height):
+                raise HTTPException(503, "TRMNL image dimensions do not match the device")
+            rendered, created_at = renderer.get(profile, refresh=True)
+            if rendered is None:
+                return JSONResponse({"status": 202, "refresh_rate": 60}, headers=_NO_CACHE)
+            fingerprint = hashlib.sha256(rendered.data).hexdigest()[:6]
+            screen = Screen(rendered.data, rendered.media_type, profile.width, profile.height, f"screen-000000-{fingerprint}-{created_at:010d}")
         if (width is not None and width != screen.width) or (height is not None and height != screen.height):
             raise HTTPException(503, "TRMNL image dimensions do not match the device")
         if (screen.width, screen.height) == (800, 480) and len(screen.data) > 90_000:
@@ -119,7 +160,7 @@ def create_router(settings: TrmnlSettings, secret: str) -> APIRouter:
                 "image_url": image_url,
                 "image_url_timeout": 30,
                 "filename": screen.filename,
-                "refresh_rate": settings.refresh_rate,
+                "refresh_rate": refresh_rate,
                 "reset_firmware": False,
                 "update_firmware": False,
                 "special_function": "none",
@@ -128,17 +169,28 @@ def create_router(settings: TrmnlSettings, secret: str) -> APIRouter:
         )
 
     @router.get(_IMAGE_PATH)
-    def image() -> Response:
-        screen = _read_screen(settings.image_path)
-        return Response(screen.data, media_type=screen.media_type, headers=_NO_CACHE)
+    async def image(device: Annotated[str, Header(alias="ID")] = "", token: Annotated[str, Header(alias="Access-Token")] = "") -> Response:
+        _, managed = await _managed_settings()
+        if managed is None:
+            if not settings.base_url:
+                raise HTTPException(404, "TRMNL is not configured")
+            screen = await asyncio.to_thread(_read_screen, settings.image_path)
+            return Response(screen.data, media_type=screen.media_type, headers=_NO_CACHE)
+        mac, _, profile = await resolve(device)
+        authenticate(mac, token)
+        rendered, _ = renderer.get(profile, refresh=False)
+        if rendered is None:
+            raise HTTPException(503, "Visu image is not ready")
+        return Response(rendered.data, media_type=rendered.media_type, headers=_NO_CACHE)
 
     @router.post("/api/log")
     @router.post("/api/logs")
-    def logs(
+    async def logs(
         device: Annotated[str, Header(alias="ID")] = "",
         token: Annotated[str, Header(alias="Access-Token")] = "",
     ) -> Response:
-        authenticate(device, token)
+        mac, _, _ = await resolve(device, needs_page=False)
+        authenticate(mac, token)
         return Response(status_code=204)
 
     return router
