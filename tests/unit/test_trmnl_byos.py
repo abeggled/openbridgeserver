@@ -50,10 +50,11 @@ def build_client(monkeypatch, tmp_path):
     return build
 
 
-def test_trmnl_fresh_device_and_changed_image(build_client):
+@pytest.mark.parametrize("setup_path", ["/api/setup", "/api/setup/"])
+def test_trmnl_fresh_device_and_changed_image(build_client, setup_path):
     client, image = build_client()
     image.write_bytes(_bmp())
-    reply = client.get("/api/setup", headers=_DEVICE, follow_redirects=False)
+    reply = client.get(setup_path, headers=_DEVICE, follow_redirects=False)
     assert reply.status_code == 200
     assert reply.headers["cache-control"] == "no-store"
     setup = reply.json()

@@ -84,6 +84,7 @@ def create_router(settings: TrmnlSettings, secret: str) -> APIRouter:
             raise HTTPException(403, "Invalid TRMNL device token")
 
     @router.get("/api/setup")
+    @router.get("/api/setup/")
     def setup(device: Annotated[str, Header(alias="ID")] = "") -> JSONResponse:
         mac = _device_id(device)
         return JSONResponse(
