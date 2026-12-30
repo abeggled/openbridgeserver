@@ -219,3 +219,48 @@ def test_weather_ignores_expired_alerts_and_unknown_sun_times():
     card = widget_card(definition, {}, payload, "de-DE", "de")
     assert card.lines == ()
     assert card.attribution == "Open-Meteo.com (CC BY 4.0)"
+
+
+@pytest.mark.parametrize(
+    ("language", "today", "tomorrow", "target", "mode", "state", "condition"),
+    [
+        ("de", "Heute", "Morgen", "°C Soll", "Komfort", "EIN", "Bedeckt"),
+        ("gsw", "Heute", "Morgen", "°C Soll", "Komfort", "EIN", "Bedeckt"),
+        ("en", "Today", "Tomorrow", "°C Target", "Comfort", "ON", "Overcast"),
+        ("fr", "Aujourd'hui", "Demain", "°C Consigne", "Confort", "MARCHE", "Couvert"),
+        ("it", "Oggi", "Domani", "°C Impostata", "Comfort", "ON", "Coperto"),
+        ("es", "Hoy", "Mañana", "°C Consigna", "Confort", "SÍ", "Cubierto"),
+        ("unknown", "Today", "Tomorrow", "°C Target", "Comfort", "ON", "Overcast"),
+    ],
+)
+def test_widgets_use_the_configured_language(language, today, tomorrow, target, mode, state, condition):
+    from datetime import UTC
+
+    agenda = widget("Terminliste", {"sources": [{"datapoint_id": "calendar"}], "show_empty_days": True})
+    card = widget_card(agenda, {}, None, "de-CH", language, now=datetime(2027, 1, 4, 12, tzinfo=UTC))
+    assert [day.label for day in card.agenda[:2]] == [today, tomorrow]
+    thermostat = widget("RTR", {"mode_dp_id": "mode"}, "target")
+    gauge = widget_card(thermostat, {"target": Reading(21), "mode": Reading(1)}, None, "de-CH", language).thermostat
+    assert (gauge.target_label, gauge.mode) == (target, mode)
+    value = widget("ValueDisplay", {}, "switch")
+    assert widget_card(value, {"switch": Reading(True)}, None, "de-CH", language).value == state
+    weather = widget_card(widget("Wetter", {}), {}, {"current": {"weather_code": 3}}, "de-CH", language)
+    assert weather.lines == (condition,)
+
+
+def test_thermostat_without_known_mode_shows_none():
+    readings = {"target": Reading(21), "mode": Reading(1)}
+    hidden = widget("RTR", {"mode_dp_id": "mode", "show_modes": False}, "target")
+    assert widget_card(hidden, readings, None, "de-DE", "de").thermostat.mode == ""
+    unknown = widget("RTR", {"mode_dp_id": "mode"}, "target")
+    assert widget_card(unknown, readings | {"mode": Reading(99)}, None, "de-DE", "de").thermostat.mode == ""
+
+
+def test_every_text_is_translated_into_every_language():
+    from obs.datetime_format import SUPPORTED_LANGUAGES
+    from obs.eink_i18n import _LABELS, label
+
+    for key in _LABELS:
+        for language in SUPPORTED_LANGUAGES:
+            text = label(key, language)
+            assert text and ("{n}" in text) == (key == "no_events")

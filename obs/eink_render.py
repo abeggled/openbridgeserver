@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -12,17 +13,30 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from math import cos, radians, sin
+from pathlib import Path
 from uuid import UUID
 
 from obs.core.registry import get_registry
 from obs.db.database import Database, get_db
 from obs.eink import Display, page_is_renderable
+from obs.eink_i18n import label as translate
 from obs.eink_weather_icons import weather_symbol
 from obs.eink_widgets import SUPPORTED_WIDGETS, Card, Reading, calendar_sources, count, widget_card
 from obs.models.visu import PageConfig, WidgetInstance
 from obs.regional_format import resolve_region_format
 
 logger = logging.getLogger(__name__)
+
+# Shipped with OBS: the host may have no fonts at all, and Pillow's built-in one lacks umlauts.
+_FONT_DIR = Path(__file__).parent / "assets" / "fonts"
+_LINE_BREAKS = re.compile(r"[\t\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
+
+# The firmware gives up on /api/display after 15 s. A weather provider gets less than the
+# time a request waits, so an unreachable one does not cost the page its current values.
+FRAME_WAIT_SECONDS = 8.0
+_WEATHER_TIMEOUT_SECONDS = 6.0
+# Every poll shows current values; only repeated requests in quick succession share a frame.
+_MIN_RENDER_INTERVAL = 30
 
 
 @dataclass(frozen=True)
@@ -74,13 +88,20 @@ def _read_data(widgets: list[WidgetInstance]) -> dict[str, Reading]:
 def _font(size: int, bold: bool = False):
     from PIL import ImageFont
 
-    try:
-        return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)
-    except OSError:
-        return ImageFont.load_default(size=size)
+    return ImageFont.truetype(_FONT_DIR / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"), size)
+
+
+def _line_height(size: int) -> int:
+    return max(10, round(size * 1.25))
+
+
+def _single_line(text: str) -> str:
+    """Pillow cannot measure or anchor text that contains line breaks."""
+    return _LINE_BREAKS.sub(" ", text)
 
 
 def _ellipsize(text: str, font, width: int) -> str:
+    text = _single_line(text)
     if font.getlength(text) <= width:
         return text
     left, right = 0, len(text)
@@ -118,6 +139,8 @@ def _draw_weather_card(canvas, draw, bounds: tuple[int, int, int, int], card: Ca
         draw.text((x, y), _ellipsize(text, font, available), fill=0, font=font, anchor="mt" if centered else "lt")
 
     title_height = heading_font.size + 4 if card.title else 0
+    if top + title_height + value_font.size > bottom:
+        title_height = 0
     if title_height:
         label(left, top, card.title, heading_font, width)
     current_y = top + title_height
@@ -222,10 +245,10 @@ def _draw_agenda(draw, bounds: tuple[int, int, int, int], card: Card, scale: flo
     font = _font(max(8, round(15 * scale)))
     bold = _font(font.size, True)
     step = round(font.size * 1.35)
-    date_space = min(width // 2, round(max(bold.getlength(day.label) for day in card.agenda)) + 7)
+    date_space = min(width // 2, round(max(bold.getlength(_single_line(day.label)) for day in card.agenda)) + 7)
     event_width = width - date_space
     y = top
-    if card.title:
+    if card.title and y + step + 3 + font.size <= bottom:
         draw.text((left, y), _ellipsize(card.title, bold, width), fill=0, font=bold, anchor="lt")
         y += step + 3
     for day in card.agenda:
@@ -264,28 +287,45 @@ def _draw_card(canvas, draw, box: tuple[int, int, int, int], card: Card, scale: 
         gauge = card.thermostat
         card = Card(card.title, f"{gauge.target} {gauge.target_label}", (f"{gauge.actual_label}: {gauge.actual}",))
 
+    def pixels(size: int) -> int:
+        return max(8, round(size * scale))
+
     def draw_line(text: str, size: int, *, bold: bool = False) -> None:
         nonlocal y
-        font = _font(max(8, round(size * scale)), bold)
-        line_height = max(10, round(font.size * 1.25))
-        if y + line_height > bottom - padding:
+        font = _font(size, bold)
+        if y + size > bottom - padding:
             return
         text = _ellipsize(text, font, width)
         offset = {"center": (width - font.getlength(text)) / 2, "right": width - font.getlength(text)}.get(card.align, 0)
         draw.text((left + padding + offset, y), text, fill=0, font=font, anchor="lt")
-        y += line_height
+        y += _line_height(size)
 
     if card.text is not None:
-        font = _font(max(8, round(card.text_size * scale)))
-        for line in _wrap(card.text, font, width):
-            draw_line(line, card.text_size)
+        size = pixels(card.text_size)
+        for line in _wrap(card.text, _font(size), width):
+            draw_line(line, size)
+        return
+    title_size, value_size = pixels(14), pixels(28)
+    available = bottom - padding - y
+    below_title = available - _line_height(title_size)
+    if card.title and card.value and below_title < min(title_size, value_size):
+        # Too low for two lines: the label shares one with the value, which comes first.
+        value_size = max(8, min(value_size, available))
+        title_size = min(title_size, value_size)
+        if available >= value_size:
+            value_font, title_font = _font(value_size, True), _font(title_size)
+            value = _ellipsize(card.value, value_font, width)
+            value_width = value_font.getlength(value)
+            title = _ellipsize(card.title, title_font, width - round(value_width) - title_size)
+            draw.text((left + padding, y), title, fill=0, font=title_font, anchor="lt")
+            draw.text((right - padding - value_width, y), value, fill=0, font=value_font, anchor="lt")
         return
     if card.title:
-        draw_line(card.title, 14)
+        draw_line(card.title, title_size)
     if card.value:
-        draw_line(card.value, 28, bold=True)
+        draw_line(card.value, max(8, min(value_size, bottom - padding - y)), bold=True)
     for line in card.lines:
-        draw_line(line, card.text_size)
+        draw_line(line, pixels(card.text_size))
 
 
 def draw_page(display: Display, page: PageConfig, cards: list[tuple[WidgetInstance, Card]]) -> RenderedImage:
@@ -315,6 +355,28 @@ def draw_page(display: Display, page: PageConfig, cards: list[tuple[WidgetInstan
             continue
         box = (left + gap, top + gap, right - gap - 1, bottom - gap - 1)
         _draw_card(canvas, draw, box, card, scale, outline=widget.config.get("chrome_variant") != "flat")
+    return _encode(display, canvas)
+
+
+def draw_notice(display: Display, message: str) -> RenderedImage:
+    """Tell the person at the panel why no Visu page is shown yet."""
+    from PIL import Image, ImageDraw
+
+    canvas = Image.new("L", (display.width, display.height), color=255)
+    draw = ImageDraw.Draw(canvas)
+    size = max(8, min(display.width, display.height) // 18)
+    font, bold = _font(size), _font(round(size * 1.4), True)
+    width = display.width * 9 // 10
+    lines = [("open bridge server", font), (display.name, bold), *((line, font) for line in _wrap(message, font, width))]
+    y = max(0, (display.height - sum(_line_height(line_font.size) for _, line_font in lines)) // 2)
+    for text, line_font in lines:
+        draw.text((display.width / 2, y), _ellipsize(text, line_font, width), fill=0, font=line_font, anchor="mt")
+        y += _line_height(line_font.size)
+    return _encode(display, canvas)
+
+
+def _encode(display: Display, canvas) -> RenderedImage:
+    from PIL import Image
 
     output = io.BytesIO()
     monochrome = canvas.convert("1", dither=Image.Dither.NONE)
@@ -332,6 +394,15 @@ class _CacheEntry:
     created_at: int = 0
     due: float = 0
     task: asyncio.Task | None = None
+    failed: bool = False
+    announced: RenderedImage | None = None
+
+
+@dataclass(frozen=True)
+class Frame:
+    image: RenderedImage
+    created_at: int
+    refresh_rate: int
 
 
 @dataclass(frozen=True)
@@ -363,28 +434,54 @@ class DisplayRenderer:
             entry.task = asyncio.create_task(self._render(entry))
         return entry.image, entry.created_at
 
+    async def frame(self, device: Display) -> Frame:
+        """Return an up-to-date image, or a notice while there is none."""
+        self.get(device, refresh=True)
+        entry = self._entries[device.mac]
+        if entry.task:
+            await asyncio.wait({entry.task}, timeout=FRAME_WAIT_SECONDS)
+        if entry.image is not None:
+            frame = Frame(entry.image, entry.created_at, device.refresh_rate)
+        else:
+            row = await get_db().fetchone("SELECT value FROM app_settings WHERE key = 'language'")
+            message = translate("page_failed" if entry.failed else "page_pending", row["value"] if row else "de")
+            notice = await asyncio.to_thread(draw_notice, device, message)
+            frame = Frame(notice, 0, min(device.refresh_rate, 300) if entry.failed else 60)
+        entry.announced = frame.image
+        return frame
+
+    def announced(self, device: Display) -> RenderedImage | None:
+        """The image the device was last told about.
+
+        The firmware caches images by file name, so the download must match the
+        announcement even if a newer render finished in between.
+        """
+        entry = self._entries.get(device.mac)
+        return (entry.announced or entry.image) if entry else None
+
     async def _weather_data(self, url: str, seconds: int) -> object:
         from fastapi import HTTPException
 
         from obs.api.v1.weather import fetch_weather_data
 
-        async with self._weather_limit:
-            previous = self._weather.pop(url, None)
-            now = time.monotonic()
-            if previous is not None and previous.due > now:
-                self._weather[url] = previous
-                return previous.payload
-            try:
+        previous = self._weather.get(url)
+        if previous is not None and previous.due > time.monotonic():
+            self._weather.move_to_end(url)
+            return previous.payload
+        try:
+            # Includes the wait for a free slot, so many slow providers cannot add up.
+            async with asyncio.timeout(_WEATHER_TIMEOUT_SECONDS), self._weather_limit:
                 payload = await fetch_weather_data(url)
-                entry = _WeatherEntry(time.monotonic() + seconds, payload)
-            except (HTTPException, OSError):
-                # A provider outage must leave the other widgets and their current values visible.
-                logger.warning("Could not update weather for an e-ink display")
-                entry = _WeatherEntry(time.monotonic() + 30, previous.payload if previous else None)
-            self._weather[url] = entry
-            if len(self._weather) > 128:
-                self._weather.popitem(last=False)
-            return entry.payload
+            entry = _WeatherEntry(time.monotonic() + seconds, payload)
+        except (HTTPException, OSError):  # TimeoutError is an OSError
+            # A provider outage must leave the other widgets and their current values visible.
+            logger.warning("Could not update weather for an e-ink display")
+            entry = _WeatherEntry(time.monotonic() + 30, previous.payload if previous else None)
+        self._weather[url] = entry
+        self._weather.move_to_end(url)
+        if len(self._weather) > 128:
+            self._weather.popitem(last=False)
+        return entry.payload
 
     async def _read_cards(self, db: Database, page: PageConfig) -> list[tuple[WidgetInstance, Card]]:
         settings = await db.fetchall("SELECT key, value FROM app_settings WHERE key IN ('language', 'region_format', 'timezone')")
@@ -433,10 +530,12 @@ class DisplayRenderer:
                 if image != entry.image:
                     entry.image = image
                     entry.created_at = int(time.time())
-            entry.due = time.monotonic() + entry.config.refresh_rate
+            entry.failed = False
+            entry.due = time.monotonic() + _MIN_RENDER_INTERVAL
         except Exception:
             logger.exception("Could not render e-ink Visu page %s", entry.config.page_id)
-            entry.due = time.monotonic() + 30
+            entry.failed = True
+            entry.due = time.monotonic() + _MIN_RENDER_INTERVAL
         finally:
             entry.task = None
 

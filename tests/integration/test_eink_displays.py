@@ -108,14 +108,40 @@ async def test_missing_or_removed_page_does_not_expose_a_screen(client, auth_hea
     assert (await client.get("/api/trmnl/image", headers=DEVICE)).status_code == 403
 
 
-async def test_configured_image_reports_when_first_frame_is_pending(client, auth_headers, monkeypatch, clean_displays):
-    monkeypatch.setattr("obs.eink_render.DisplayRenderer.get", lambda *_args, **_kwargs: (None, 0))
+async def test_display_shows_a_notice_until_the_page_can_be_rendered(client, auth_headers, monkeypatch, clean_displays):
+    image_module = pytest.importorskip("PIL.Image")
+
+    def broken(*_args):
+        raise RuntimeError("broken page")
+
     page_id = await create_page(client, auth_headers, "public")
     config = {"base_url": "http://obs.lan:8080", "devices": [{"mac": DEVICE["ID"], "name": "Flur", "page_id": page_id}]}
     assert (await client.put(URL, json=config, headers=auth_headers)).status_code == 200
-    setup = await client.get("/api/setup", headers=DEVICE)
-    device_headers = {**DEVICE, "Access-Token": setup.json()["api_key"]}
-    assert (await client.get("/api/trmnl/image", headers=device_headers)).status_code == 503
+    with monkeypatch.context() as patch:
+        patch.setattr("obs.eink_render.draw_page", broken)
+        setup = await client.get("/api/setup", headers=DEVICE)
+        assert setup.json()["image_url"] == ""
+        device_headers = {**DEVICE, "Access-Token": setup.json()["api_key"]}
+        # Nothing has been announced to the device yet.
+        assert (await client.get("/api/trmnl/image", headers=device_headers)).status_code == 503
+        display = await client.get("/api/display", headers=device_headers)
+    # Status 202 would make the firmware show its registration screen.
+    assert display.status_code == 200 and display.json()["status"] == 0
+    assert display.json()["refresh_rate"] == 300
+    image = await client.get("/api/trmnl/image", headers=device_headers)
+    assert image.status_code == 200 and image.headers["content-type"] == "image/bmp"
+    with image_module.open(io.BytesIO(image.content)) as notice:
+        assert notice.size == (800, 480) and notice.getextrema() == (0, 255)
+
+
+async def test_yaml_address_with_a_path_does_not_break_the_settings(client, auth_headers, monkeypatch, clean_displays):
+    from obs.config import TrmnlSettings, get_settings
+
+    monkeypatch.setattr(get_settings(), "trmnl", TrmnlSettings(base_url="http://obs.lan/obs"))
+    result = await client.get(URL, headers=auth_headers)
+    assert result.status_code == 200 and result.json() == {"base_url": None, "devices": []}
+    monkeypatch.setattr(get_settings(), "trmnl", TrmnlSettings(base_url="http://obs.lan:8080"))
+    assert (await client.get(URL, headers=auth_headers)).json()["base_url"] == "http://obs.lan:8080"
 
 
 async def test_import_validates_and_restores_eink_settings(client, auth_headers, clean_displays):

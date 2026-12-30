@@ -1,2 +1,0 @@
-# Optional Pillow renderer for e-ink displays.
-Pillow>=11,<14

@@ -16,6 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from obs.datetime_format import format_datetime
+from obs.eink_i18n import label as translate
 from obs.models.visu import WidgetInstance
 from obs.regional_format import format_number
 
@@ -98,7 +99,7 @@ def _value(value: Any, decimals: Any, region: str, language: str) -> str:
     if value is None:
         return EMPTY
     if isinstance(value, bool):
-        return ("EIN" if value else "AUS") if language == "de" else ("ON" if value else "OFF")
+        return translate("on" if value else "off", language)
     if isinstance(value, (int, float)):
         return format_number(value, region, decimals=count(decimals, 1, 0, 12))
     return _text(value) or EMPTY
@@ -202,21 +203,21 @@ def _weather_condition(current: dict, language: str) -> str:
         return _text(conditions[0].get("description"))
     code = count(current.get("weather_code"), -1, -1, 99)
     categories = {
-        0: ("Klar", "Clear"),
-        1: ("Überwiegend klar", "Mainly clear"),
-        2: ("Teilweise bewölkt", "Partly cloudy"),
-        3: ("Bedeckt", "Overcast"),
-        48: ("Nebel", "Fog"),
-        57: ("Nieselregen", "Drizzle"),
-        67: ("Regen", "Rain"),
-        77: ("Schnee", "Snow"),
-        82: ("Schauer", "Showers"),
-        86: ("Schneeschauer", "Snow showers"),
-        99: ("Gewitter", "Thunderstorms"),
+        0: "clear",
+        1: "mainly_clear",
+        2: "partly_cloudy",
+        3: "overcast",
+        48: "fog",
+        57: "drizzle",
+        67: "rain",
+        77: "snow",
+        82: "showers",
+        86: "snow_showers",
+        99: "thunderstorms",
     }
     if code < 0:
         return ""
-    return next(labels[language != "de"] for maximum, labels in categories.items() if code <= maximum)
+    return translate(next(key for maximum, key in categories.items() if code <= maximum), language)
 
 
 def _timezone(name: Any):
@@ -239,13 +240,13 @@ def _weather_time(value: Any, zone: Any, pattern: str, language: str) -> str:
 
 
 _METRICS = (
-    ("feels_like", True, "apparent_temperature", "feels_like", "Gefühlt", "Feels like", "temperature"),
-    ("humidity", True, "relative_humidity_2m", "humidity", "Feuchte", "Humidity", "%"),
-    ("wind", True, "wind_speed_10m", "wind_speed", "Wind", "Wind", "speed"),
-    ("pressure", False, "pressure_msl", "pressure", "Druck", "Pressure", "hPa"),
-    ("uvi", False, "uv_index", "uvi", "UV", "UV", ""),
-    ("clouds", False, "cloud_cover", "clouds", "Wolken", "Clouds", "%"),
-    ("visibility", False, "visibility", "visibility", "Sicht", "Visibility", "m"),
+    ("feels_like", True, "apparent_temperature", "feels_like", "temperature"),
+    ("humidity", True, "relative_humidity_2m", "humidity", "%"),
+    ("wind", True, "wind_speed_10m", "wind_speed", "speed"),
+    ("pressure", False, "pressure_msl", "pressure", "hPa"),
+    ("uvi", False, "uv_index", "uvi", ""),
+    ("clouds", False, "cloud_cover", "clouds", "%"),
+    ("visibility", False, "visibility", "visibility", "m"),
 )
 
 
@@ -333,7 +334,7 @@ def _weather_forecast(days: list[dict], zone: Any, config: dict, degree: str, la
 
 def _weather(widget: WidgetInstance, payload: Any, region: str, language: str) -> Card:
     config = widget.config
-    title = _text(config.get("label")) or widget.name or ("Wetter" if language == "de" else "Weather")
+    title = _text(config.get("label")) or widget.name or translate("weather", language)
     if not isinstance(payload, dict) or not isinstance(current := payload.get("current"), dict):
         return Card(title, EMPTY)
     if not config.get("label") and not widget.name and (zone_name := _text(payload.get("timezone"))):
@@ -349,23 +350,21 @@ def _weather(widget: WidgetInstance, payload: Any, region: str, language: str) -
     lines = []
     if condition := _weather_condition(current, language):
         lines.append(condition)
-    for option, default, meteo, owm, german, english, unit in _METRICS:
+    for option, default, meteo, owm, unit in _METRICS:
         value = current.get(meteo, current.get(owm))
         if config.get(f"show_{option}", default) is not True or type(value) not in (int, float):
             continue
         decimals = int(option in {"wind", "uvi", "visibility"})
         if option == "visibility":
             value, unit = value / 1000, "km"
-        lines.append(
-            _join(german if language == "de" else english, numeric(value, decimals), {"temperature": degree, "speed": speed}.get(unit, unit))
-        )
+        lines.append(_join(translate(option, language), numeric(value, decimals), {"temperature": degree, "speed": speed}.get(unit, unit)))
     days = _forecast_days(payload.get("daily"))
     zone = payload.get("timezone")
     if config.get("show_sunrise_sunset") is True:
         day = days[0] if days else {}
         times = [_weather_time(current.get(key, day.get(key)), zone, "HH:mm", language) for key in ("sunrise", "sunset")]
         if any(times):
-            lines.append(_join("Auf-/Untergang" if language == "de" else "Sunrise/sunset", *times))
+            lines.append(_join(translate("sun_times", language), *times))
     if config.get("show_alerts", True) is True and isinstance(payload.get("alerts"), list):
         now = time()
         for alert in payload["alerts"]:
@@ -389,19 +388,19 @@ def _weather(widget: WidgetInstance, payload: Any, region: str, language: str) -
 
 
 _HEATING_MODES = {
-    0: ("Auto", "Auto"),
-    1: ("Komfort", "Comfort"),
-    2: ("Standby", "Standby"),
-    3: ("Economy", "Economy"),
-    4: ("Frostschutz", "Frost protection"),
+    0: "mode_auto",
+    1: "mode_comfort",
+    2: "mode_standby",
+    3: "mode_economy",
+    4: "mode_frost",
 }
 _AC_MODES = {
-    0: ("Automatik", "Automatic"),
-    1: ("Heizen", "Heating"),
-    3: ("Kühlen", "Cooling"),
-    6: ("Aus", "Off"),
-    9: ("Nur Lüfter", "Fan only"),
-    14: ("Entfeuchten", "Dehumidifying"),
+    0: "mode_automatic",
+    1: "mode_heating",
+    3: "mode_cooling",
+    6: "mode_off",
+    9: "mode_fan",
+    14: "mode_dry",
 }
 
 
@@ -431,18 +430,17 @@ def _thermostat(widget: WidgetInstance, readings: Mapping[str, Reading], region:
 
     modes = _AC_MODES if config.get("variant") == "ac" else _HEATING_MODES
     mode = _finite(_reading(readings, config.get("mode_dp_id")).value)
-    labels = modes.get(mode, ("", "")) if config.get("show_modes", True) else ("", "")
-    target_label, actual_label = ("Soll", "Ist") if language == "de" else ("Target", "Actual")
+    mode_key = modes.get(mode) if config.get("show_modes", True) else None
     gauge = ThermostatGauge(
         _value(shown_target, decimals, region, language),
         _join(_value(shown_actual, decimals, region, language), unit) if shown_actual is not None else EMPTY,
-        _join(unit, target_label),
-        actual_label,
+        _join(unit, translate("target", language)),
+        translate("actual", language),
         f"{format_number(int(minimum) if int(minimum) == minimum else minimum, region)}°",
         f"{format_number(int(maximum) if int(maximum) == maximum else maximum, region)}°",
         fraction(target),
         fraction(shown_actual),
-        labels[language != "de"],
+        translate(mode_key, language) if mode_key else "",
     )
     return Card(_text(config.get("label")) or widget.name, thermostat=gauge)
 
@@ -492,7 +490,7 @@ def _agenda(widget: WidgetInstance, readings: Mapping[str, Reading], language: s
                 )
                 groups[day].append((start, text or EMPTY))
     if not sources:
-        return Card(name, lines=("Keine Kalenderquelle gewählt" if language == "de" else "No calendar source selected",))
+        return Card(name, lines=(translate("no_calendar", language),))
     pattern = _text(config.get("date_pattern")) or "EEE dd.MM.yy"
     separator = {"newline": None, "semicolon": "; ", "star": " * "}.get(_text(config.get("separator")), "; ")
     agenda = []
@@ -500,15 +498,15 @@ def _agenda(widget: WidgetInstance, readings: Mapping[str, Reading], language: s
         if not events and not config.get("show_empty_days"):
             continue
         if offset == 0:
-            label = "Heute" if language == "de" else "Today"
+            label = translate("today", language)
         elif offset == 1:
-            label = "Morgen" if language == "de" else "Tomorrow"
+            label = translate("tomorrow", language)
         else:
             label = format_datetime(datetime.combine(day, datetime.min.time()), pattern, language)
         texts = tuple(text for _, text in sorted(events, key=lambda event: event[0])) or (EMPTY,)
         agenda.append(AgendaDay(label, (separator.join(texts),) if separator is not None else texts, offset == 0))
     if not agenda:
-        return Card(name, lines=((f"Keine Termine in den nächsten {days} Tagen" if language == "de" else f"No events in the next {days} days"),))
+        return Card(name, lines=(translate("no_events", language).format(n=days),))
     return Card(name, agenda=tuple(agenda))
 
 

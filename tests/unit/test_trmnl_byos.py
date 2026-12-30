@@ -41,6 +41,7 @@ def build_client(monkeypatch, tmp_path):
     def build(*, enabled=True, needs_owner=False):
         image = tmp_path / "screen.bmp"
         settings = Settings(security={"jwt_secret": "unit-test-obs-secret-of-at-least-32-characters"})
+        settings.trmnl = TrmnlSettings()  # ignore a developer's own config.yaml
         if enabled:
             settings.trmnl = TrmnlSettings(base_url="http://obs.lan:8080/", image_path=image, refresh_rate=120)
         monkeypatch.setattr("obs.config._settings", settings)

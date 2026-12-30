@@ -68,6 +68,7 @@ open bridge verbindet verschiedene Gebäudetechnik-Protokolle zu einem einheitli
 19. [Einstellungen](#einstellungen)
 20. [Hilfsskripte](#hilfsskripte)
 21. [Visualisierung (Visu)](#visualisierung-visu)
+    - [e-Ink Displays](#e-ink-displays)
     - [Grundriss- und Anlagenschema-Widget](#grundriss--und-anlagenschema-widget)
 22. [Entwicklung](#entwicklung)
     - [Lokale Entwicklung mit PyCharm](#lokale-entwicklung-mit-pycharm)
@@ -1835,6 +1836,8 @@ Formatkonventionen und übersetzte Namen sind bewusst getrennt: **Trennzeichen, 
 
 **API-Schlüssel:** Schlüssel für die Anbindung externer Systeme erstellen und widerrufen
 
+**e-Ink Displays** (nur Administratoren): TRMNL-kompatible Displays einrichten, siehe [e-Ink Displays](#e-ink-displays)
+
 **Nutzungsstatistik** (nur Administratoren): Zustimmung zur anonymen Nutzungsstatistik, siehe [Telemetrie](#telemetrie-opt-in)
 
 **Sicherung:** Vollständige Konfiguration herunterladen oder einspielen
@@ -1920,6 +1923,15 @@ Das Skript läuft bei Einzelfehlern durch. Am Ende werden Anzahl der erfolgreich
 ## Visualisierung (Visu)
 
 Die Visu-Oberfläche ist eine separate Single-Page-App (erreichbar unter `/visu/`), mit der interaktive Bedienoberflächen — sogenannte **Visu-Seiten** — erstellt und im Vollbildmodus auf Displays oder Tablets angezeigt werden können. Jede Seite besteht aus frei platzierbaren Widgets, die Datenpunkte anzeigen oder steuern.
+
+### e-Ink Displays
+
+OBS kann eine Visu-Seite direkt an Displays mit TRMNL-Firmware ausliefern, lokal und ohne TRMNL-Cloud:
+
+1. Unter **Einstellungen → e-Ink Displays** die vom Display erreichbare OBS-Adresse eintragen und das Gerät mit MAC-Adresse, Auflösung, Aktualisierungsintervall und Visu-Seite anlegen. Die Seite muss öffentlich oder schreibgeschützt sein.
+2. Im WLAN-Portal des Displays dieselbe Adresse als **Custom Server** eintragen.
+
+OBS stellt die Widgets Wertanzeige, Info, Text, Wetter, Raumtemperaturregler und Terminliste in Schwarzweiß dar; andere Widgets bleiben leer. Einträge in der `config.yaml` sind dafür nicht nötig. Der optionale Abschnitt `trmnl` liefert stattdessen ein selbst erzeugtes Bild aus und gilt nur, solange unter **e-Ink Displays** noch nichts gespeichert wurde (siehe `config.example.yaml`).
 
 ### Grundriss- und Anlagenschema-Widget
 

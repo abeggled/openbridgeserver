@@ -142,14 +142,14 @@ def create_router(settings: TrmnlSettings, secret: str, renderer: DisplayRendere
         if profile is None:
             screen = await asyncio.to_thread(_read_screen, settings.image_path)
         else:
-            refresh_rate = profile.refresh_rate
             if (width is not None and width != profile.width) or (height is not None and height != profile.height):
                 raise HTTPException(503, "TRMNL image dimensions do not match the device")
-            rendered, created_at = renderer.get(profile, refresh=True)
-            if rendered is None:
-                return JSONResponse({"status": 202, "refresh_rate": 60}, headers=_NO_CACHE)
-            fingerprint = hashlib.sha256(rendered.data).hexdigest()[:6]
-            screen = Screen(rendered.data, rendered.media_type, profile.width, profile.height, f"screen-000000-{fingerprint}-{created_at:010d}")
+            # Never answer with status 202: the firmware takes it for an unregistered device.
+            frame = await renderer.frame(profile)
+            refresh_rate = frame.refresh_rate
+            fingerprint = hashlib.sha256(frame.image.data).hexdigest()[:6]
+            filename = f"screen-000000-{fingerprint}-{frame.created_at:010d}"
+            screen = Screen(frame.image.data, frame.image.media_type, profile.width, profile.height, filename)
         if (width is not None and width != screen.width) or (height is not None and height != screen.height):
             raise HTTPException(503, "TRMNL image dimensions do not match the device")
         if (screen.width, screen.height) == (800, 480) and len(screen.data) > 90_000:
@@ -178,7 +178,7 @@ def create_router(settings: TrmnlSettings, secret: str, renderer: DisplayRendere
             return Response(screen.data, media_type=screen.media_type, headers=_NO_CACHE)
         mac, _, profile = await resolve(device)
         authenticate(mac, token)
-        rendered, _ = renderer.get(profile, refresh=False)
+        rendered = renderer.announced(profile)
         if rendered is None:
             raise HTTPException(503, "Visu image is not ready")
         return Response(rendered.data, media_type=rendered.media_type, headers=_NO_CACHE)

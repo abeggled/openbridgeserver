@@ -68,3 +68,11 @@ update_check:
 # them off for good: nothing is sent and the Admin UI does not ask.
 # telemetry:
 #   enabled: false
+
+# Ready-made image for TRMNL-compatible e-ink displays. Not needed for displays
+# set up in the Admin UI (Settings → e-Ink Displays), and ignored as soon as
+# that tab has been saved once.
+# trmnl:
+#   base_url: http://192.168.1.20:8080   # OBS address reachable by the display
+#   image_path: /data/trmnl.bmp          # 1-bit BMP with 800 x 480 pixels, or PNG
+#   refresh_rate: 300                    # seconds, 60-86400
