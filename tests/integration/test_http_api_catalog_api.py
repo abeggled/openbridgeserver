@@ -515,3 +515,78 @@ async def test_the_export_keeps_the_answer_of_a_poll_due_at_midnight(client, aut
     assert resp.status_code == 200, resp.text
     assert [answer["body"] for answer in resp.json()["fixtures"]["answers"]] == [{"power": 26}]
     assert resp.json()["missing"] == []
+
+
+async def test_the_export_reads_an_answer_for_the_time_the_poll_read_it(client, auth_headers, monkeypatch, tmp_path):
+    """Review #1629: sent at 23:59:59 without a date, read at 00:00:01 for the new day, exported for the old one."""
+    import asyncio
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+    from zoneinfo import ZoneInfo
+
+    from obs.adapters.http_api import adapter as runtime
+    from obs.adapters.http_api import check
+    from obs.core.event_bus import DataValueEvent
+    from tests.adapters.conftest import make_binding
+
+    profile = copy.deepcopy(PROFILE)
+    profile["capabilities"]["power"]["value"] = "days.${date.today}"
+    instance_id = await _instance(client, auth_headers, profile)
+    clock = [datetime.fromisoformat("2026-12-25T23:59:59+01:00").timestamp()]
+    values = []
+    ready = asyncio.Event()
+
+    def upstream(_request):
+        clock[0] += 2
+        return httpx.Response(200, json={"days": {"2026-12-26": 26}})
+
+    async def publish(event):
+        if isinstance(event, DataValueEvent):
+            values.append((event.value, event.quality))
+
+    async def sleep(_delay):
+        ready.set()
+        await asyncio.Future()
+
+    bus = AsyncMock()
+    bus.publish.side_effect = publish
+    transport = httpx.MockTransport(upstream)
+    monkeypatch.setattr(runtime, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(runtime, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
+    monkeypatch.setattr(runtime, "_now", lambda: clock[0])
+    monkeypatch.setattr(runtime, "_sleep", sleep)
+    monkeypatch.setattr(runtime, "server_timezone", AsyncMock(return_value=ZoneInfo("Europe/Zurich")))
+    adapter = runtime.HttpApiAdapter(bus, await _config(instance_id), instance_id=instance_id)
+    await adapter.connect()
+    try:
+        await adapter.reload_bindings([make_binding({"capability": "power"})])
+        await asyncio.wait_for(ready.wait(), 3)
+    finally:
+        await adapter.disconnect()
+    assert values == [(26.0, "good")]
+
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    fixtures = resp.json()["fixtures"]
+    assert [answer["body"] for answer in fixtures["answers"]] == [{"days": {"2026-12-26": 26}}]
+    profile_file, fixtures_file = tmp_path / "profile.json", tmp_path / "fixtures.json"
+    profile_file.write_text(json.dumps(profile))
+    fixtures_file.write_text(resp.json()["text"])
+    assert check.main([str(profile_file), "--fixtures", str(fixtures_file)]) == 0
+
+
+async def test_the_test_data_file_keeps_an_integer_beyond_2_53_exact(client, auth_headers):
+    """Review #1629: the GUI wrote the file from a JavaScript number, which rounds 9007199254740993."""
+    count = 9007199254740993
+    profile = copy.deepcopy(PROFILE)
+    profile["capabilities"]["power"]["data_type"] = "INTEGER"
+    profile["objects"]["power"]["data_type"] = "INTEGER"
+    instance_id = await _instance(client, auth_headers, profile)
+    await _cache(instance_id, json.dumps({"power": count}).encode())
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    text = resp.json()["text"]
+    # The file the GUI saves as it is: the counter in its exact digits, and the same test data.
+    assert f'"power": {count}' in text
+    assert json.loads(text) == resp.json()["fixtures"]
+    assert text.endswith("}\n")

@@ -360,9 +360,11 @@ describe('HttpApiProfileSharing import and update', () => {
 
 describe('HttpApiProfileSharing test data (#1627)', () => {
   const FIXTURES = { schema: 1, timezone: 'Europe/Zurich', answers: [{ capability: 'power', params: {}, fetched_at: '2026-12-26T14:40:00+01:00', body: { apower: 12 } }] }
+  // As the server writes it: the counter is beyond 2**53, so a JavaScript number would round it.
+  const TEXT = JSON.stringify(FIXTURES, null, 2).replace('"apower": 12', '"apower": 12,\n        "count": 9007199254740993') + '\n'
 
   it('shows the trimmed test data and what has no answer yet, then downloads it', async () => {
-    api.httpApiFixtures.mockResolvedValue({ data: { fixtures: FIXTURES, missing: ['energy', 'temp'] } })
+    api.httpApiFixtures.mockResolvedValue({ data: { fixtures: FIXTURES, missing: ['energy', 'temp'], text: TEXT } })
     const createObjectURL = vi.fn(() => 'blob:x')
     vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() })
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
@@ -371,17 +373,19 @@ describe('HttpApiProfileSharing test data (#1627)', () => {
     await flushPromises()
     const shown = wrapper.find('[data-testid="http-api-fixtures-preview"]')
     expect(shown.text()).toContain('"apower": 12')
+    expect(shown.text()).toContain('9007199254740993')
     expect(wrapper.find('[data-testid="http-api-fixtures-missing"]').text()).toContain('energy, temp')
     await wrapper.find('[data-testid="http-api-fixtures-download"]').trigger('click')
     expect(click).toHaveBeenCalled()
-    expect(JSON.parse(await createObjectURL.mock.calls[0][0].text())).toEqual(FIXTURES)
+    // The file is the server's text, byte for byte: the counter keeps its last digit (review #1629).
+    expect(await createObjectURL.mock.calls[0][0].text()).toBe(TEXT)
     await wrapper.find('[data-testid="http-api-fixtures-close"]').trigger('click')
     expect(wrapper.find('[data-testid="http-api-fixtures-preview"]').exists()).toBe(false)
     vi.unstubAllGlobals()
   })
 
   it('cannot download test data without an answer', async () => {
-    api.httpApiFixtures.mockResolvedValue({ data: { fixtures: { ...FIXTURES, answers: [] }, missing: [] } })
+    api.httpApiFixtures.mockResolvedValue({ data: { fixtures: { ...FIXTURES, answers: [] }, missing: [], text: '{}\n' } })
     const wrapper = await mountIt()
     await wrapper.find('[data-testid="http-api-fixtures"]').trigger('click')
     await flushPromises()

@@ -264,13 +264,17 @@ function fileName(profile) {
   return `${stem}.json`
 }
 
-function download(data, name) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' }))
+function downloadText(text, name) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
   const link = document.createElement('a')
   link.href = url
   link.download = name
   link.click()
   URL.revokeObjectURL(url)
+}
+
+function download(data, name) {
+  downloadText(JSON.stringify(data, null, 2) + '\n', name)
 }
 
 async function exportProfile() {
@@ -288,8 +292,9 @@ async function exportProfile() {
 
 // ── test data ───────────────────────────────────────────────────────────
 const fixtures = ref(null)
-// Only shown with test data loaded.
-const fixturesText = computed(() => JSON.stringify(fixtures.value.fixtures, null, 2))
+// Only shown with test data loaded. The server writes the file: through a JavaScript number an
+// integer beyond 2**53 would change its last digits (review #1629).
+const fixturesText = computed(() => fixtures.value.text)
 
 async function loadFixtures() {
   busy.value = 'fixtures'
@@ -306,7 +311,7 @@ async function loadFixtures() {
 }
 
 function downloadFixtures() {
-  download(fixtures.value.fixtures, 'fixtures.json')
+  downloadText(fixtures.value.text, 'fixtures.json')
 }
 
 // ── import / update ─────────────────────────────────────────────────────

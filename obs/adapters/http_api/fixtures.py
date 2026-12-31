@@ -79,6 +79,9 @@ class FixturesExport(BaseModel):
     fixtures: dict[str, Any]
     #: Capabilities of the profile's objects and bindings without a stored answer yet.
     missing: list[str]
+    #: The file to download, written here: through a JavaScript number, an integer beyond 2**53 would
+    #: change its last digits (review #1629).
+    text: str
 
 
 # ---------------------------------------------------------------------------
@@ -259,13 +262,14 @@ def export_fixtures(
             raise ExportError("secretInFixtures", f"{where} contains the value of a secret instance field", {"where": where})
         if base_url in text.lower():
             raise ExportError("baseUrlInFixtures", f"{where} contains the base URL of the instance", {"where": where})
-    # The file the dialog offers (JSON.stringify(…, null, 2) and a newline) must pass the check's limit.
-    size = len((json.dumps(fixtures, indent=2, ensure_ascii=False) + "\n").encode())
+    # The file the dialog offers must pass the check's limit.
+    text = json.dumps(fixtures, indent=2, ensure_ascii=False) + "\n"
+    size = len(text.encode())
     if size > MAX_FIXTURES_BYTES:
         raise ExportError(
             "fixturesTooLarge", f"The test data has {size} bytes, more than {MAX_FIXTURES_BYTES}", {"size": size, "limit": MAX_FIXTURES_BYTES}
         )
-    return FixturesExport(fixtures=fixtures, missing=sorted(set(missing)))
+    return FixturesExport(fixtures=fixtures, missing=sorted(set(missing)), text=text)
 
 
 # ---------------------------------------------------------------------------
