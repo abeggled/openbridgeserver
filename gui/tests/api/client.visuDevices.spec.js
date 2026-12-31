@@ -55,3 +55,16 @@ describe('visuAlarmsApi client', () => {
     expect(api.put).toHaveBeenCalledWith('/system/visu-alarms', { alarms })
   })
 })
+
+describe('einkDisplaysApi client', () => {
+  it('reads and replaces the e-ink display settings', async () => {
+    const { einkDisplaysApi } = await import('@/api/client')
+    const settings = { base_url: 'http://obs.lan:8080', devices: [] }
+
+    await einkDisplaysApi.get()
+    await einkDisplaysApi.update(settings)
+
+    expect(api.get).toHaveBeenCalledWith('/system/eink-displays')
+    expect(api.put).toHaveBeenCalledWith('/system/eink-displays', settings)
+  })
+})

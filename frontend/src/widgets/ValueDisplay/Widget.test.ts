@@ -143,3 +143,34 @@ describe('ValueDisplay Widget.vue — regional number format (#1073)', () => {
     expect(wrapper.find('[data-testid="widget-value"]').text()).toBe('21,6')
   })
 })
+
+describe('ValueDisplay Widget.vue — unit of a calculated value (#1657)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    useFormatStore().regionFormatSetting = 'de-CH'
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+  })
+
+  it.each([
+    ['drops the data point unit after a calculation', 20, '°C', '* 1.8 + 32', '', '68'],
+    ['shows the configured suffix after a calculation', 20, '°C', '* 1.8 + 32', '°F', '68°F'],
+    ['keeps the data point unit without a calculation', 20, '°C', '', '', '20°C'],
+    ['keeps the unit of a text value, which is not calculated', 'n/a', '°C', '* 2', '', 'n/a°C'],
+    ['shows no unit when the data point has none', 20, null, '', '', '20'],
+  ])('%s', (_name, value, unit, calculation, postfix, expected) => {
+    wrapper = mount(ValueDisplayWidget, {
+      props: {
+        config: { rules: [{ fn: 'default', output_type: 'value', calculation, prefix: '', decimals: 0, postfix }] },
+        datapointId: 'dp-1',
+        value: { ...dataPointValue(value), u: unit },
+        editorMode: false,
+      },
+    })
+
+    expect(wrapper.text()).toBe(expected)
+  })
+})
