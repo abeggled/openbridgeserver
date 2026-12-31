@@ -68,6 +68,7 @@ open bridge connects different building technology protocols into a unified syst
 19. [Settings](#settings)
 20. [Helper scripts](#helper-scripts)
 21. [Visualization (Visu)](#visualization-visu)
+    - [e-Ink displays](#e-ink-displays)
     - [Floor plan and system diagram widget](#floor-plan-and-system-diagram-widget)
 22. [Development](#development)
     - [Local development with PyCharm](#local-development-with-pycharm)
@@ -1859,6 +1860,8 @@ Formatting conventions and translated names are deliberately separated: **separa
 
 **API keys:** Create and revoke keys for connecting external systems
 
+**e-Ink Displays** (administrators only): Set up TRMNL-compatible displays, see [e-Ink displays](#e-ink-displays)
+
 **Usage statistics** (administrators only): Consent to the anonymous usage statistics, see [Telemetry](#telemetry-opt-in)
 
 **Backup:** Download or restore complete configuration
@@ -1937,6 +1940,15 @@ The script continues on individual errors. At the end, the number of successfull
 ## Visualization (Visu)
 
 The Visu interface is a separate single-page app (accessible at `/visu/`), with which interactive control panels — called **Visu pages** — can be created and displayed in full-screen mode on displays or tablets. Each page consists of freely positionable widgets that display or control data points.
+
+### e-Ink displays
+
+OBS can serve a Visu page directly to displays running the TRMNL firmware, locally and without the TRMNL cloud:
+
+1. Under **Settings → e-Ink Displays**, enter the OBS address reachable by the display and add the device with its MAC address, resolution, refresh interval and Visu page. The page must be public or read-only.
+2. Enter the same address as the **Custom Server** in the display's Wi-Fi portal.
+
+OBS draws the widgets Value display (including history and gauges), History (one series as line or bars), Info, Text, Weather, Room temperature controller and Event list in black and white; other widgets stay empty.
 
 ### Floor plan and system diagram widget
 
