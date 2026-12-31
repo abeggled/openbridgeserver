@@ -13,6 +13,7 @@
 * Adapter/KNX: At the default log level INFO, the KNX diagnostics logged every routine state change (e.g. a group address becoming `reachable`), and the KNX adapter logged internal setup details with the complete list of group addresses, thousands of entries for large ETS projects. These messages now appear at DEBUG only. Diagnostic events that warn about a problem are still logged as WARNING, and all events are stored and shown in the KNX diagnostics as before. https://github.com/abeggled/openbridgeserver/issues/1622
 * Adapter/MESSAGE: OBS now masks the Telegram bot token in outgoing request logs and error messages. Older logs may still contain the token. If you shared those logs, replace the token in BotFather and update the MESSAGE adapter. https://github.com/open-bridge-project/openbridgeserver/issues/1644
 * Support: The support package called an LXC installation `native`, or `docker` when the container manager set the `container` variable. `installation_type` now says `lxc`, also for existing LXC installations after an update. https://github.com/abeggled/openbridgeserver/issues/1236
+* Visu: The **Value display** ("Wertanzeige") widget still showed the unit of the object after a rule had calculated a new value, e.g. `68 °C` for 20 °C with the calculation `* 1.8 + 32`. If a rule has a calculation, the widget now shows only the unit entered in that rule. If you use a calculation without a unit, enter the unit of the result in the rule. https://github.com/open-bridge-project/openbridgeserver/pull/1657
 
 ### Known Issues 🔔
 * none

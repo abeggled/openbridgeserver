@@ -240,10 +240,15 @@ const mainDisplay = computed<DisplayParts>(() => {
     return { prefix: rule.prefix, value: rule.text || '—', postfix: rule.postfix }
   }
   let v: unknown = rawValue.value
-  if (typeof v === 'number' && rule.calculation) v = applyCalc(v, rule.calculation)
+  let unit = props.value?.u ?? ''
+  if (typeof v === 'number' && rule.calculation) {
+    v = applyCalc(v, rule.calculation)
+    // Der umgerechnete Wert trägt nicht mehr die Einheit des Datenpunkts.
+    unit = ''
+  }
   if (typeof v === 'boolean') return { prefix: rule.prefix, value: v ? 'EIN' : 'AUS', postfix: rule.postfix }
   const formatted = typeof v === 'number' ? format.fmtNumber(v, { decimals: rule.decimals ?? 1 }) : String(v ?? '—')
-  return { prefix: rule.prefix, value: formatted, postfix: rule.postfix || (props.value?.u ?? '') }
+  return { prefix: rule.prefix, value: formatted, postfix: rule.postfix || unit }
 })
 
 // ── Secondary value ────────────────────────────────────────────────────────────

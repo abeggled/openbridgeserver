@@ -191,6 +191,39 @@ def test_value_display_handles_non_numeric_values_and_invalid_arithmetic(reading
     assert widget_card(item, {"state": Reading(reading)}, None, "en-US", "en").value == label
 
 
+@pytest.mark.parametrize(
+    ("value", "threshold", "expected"),
+    [
+        ("ARM", "ARM", "Aktiviert"),
+        ("arm", "ARM", "arm"),
+        ("ARM", "ARM ", "ARM"),
+        (True, "true", "Aktiviert"),
+        (False, "false", "Aktiviert"),
+        (True, "True", "EIN"),
+        ("ARM", None, "ARM"),
+    ],
+)
+def test_text_rules_need_an_exact_match_as_in_the_visu(value, threshold, expected):
+    config = {"rules": [{"fn": "eq", "threshold": threshold, "output_type": "text", "text": "Aktiviert"}]}
+    assert widget_card(widget("ValueDisplay", config, "dp"), {"dp": Reading(value)}, None, "de-CH", "de").value == expected
+
+
+@pytest.mark.parametrize("mode", ["value", "history", "gauge_arc", "gauge_circle"])
+@pytest.mark.parametrize(
+    ("rule", "expected", "unit"),
+    [
+        ({"calculation": "* 1.8 + 32", "postfix": ""}, "68", ""),
+        ({"calculation": "* 1.8 + 32", "postfix": "°F"}, "68 °F", "°F"),
+        ({"calculation": "", "postfix": ""}, "20 °C", "°C"),
+    ],
+)
+def test_a_calculated_value_drops_the_unit_of_the_data_point(mode, rule, expected, unit):
+    item = widget("ValueDisplay", {"mode": mode, "rules": [{"fn": "default", "decimals": 0, **rule}]}, "dp")
+    card = widget_card(item, {"dp": Reading(20, "°C")}, None, "de-CH", "de")
+    assert card.value == expected
+    assert card.gauge is None or card.gauge.unit == unit
+
+
 def test_info_short_cards_limit_extra_readings():
     item = widget("Info", {"extra_datapoints": [None, {}, *({"id": str(i)} for i in range(5))]})
     card = widget_card(item, {}, None, "de-DE", "de")

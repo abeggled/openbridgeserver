@@ -120,6 +120,11 @@ def _value(value: Any, decimals: Any, region: str, language: str) -> str:
     return _text(value) or EMPTY
 
 
+def _rule_text(value: Any) -> str:
+    """The text a rule compares with: exact, with booleans spelled as in the Visu's JavaScript."""
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
 def _display_rule(config: dict, value: Any) -> dict:
     rules = config.get("rules")
     if not isinstance(rules, list):
@@ -136,7 +141,7 @@ def _display_rule(config: dict, value: Any) -> dict:
             if left is not None and right is not None:
                 if _OPERATORS[condition](left, right):
                     return rule
-            elif condition == "eq" and _text(value).lower() == _text(rule.get("threshold")).lower():
+            elif condition == "eq" and _rule_text(value) == rule.get("threshold"):
                 return rule
     return fallback
 
@@ -235,7 +240,8 @@ def _value_display(widget: WidgetInstance, readings: Mapping[str, Reading], hist
     else:
         text = _value(result, rule.get("decimals"), region, language)
     postfix = _text(rule.get("postfix"))
-    if not postfix and type(result) in (int, float) and rule.get("output_type") != "text":
+    # A calculated value is no longer in the unit of the data point.
+    if not postfix and not rule.get("calculation") and type(result) in (int, float) and rule.get("output_type") != "text":
         postfix = primary.unit
     title = _text(config.get("label")) or widget.name
     joined = _join(_text(rule.get("prefix")), text, postfix)
