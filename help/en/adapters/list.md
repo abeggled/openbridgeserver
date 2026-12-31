@@ -566,7 +566,8 @@ the *Transformation* tab work as with other adapters.
 - OBS evaluates **time series** again at every slot boundary, and value paths with `${date.*}`
   at midnight, both without a new request. A new request still follows only the interval.
 - When the request itself names a date (`${date.*}` in `query`), its answer holds for that date,
-  also when it arrives after midnight.
+  also when it arrives after midnight, and at every later evaluation, e.g. at a slot boundary or
+  after a restart.
 - If no slot holds the current time, e.g. because the stored answer is out of date or the
   series has a gap, OBS makes up no value: the object keeps its last value, and the status names
   the capability with "no current data". With forecast.solar this happens at night before the

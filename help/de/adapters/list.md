@@ -599,7 +599,8 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
 - **Zeitreihen** wertet OBS an jeder Slot-Grenze neu aus, und Wertpfade mit `${date.*}` um
   Mitternacht, beides ohne neue Anfrage. Neu abgefragt wird weiterhin nur nach dem Intervall.
 - Nennt die Anfrage selbst ein Datum (`${date.*}` in `query`), gilt ihre Antwort für dieses
-  Datum, auch wenn sie erst nach Mitternacht eintrifft.
+  Datum, auch wenn sie erst nach Mitternacht eintrifft, und bei jeder späteren Auswertung, etwa
+  an einer Slot-Grenze oder nach einem Neustart.
 - Liegt die aktuelle Zeit in keinem Slot, etwa weil die gespeicherte Antwort veraltet ist oder
   die Reihe eine Lücke hat, erfindet OBS keinen Wert: Das Objekt behält seinen letzten Wert,
   und der Status nennt die Fähigkeit mit „no current data“. Bei forecast.solar ist das nachts
