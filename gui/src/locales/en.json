@@ -3952,7 +3952,8 @@
       "noPages": "A public or read-only Visu page is required.",
       "saved": "Display configuration saved.",
       "loadError": "Could not load the display configuration.",
-      "saveError": "Could not save. Check the server address, MAC addresses and selected pages."
+      "saveError": "Could not save. Check the server address, MAC addresses and selected pages.",
+      "conflict": "Not saved: the display configuration has been changed elsewhere in the meantime. Reload the page and repeat your change."
     },
     "visuDevices": {
       "title": "Visu devices",

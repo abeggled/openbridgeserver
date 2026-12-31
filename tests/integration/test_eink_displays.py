@@ -101,6 +101,31 @@ async def test_managed_device_create_update_render_and_delete(client, auth_heade
     assert (await client.get("/api/display", headers=device_headers)).status_code == 403
 
 
+async def test_an_outdated_save_does_not_discard_devices_of_another_tab(client, auth_headers, clean_displays):
+    page_id = await create_page(client, auth_headers, "readonly")
+
+    async def load():
+        return (await client.get(URL, headers=auth_headers)).json()
+
+    # The revision also covers the first save, before any settings exist.
+    first, second = await load(), await load()
+    first.update(base_url="http://obs.lan:8080", devices=[{"mac": DEVICE["ID"], "name": "Flur", "page_id": page_id}])
+    saved = await client.put(URL, json=first, headers=auth_headers)
+    assert saved.status_code == 200, saved.text
+    assert (await client.put(URL, json=second, headers=auth_headers)).status_code == 409
+    assert await load() == saved.json()
+    stored = await get_db().fetchone("SELECT value FROM app_settings WHERE key = ?", (SETTINGS_KEY,))
+    assert "revision" not in stored["value"]
+
+    # The revision in the response is good for the next save from the same tab.
+    following = saved.json()
+    following["devices"][0]["name"] = "Eingang"
+    renamed = await client.put(URL, json=following, headers=auth_headers)
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["revision"] != saved.json()["revision"]
+    assert (await client.put(URL, json=following, headers=auth_headers)).status_code == 409
+
+
 async def test_managed_device_rejects_private_pages(client, auth_headers, clean_displays):
     page_id = await create_page(client, auth_headers, "user")
     invalid = {"base_url": "http://obs.lan:8080", "devices": [{"mac": DEVICE["ID"], "name": "Flur", "page_id": page_id}]}
@@ -145,7 +170,9 @@ async def test_display_shows_a_notice_until_the_page_can_be_rendered(client, aut
 
 
 async def test_nothing_is_served_before_displays_are_saved(client, auth_headers, clean_displays):
-    assert (await client.get(URL, headers=auth_headers)).json() == {"base_url": None, "devices": []}
+    empty = (await client.get(URL, headers=auth_headers)).json()
+    assert empty.pop("revision")
+    assert empty == {"base_url": None, "devices": []}
     for path in ("/api/setup", "/api/display", "/api/trmnl/image"):
         assert (await client.get(path, headers=DEVICE)).status_code == 404
 
@@ -167,4 +194,5 @@ async def test_import_validates_and_restores_eink_settings(client, auth_headers,
     document["app_settings"][0]["value"] = dumps(settings)
     result = await client.post("/api/v1/config/import", headers=auth_headers, json=document)
     assert result.status_code == 200 and result.json()["errors"] == []
-    assert (await client.get(URL, headers=auth_headers)).json() == settings
+    imported = (await client.get(URL, headers=auth_headers)).json()
+    assert {key: imported[key] for key in settings} == settings

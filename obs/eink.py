@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Literal
 from uuid import UUID
@@ -69,6 +70,24 @@ class DisplaySettings(BaseModel):
         if len({device.mac for device in self.devices}) != len(self.devices):
             raise ValueError("Display MAC addresses must be unique")
         return self
+
+
+class DisplaySettingsRevision(DisplaySettings):
+    """The settings with a fingerprint of the saved state they are based on.
+
+    Sending the revision back lets a save detect that somebody else has changed
+    the settings in the meantime. Without one the settings are replaced as sent.
+    """
+
+    revision: str | None = None
+
+    @classmethod
+    def of(cls, settings: DisplaySettings) -> DisplaySettingsRevision:
+        revision = hashlib.sha256(settings.model_dump_json().encode()).hexdigest()
+        return cls(base_url=settings.base_url, devices=settings.devices, revision=revision)
+
+    def settings(self) -> DisplaySettings:
+        return DisplaySettings(base_url=self.base_url, devices=self.devices)
 
 
 async def read_display_settings(db: Database) -> DisplaySettings | None:

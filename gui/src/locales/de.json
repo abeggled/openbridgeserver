@@ -3952,7 +3952,8 @@
       "noPages": "Für die Auswahl brauchst du eine öffentliche oder schreibgeschützte Visu-Seite.",
       "saved": "Display-Konfiguration gespeichert.",
       "loadError": "Die Display-Konfiguration konnte nicht geladen werden.",
-      "saveError": "Speichern fehlgeschlagen. Prüfe Serveradresse, MAC-Adressen und ausgewählte Seiten."
+      "saveError": "Speichern fehlgeschlagen. Prüfe Serveradresse, MAC-Adressen und ausgewählte Seiten.",
+      "conflict": "Nicht gespeichert: Die Display-Konfiguration wurde inzwischen an anderer Stelle geändert. Lade die Seite neu und wiederhole deine Änderung."
     },
     "visuDevices": {
       "title": "Visu-Geräte",

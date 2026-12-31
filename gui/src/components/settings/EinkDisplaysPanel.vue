@@ -85,6 +85,7 @@ import Spinner from '@/components/ui/Spinner.vue'
 const baseUrl = ref('')
 const devices = ref([])
 const pages = ref([])
+let revision = null
 const loaded = ref(false)
 const loading = ref(true)
 const saving = ref(false)
@@ -105,6 +106,7 @@ function addDevice() {
 
 function loadSettings(config) {
   baseUrl.value = config.base_url ?? ''
+  revision = config.revision
   devices.value = config.devices.map(device => ({ ...device, key: nextKey++ }))
 }
 
@@ -130,12 +132,13 @@ async function save() {
   try {
     const { data } = await einkDisplaysApi.update({
       base_url: baseUrl.value || null,
+      revision,
       devices: devices.value.map(({ key, ...device }) => device),
     })
     loadSettings(data)
     message.value = 'settings.einkDisplays.saved'
-  } catch {
-    message.value = 'settings.einkDisplays.saveError'
+  } catch (error) {
+    message.value = error.response?.status === 409 ? 'settings.einkDisplays.conflict' : 'settings.einkDisplays.saveError'
   } finally {
     saving.value = false
   }

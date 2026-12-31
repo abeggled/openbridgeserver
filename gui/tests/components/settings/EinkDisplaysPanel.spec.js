@@ -69,6 +69,23 @@ describe('EinkDisplaysPanel', () => {
     expect(wrapper.get('[role="status"]').text()).toContain('Speichern fehlgeschlagen')
   })
 
+  it('sends the revision it is based on and explains a conflict without dropping the input', async () => {
+    einkDisplaysApi.get.mockResolvedValue({ data: { base_url: baseUrl, devices: [device], revision: 'first' } })
+    einkDisplaysApi.update.mockImplementationOnce(async data => ({ data: { ...data, revision: 'second' } }))
+    const wrapper = await panel()
+    const save = async () => {
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      return einkDisplaysApi.update.mock.lastCall[0].revision
+    }
+    expect(await save()).toBe('first')
+    einkDisplaysApi.update.mockRejectedValueOnce({ response: { status: 409 } })
+    await wrapper.get('fieldset input').setValue('Eingang')
+    expect(await save()).toBe('second')
+    expect(wrapper.get('[role="status"]').text()).toContain('an anderer Stelle geändert')
+    expect(wrapper.get('fieldset input').element.value).toBe('Eingang')
+  })
+
   it.each([
     ['success', data => ({ data })],
     ['failure', () => Promise.reject(new Error('offline'))],
