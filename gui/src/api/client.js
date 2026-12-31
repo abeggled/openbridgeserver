@@ -264,6 +264,11 @@ export const visuDevicesApi = {
   pages:  ()        => api.get('/visu/tree'),
 }
 
+export const einkDisplaysApi = {
+  get: () => api.get('/system/eink-displays'),
+  update: (data) => api.put('/system/eink-displays', data),
+}
+
 // ── Visu alarms ────────────────────────────────────────────────────────────
 export const visuAlarmsApi = {
   list:   ()       => api.get('/system/visu-alarms'),

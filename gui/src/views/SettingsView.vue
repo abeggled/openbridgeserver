@@ -1407,6 +1407,10 @@
       </div>
     </div>
 
+    <div v-if="activeTab === 'einkdisplays' && auth.isAdmin" class="max-w-3xl">
+      <EinkDisplaysPanel />
+    </div>
+
     <!-- ── Visu-Geräte ── -->
     <div v-if="activeTab === 'visudevices' && (auth.isAdmin || isDemo)" class="max-w-3xl" data-testid="visudevices-tab" :class="{ 'pointer-events-none select-none opacity-60': isDemo }">
       <VisuDevicesPanel />
@@ -1649,6 +1653,7 @@ import HierarchyManager from '@/components/HierarchyManager.vue'
 import UserRightsEditor from '@/components/settings/UserRightsEditor.vue'
 import VisuAlarmsPanel from '@/components/settings/VisuAlarmsPanel.vue'
 import VisuDevicesPanel from '@/components/settings/VisuDevicesPanel.vue'
+import EinkDisplaysPanel from '@/components/settings/EinkDisplaysPanel.vue'
 import Modal          from '@/components/ui/Modal.vue'
 import ConfirmDialog  from '@/components/ui/ConfirmDialog.vue'
 import IconPicker     from '@/components/ui/IconPicker.vue'
@@ -1863,6 +1868,7 @@ const tabs = computed(() => [
   { id: 'updates',      label: t('settings.tabs.updates') },
   ...(auth.isAdmin ? [{ id: 'telemetry', label: t('settings.tabs.telemetry') }] : []),
   { id: 'links',        label: t('settings.tabs.links') },
+  ...(auth.isAdmin ? [{ id: 'einkdisplays', label: t('settings.tabs.einkDisplays') }] : []),
   ...(auth.isAdmin || isDemo.value ? [{ id: 'visudevices', label: t('settings.tabs.visuDevices') }] : []),
   ...(auth.isAdmin || isDemo.value ? [{ id: 'visualarms', label: t('settings.tabs.visuAlarms') }] : []),
   { id: 'hierarchy',    label: t('settings.tabs.hierarchy') },

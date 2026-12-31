@@ -74,6 +74,7 @@ async function mountSettingsView(user = { id: 'u1', username: 'admin', is_admin:
       plugins: [pinia],
       stubs: {
         HierarchyManager: true,
+        EinkDisplaysPanel: { template: '<div data-testid="eink-displays-panel-stub" />' },
         VisuDevicesPanel: { template: '<div data-testid="visu-devices-panel-stub" />' },
         VisuAlarmsPanel: { template: '<div data-testid="visu-alarms-panel-stub" />' },
         TelemetrySettingsPanel: { template: '<div data-testid="telemetry-panel-stub" />' },
@@ -161,5 +162,23 @@ describe('SettingsView — usage statistics tab (#1238)', () => {
     expect(wrapper.get('[data-testid="telemetry-tab"]').find('[data-testid="telemetry-panel-stub"]').exists()).toBe(true)
 
     expect(telemetryTab(await mountSettingsView({ id: 'u3', username: 'demo', is_admin: false }))).toBeUndefined()
+  })
+})
+
+
+describe('SettingsView — e-Ink displays tab', () => {
+  it('opens e-Ink Displays immediately before the two Visu tabs', async () => {
+    const wrapper = await mountSettingsView()
+    const tabs = wrapper.findAll('button')
+    const index = tabs.findIndex(button => button.text() === 'e-Ink Displays')
+    expect(index).toBeGreaterThanOrEqual(0)
+    expect(tabs.slice(index + 1, index + 3).map(button => button.text())).toEqual(['Visu-Geräte', 'Visu-Alarme'])
+    await tabs[index].trigger('click')
+    expect(wrapper.find('[data-testid="eink-displays-panel-stub"]').exists()).toBe(true)
+  })
+
+  it('does not expose display configuration to non-admin users', async () => {
+    const wrapper = await mountSettingsView({ id: 'u2', username: 'alice', is_admin: false })
+    expect(wrapper.findAll('button').some(button => button.text() === 'e-Ink Displays')).toBe(false)
   })
 })

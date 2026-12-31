@@ -228,6 +228,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     yield  # ← application running
 
+    await app.state.eink_renderer.close()
+
     # Shutdown (reverse order)
     await telemetry_service.stop()
     await update_service.stop()
@@ -402,6 +404,12 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(router, prefix="/api/v1")
+
+    from obs.api.trmnl import create_router as create_trmnl_router
+    from obs.eink_render import DisplayRenderer
+
+    app.state.eink_renderer = DisplayRenderer()
+    app.include_router(create_trmnl_router(settings.security.jwt_secret, app.state.eink_renderer))
 
     @app.middleware("http")
     async def _setup_gate(request: Request, call_next):

@@ -17,6 +17,7 @@ from obs.api.v1.camera import router as camera_router
 from obs.api.v1.camera_streams import router as camera_streams_router
 from obs.api.v1.config import router as config_router
 from obs.api.v1.datapoints import router as dp_router
+from obs.api.v1.eink import router as eink_router
 from obs.api.v1.hierarchy import router as hierarchy_router
 from obs.api.v1.history import router as history_router
 from obs.api.v1.icons import router as icons_router
@@ -48,6 +49,7 @@ router.include_router(security_router, prefix="/security")
 router.include_router(setup_router, prefix="/setup")
 router.include_router(adapters_router, prefix="/adapters")
 router.include_router(system_router, prefix="/system")
+router.include_router(eink_router, prefix="/system")
 router.include_router(visu_alarms_router, prefix="/system")
 router.include_router(telemetry_router, prefix="/system")
 router.include_router(support_router, prefix="/support")
