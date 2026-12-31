@@ -63,6 +63,13 @@ _LABELS: dict[str, tuple[str, str, str, str, str]] = {
         "Nessun evento nei prossimi {n} giorni",
         "Sin eventos en los próximos {n} días",
     ),
+    "no_history": (
+        "Keine Verlaufsdaten",
+        "No history data",
+        "Aucune donnée d'historique",
+        "Nessun dato storico",
+        "Sin datos históricos",
+    ),
     "page_pending": (
         "Verbunden. Die Seite wird vorbereitet und erscheint in Kürze.",
         "Connected. The page is being prepared and will appear shortly.",

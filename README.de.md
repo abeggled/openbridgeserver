@@ -1931,7 +1931,7 @@ OBS kann eine Visu-Seite direkt an Displays mit TRMNL-Firmware ausliefern, lokal
 1. Unter **Einstellungen → e-Ink Displays** die vom Display erreichbare OBS-Adresse eintragen und das Gerät mit MAC-Adresse, Auflösung, Aktualisierungsintervall und Visu-Seite anlegen. Die Seite muss öffentlich oder schreibgeschützt sein.
 2. Im WLAN-Portal des Displays dieselbe Adresse als **Custom Server** eintragen.
 
-OBS stellt die Widgets Wertanzeige, Info, Text, Wetter, Raumtemperaturregler und Terminliste in Schwarzweiß dar; andere Widgets bleiben leer.
+OBS stellt die Widgets Wertanzeige (auch mit Verlauf und Gauge), Verlauf (eine Datenreihe als Linie oder Balken), Info, Text, Wetter, Raumtemperaturregler und Terminliste in Schwarzweiß dar; andere Widgets bleiben leer.
 
 ### Grundriss- und Anlagenschema-Widget
 

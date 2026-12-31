@@ -1948,7 +1948,7 @@ OBS can serve a Visu page directly to displays running the TRMNL firmware, local
 1. Under **Settings → e-Ink Displays**, enter the OBS address reachable by the display and add the device with its MAC address, resolution, refresh interval and Visu page. The page must be public or read-only.
 2. Enter the same address as the **Custom Server** in the display's Wi-Fi portal.
 
-OBS draws the widgets Value display, Info, Text, Weather, Room temperature controller and Event list in black and white; other widgets stay empty.
+OBS draws the widgets Value display (including history and gauges), History (one series as line or bars), Info, Text, Weather, Room temperature controller and Event list in black and white; other widgets stay empty.
 
 ### Floor plan and system diagram widget
 

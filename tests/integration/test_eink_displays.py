@@ -49,6 +49,9 @@ async def test_managed_device_create_update_render_and_delete(client, auth_heade
         {"id": "info", "type": "Info", "x": 6, "y": 0, "w": 6, "h": 3, "datapoint_id": value_id, "config": {"label": "Innen"}},
         {"id": "text", "type": "Text", "x": 0, "y": 3, "w": 6, "h": 3, "config": {"content": "## OBS Visu", "chrome_variant": "flat"}},
         {"id": "weather", "type": "Wetter", "x": 6, "y": 3, "w": 6, "h": 3, "config": {"url": weather_url}},
+        {"id": "line", "type": "Chart", "x": 0, "y": 6, "w": 4, "h": 3, "datapoint_id": value_id, "config": {"time_range": "last_1h"}},
+        {"id": "bars", "type": "Chart", "x": 4, "y": 6, "w": 4, "h": 3, "datapoint_id": value_id, "config": {"chart_type": "bar"}},
+        {"id": "history", "type": "ValueDisplay", "x": 8, "y": 6, "w": 4, "h": 3, "datapoint_id": value_id, "config": {"mode": "history"}},
     ]
     saved_page = await client.put(f"/api/v1/visu/pages/{page_id}", headers=auth_headers, json={"widgets": widgets})
     assert saved_page.status_code == 204, saved_page.text

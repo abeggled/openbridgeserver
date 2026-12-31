@@ -10,20 +10,21 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from functools import lru_cache
-from math import cos, radians, sin
+from math import cos, degrees, radians, sin
 from pathlib import Path
 from uuid import UUID
 
 from obs.core.registry import get_registry
 from obs.db.database import Database, get_db
 from obs.eink import Display, page_is_renderable
+from obs.eink_history import History, HistoryRequest, bars, read_history, time_ticks, value_ticks
 from obs.eink_i18n import label as translate
 from obs.eink_weather_icons import weather_symbol
-from obs.eink_widgets import SUPPORTED_WIDGETS, Card, Reading, calendar_sources, count, widget_card
+from obs.eink_widgets import SUPPORTED_WIDGETS, Card, Reading, ValueGauge, calendar_sources, count, history_request, timezone_or_utc, widget_card
 from obs.models.visu import PageConfig, WidgetInstance
-from obs.regional_format import resolve_region_format
+from obs.regional_format import format_number, resolve_region_format
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +36,11 @@ _LINE_BREAKS = re.compile(r"[\t\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 # time a request waits, so an unreachable one does not cost the page its current values.
 FRAME_WAIT_SECONDS = 8.0
 _WEATHER_TIMEOUT_SECONDS = 6.0
+_HISTORY_TIMEOUT_SECONDS = 6.0
 # Every poll shows current values; only repeated requests in quick succession share a frame.
 _MIN_RENDER_INTERVAL = 30
+# Pixel size from which the strokes of the regular font are wide enough.
+_REGULAR_FROM = 24
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,19 @@ def _font(size: int, bold: bool = False):
     return ImageFont.truetype(_FONT_DIR / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"), size)
 
 
+def _body_font(size: int):
+    """Small text needs the bold cut: strokes of the regular one are a single, barely legible pixel."""
+    return _font(size, size < _REGULAR_FROM)
+
+
+def _fit(text: str, font, width: int):
+    """Return *text* and the font to draw it with, giving up the bold cut before any text."""
+    text = _single_line(text)
+    if font.getlength(text) > width:
+        font = _font(font.size)
+    return _ellipsize(text, font, width), font
+
+
 def _line_height(size: int) -> int:
     return max(10, round(size * 1.25))
 
@@ -132,11 +149,12 @@ def _draw_weather_card(canvas, draw, bounds: tuple[int, int, int, int], card: Ca
     height = bottom - top
     heading_font = _font(max(8, round(14 * scale)), True)
     value_font = _font(max(10, round(28 * scale)), True)
-    detail_font = _font(max(8, round(13 * scale)))
+    detail_font = _body_font(max(8, round(13 * scale)))
     step = round(detail_font.size * 1.35)
 
     def label(x: int, y: int, text: str, font, available: int, *, centered: bool = False) -> None:
-        draw.text((x, y), _ellipsize(text, font, available), fill=0, font=font, anchor="mt" if centered else "lt")
+        text, font = _fit(text, font, available)
+        draw.text((x, y), text, fill=0, font=font, anchor="mt" if centered else "lt")
 
     title_height = heading_font.size + 4 if card.title else 0
     if top + title_height + value_font.size > bottom:
@@ -152,7 +170,7 @@ def _draw_weather_card(canvas, draw, bounds: tuple[int, int, int, int], card: Ca
         label(value_x, current_y + max(0, (current_icon - value_font.size) // 2), card.value, value_font, right - value_x)
     detail_y = current_y + max(current_icon, value_font.size) + 3
 
-    footer_font = _font(max(7, round(9 * scale)))
+    footer_font = _body_font(max(7, round(9 * scale)))
     if card.attribution and bottom - detail_y >= footer_font.size + step:
         bottom -= footer_font.size + 2
         label(left, bottom, card.attribution, footer_font, width)
@@ -191,7 +209,7 @@ def _draw_thermostat(draw, bounds: tuple[int, int, int, int], card: Card, scale:
         return False
     left, top, right, bottom = bounds
     width = right - left
-    detail_font = _font(max(8, round(13 * scale)))
+    detail_font = _body_font(max(8, round(13 * scale)))
     heading_font = _font(max(8, round(14 * scale)), True)
     target_font = _font(max(10, round(27 * scale)), True)
     title_height = heading_font.size + 4 if card.title else 0
@@ -225,12 +243,12 @@ def _draw_thermostat(draw, bounds: tuple[int, int, int, int], card: Card, scale:
     interior = round(diameter * 0.71)
     draw.text((center, target_y), _ellipsize(gauge.target, target_font, interior), fill=0, font=target_font, anchor="mt")
     detail_y = center_y + 2
-    draw.text((center, detail_y), _ellipsize(gauge.target_label, detail_font, interior), fill=0, font=detail_font, anchor="mt")
+    text, font = _fit(gauge.target_label, detail_font, interior)
+    draw.text((center, detail_y), text, fill=0, font=font, anchor="mt")
     actual_y = detail_y + detail_font.size + 3
     if actual_y + detail_font.size < gauge_top + diameter:
-        draw.text(
-            (center, actual_y), _ellipsize(f"{gauge.actual_label}: {gauge.actual}", detail_font, interior), fill=0, font=detail_font, anchor="mt"
-        )
+        text, font = _fit(f"{gauge.actual_label}: {gauge.actual}", detail_font, interior)
+        draw.text((center, actual_y), text, fill=0, font=font, anchor="mt")
     range_y = gauge_top + diameter + 1
     draw.text((center - radius * 0.73, range_y), gauge.minimum, fill=0, font=detail_font, anchor="mt")
     draw.text((center + radius * 0.73, range_y), gauge.maximum, fill=0, font=detail_font, anchor="mt")
@@ -239,10 +257,123 @@ def _draw_thermostat(draw, bounds: tuple[int, int, int, int], card: Card, scale:
     return True
 
 
+def _draw_gauge(draw, bounds: tuple[int, int, int, int], title: str, gauge: ValueGauge, scale: float) -> bool:
+    left, top, right, bottom = bounds
+    width = right - left
+    heading_font = _font(max(8, round(14 * scale)), True)
+    detail_font = _body_font(max(8, round(13 * scale)))
+    title_height = heading_font.size + 6 if title else 0
+    available = bottom - top - title_height
+    if gauge.circle:
+        radius = min(width, available) // 2
+        height = 2 * radius
+    else:
+        footer = detail_font.size + 4
+        radius = min(width // 2, available - footer)
+        height = radius + footer
+    if radius < 26:
+        return False
+    center_x = (left + right) // 2
+    arc_top = top + title_height + (available - height) // 2
+    center_y = arc_top + radius
+    stroke = max(5, round(radius * 0.2))
+    outer = (center_x - radius, arc_top, center_x + radius, arc_top + 2 * radius)
+    inner = (outer[0] + 1, outer[1] + 1, outer[2] - 1, outer[3] - 1)
+    if title:
+        draw.text((center_x, top), _ellipsize(title, heading_font, width), fill=0, font=heading_font, anchor="mt")
+
+    # An outlined track, filled up to the value.
+    begin, sweep = (-90, 360) if gauge.circle else (180, 180)
+    cap = 0 if gauge.circle else degrees(1.5 / (radius - stroke))
+    draw.arc(outer, start=begin, end=begin + sweep, fill=0, width=stroke)
+    filled = max(cap, sweep * gauge.fraction)
+    # Pillow would draw the long way round if the start lay behind the end.
+    if filled < sweep - cap:
+        draw.arc(inner, start=begin + filled, end=begin + sweep - cap, fill=255, width=stroke - 2)
+
+    interior = round((radius - stroke) * 1.6)
+    size = max(10, round(radius * 0.42))
+    text = _single_line(gauge.value)
+    while size > 10 and _font(size, True).getlength(text) > interior:
+        size -= 1
+    value_font = _font(size, True)
+    value_y = center_y - (size + detail_font.size + 4 if gauge.unit else size) // 2 if gauge.circle else center_y - size
+    draw.text((center_x, value_y), _ellipsize(text, value_font, interior), fill=0, font=value_font, anchor="mt")
+    unit_y = value_y + size + 4
+    if not gauge.circle:
+        # Centred below the ends of the arc, but never beyond the card.
+        for text, middle in ((gauge.minimum, outer[0] + stroke / 2), (gauge.maximum, outer[2] - stroke / 2)):
+            text, font = _fit(text, detail_font, width // 2 - 2)
+            half = font.getlength(text) / 2
+            middle = max(left + half, min(right - half, middle))
+            draw.text((middle, unit_y), text, fill=0, font=font, anchor="mt")
+            interior = min(interior, round(2 * (abs(center_x - middle) - half)) - 6)
+    unit, unit_font = _fit(gauge.unit, detail_font, interior)
+    draw.text((center_x, unit_y), unit, fill=0, font=unit_font, anchor="mt")
+    return True
+
+
+def _draw_chart(draw, bounds: tuple[int, int, int, int], history: History, scale: float, *, axes: bool) -> None:
+    left, top, right, bottom = bounds
+    font = _body_font(max(8, round(12 * scale)))
+    if right - left < 24 or bottom - top < 12:
+        return
+    columns = bars(history, (right - left) // 4) if history.bar_seconds else []
+    values = [value for _, _, value in columns] + [0.0] if columns else [value for _, value, _ in history.points]
+    axes = axes and bottom - top >= 5 * font.size
+    ticks, decimals = value_ticks(min(values), max(values), max(2, min(6, (bottom - top) // (3 * font.size))))
+    if not axes and min(values) < max(values):
+        ticks = [min(values), max(values)]  # nothing to label, so use the full height
+    if axes:
+        labels = [format_number(tick, history.region, decimals=decimals) for tick in ticks]
+        label_width = round(max(map(font.getlength, labels)))
+        bottom -= font.size + 5
+        top += font.size // 2
+        if label_width <= (right - left) // 3:
+            left += label_width + 5
+        else:
+            labels = []
+
+    def x(timestamp: float) -> float:
+        return left + (timestamp - history.start) / (history.end - history.start) * (right - left)
+
+    def y(value: float) -> int:
+        return round(bottom - (value - ticks[0]) / (ticks[-1] - ticks[0]) * (bottom - top))
+
+    if axes:
+        for tick, text in zip(ticks, labels, strict=False):
+            draw.text((left - 5, y(tick)), text, fill=0, font=font, anchor="rm")
+        for tick in ticks:
+            draw.point([(column, y(tick)) for column in range(left, right, 4)], fill=0)
+        spacing = font.getlength("00.00.") + font.size
+        free = bounds[0]
+        for timestamp, text in time_ticks(history, int((right - left) // spacing)):
+            half = font.getlength(text) / 2
+            position = x(timestamp)
+            center = max(bounds[0] + half, min(right - half, position))
+            draw.line((position, bottom, position, bottom + 3), fill=0)
+            if center - half >= free:
+                draw.text((center, bottom + 5), text, fill=0, font=font, anchor="mt")
+                free = center + half + 3
+    draw.line((left, y(0) if columns else bottom, right, y(0) if columns else bottom), fill=0)
+    if columns:
+        for start, end, value in columns:
+            first, last = round(x(start)), round(x(end))
+            upper, lower = sorted((y(0), y(value)))
+            draw.rectangle((first, upper, max(first, last - 2), lower), fill=0)
+        return
+    stroke = max(2, round(2 * scale))
+    line = [(x(timestamp), y(value)) for timestamp, value, _ in history.points]
+    if len(line) == 1:
+        draw.circle(line[0], stroke, fill=0)
+    else:
+        draw.line(line, fill=0, width=stroke)
+
+
 def _draw_agenda(draw, bounds: tuple[int, int, int, int], card: Card, scale: float) -> None:
     left, top, right, bottom = bounds
     width = right - left
-    font = _font(max(8, round(15 * scale)))
+    font = _body_font(max(8, round(15 * scale)))
     bold = _font(font.size, True)
     step = round(font.size * 1.35)
     date_space = min(width // 2, round(max(bold.getlength(_single_line(day.label)) for day in card.agenda)) + 7)
@@ -286,23 +417,28 @@ def _draw_card(canvas, draw, box: tuple[int, int, int, int], card: Card, scale: 
             return
         gauge = card.thermostat
         card = Card(card.title, f"{gauge.target} {gauge.target_label}", (f"{gauge.actual_label}: {gauge.actual}",))
+    if card.gauge and _draw_gauge(draw, bounds, card.title, card.gauge, scale):
+        return
 
     def pixels(size: int) -> int:
         return max(8, round(size * scale))
 
     def draw_line(text: str, size: int, *, bold: bool = False) -> None:
         nonlocal y
-        font = _font(size, bold)
+        font = _font(size, True) if bold else _body_font(size)
         if y + size > bottom - padding:
             return
-        text = _ellipsize(text, font, width)
+        if bold:
+            text = _ellipsize(text, font, width)
+        else:
+            text, font = _fit(text, font, width)
         offset = {"center": (width - font.getlength(text)) / 2, "right": width - font.getlength(text)}.get(card.align, 0)
         draw.text((left + padding + offset, y), text, fill=0, font=font, anchor="lt")
         y += _line_height(size)
 
     if card.text is not None:
         size = pixels(card.text_size)
-        for line in _wrap(card.text, _font(size), width):
+        for line in _wrap(card.text, _body_font(size), width):
             draw_line(line, size)
         return
     title_size, value_size = pixels(14), pixels(28)
@@ -313,7 +449,7 @@ def _draw_card(canvas, draw, box: tuple[int, int, int, int], card: Card, scale: 
         value_size = max(8, min(value_size, available))
         title_size = min(title_size, value_size)
         if available >= value_size:
-            value_font, title_font = _font(value_size, True), _font(title_size)
+            value_font, title_font = _font(value_size, True), _body_font(title_size)
             value = _ellipsize(card.value, value_font, width)
             value_width = value_font.getlength(value)
             title = _ellipsize(card.title, title_font, width - round(value_width) - title_size)
@@ -326,6 +462,8 @@ def _draw_card(canvas, draw, box: tuple[int, int, int, int], card: Card, scale: 
         draw_line(card.value, max(8, min(value_size, bottom - padding - y)), bold=True)
     for line in card.lines:
         draw_line(line, pixels(card.text_size))
+    if card.chart:
+        _draw_chart(draw, (left + padding, y, right - padding, bottom - padding), card.chart, scale, axes=not card.value)
 
 
 def draw_page(display: Display, page: PageConfig, cards: list[tuple[WidgetInstance, Card]]) -> RenderedImage:
@@ -365,7 +503,7 @@ def draw_notice(display: Display, message: str) -> RenderedImage:
     canvas = Image.new("L", (display.width, display.height), color=255)
     draw = ImageDraw.Draw(canvas)
     size = max(8, min(display.width, display.height) // 18)
-    font, bold = _font(size), _font(round(size * 1.4), True)
+    font, bold = _body_font(size), _font(round(size * 1.4), True)
     width = display.width * 9 // 10
     lines = [("open bridge server", font), (display.name, bold), *((line, font) for line in _wrap(message, font, width))]
     y = max(0, (display.height - sum(_line_height(line_font.size) for _, line_font in lines)) // 2)
@@ -483,6 +621,15 @@ class DisplayRenderer:
             self._weather.popitem(last=False)
         return entry.payload
 
+    async def _history_data(self, request: HistoryRequest, now: datetime, zone: tzinfo, region: str) -> History | None:
+        try:
+            async with asyncio.timeout(_HISTORY_TIMEOUT_SECONDS):
+                return await read_history(request, now, zone, region)
+        except Exception:
+            # The database may be remote; without it the current values stay visible.
+            logger.warning("Could not read the history of %s for an e-ink display", request.datapoint_id, exc_info=True)
+            return None
+
     async def _read_cards(self, db: Database, page: PageConfig) -> list[tuple[WidgetInstance, Card]]:
         settings = await db.fetchall("SELECT key, value FROM app_settings WHERE key IN ('language', 'region_format', 'timezone')")
         prefs = {row["key"]: row["value"] for row in settings}
@@ -495,10 +642,17 @@ class DisplayRenderer:
             if widget.type == "Wetter" and isinstance(url, str) and url.strip():
                 interval = count(widget.config.get("refreshInterval"), 600, 60, 86400)
                 urls[url] = min(interval, urls.get(url, interval))
-        payloads = await asyncio.gather(*(self._weather_data(url.strip(), seconds) for url, seconds in urls.items()))
-        weather = dict(zip(urls, payloads, strict=True))
-        readings = _read_data(widgets)
         now = datetime.now(UTC)
+        timezone = prefs.get("timezone", "Europe/Zurich")
+        requests = {widget.id: request for widget in widgets if (request := history_request(widget))}
+        unique = list(dict.fromkeys(requests.values()))
+        payloads, series = await asyncio.gather(
+            asyncio.gather(*(self._weather_data(url.strip(), seconds) for url, seconds in urls.items())),
+            asyncio.gather(*(self._history_data(request, now, timezone_or_utc(timezone), region) for request in unique)),
+        )
+        weather = dict(zip(urls, payloads, strict=True))
+        histories = dict(zip(unique, series, strict=True))
+        readings = _read_data(widgets)
         return [
             (
                 widget,
@@ -508,8 +662,9 @@ class DisplayRenderer:
                     weather.get(str(widget.config.get("url", ""))),
                     region,
                     language,
-                    timezone=prefs.get("timezone", "Europe/Zurich"),
+                    timezone=timezone,
                     now=now,
+                    history=histories.get(requests.get(widget.id)),
                 ),
             )
             for widget in widgets

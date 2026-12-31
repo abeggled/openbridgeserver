@@ -16,11 +16,12 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from obs.datetime_format import format_datetime
+from obs.eink_history import DEFAULT_TIME_RANGE, History, HistoryRequest
 from obs.eink_i18n import label as translate
 from obs.models.visu import WidgetInstance
 from obs.regional_format import format_number
 
-SUPPORTED_WIDGETS = frozenset({"ValueDisplay", "Info", "Text", "Wetter", "RTR", "Terminliste"})
+SUPPORTED_WIDGETS = frozenset({"ValueDisplay", "Info", "Text", "Wetter", "RTR", "Terminliste", "Chart"})
 EMPTY = "—"
 _OPERATORS = {"eq": operator.eq, "lt": operator.lt, "lte": operator.le, "gt": operator.gt, "gte": operator.ge}
 _DECIMAL_PREFIX = re.compile(r"^[\s]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
@@ -56,6 +57,16 @@ class ThermostatGauge:
 
 
 @dataclass(frozen=True)
+class ValueGauge:
+    value: str
+    unit: str
+    minimum: str
+    maximum: str
+    fraction: float
+    circle: bool = False
+
+
+@dataclass(frozen=True)
 class AgendaDay:
     label: str
     events: tuple[str, ...]
@@ -75,6 +86,9 @@ class Card:
     attribution: str = ""
     thermostat: ThermostatGauge | None = None
     agenda: tuple[AgendaDay, ...] = ()
+    gauge: ValueGauge | None = None
+    # Without a value the chart fills the card and gets labelled axes.
+    chart: History | None = None
 
 
 def _text(value: Any) -> str:
@@ -147,7 +161,46 @@ def _reading(readings: Mapping[str, Reading], identifier: Any) -> Reading:
     return readings.get(_text(identifier), Reading())
 
 
-def _value_display(widget: WidgetInstance, readings: Mapping[str, Reading], region: str, language: str) -> Card:
+def _plain_number(value: float, region: str) -> str:
+    return format_number(int(value) if int(value) == value else value, region)
+
+
+def history_request(widget: WidgetInstance) -> HistoryRequest | None:
+    """The one series a widget shows; further series of a chart are left out."""
+    config = widget.config
+    if widget.type == "ValueDisplay" and config.get("mode") == "history":
+        identifier, time_range, bars = widget.datapoint_id, config.get("history_time_range"), False
+    elif widget.type == "Chart":
+        series = config.get("series")
+        extras = [entry.get("dp_id") for entry in series if isinstance(entry, dict)] if isinstance(series, list) else []
+        identifier = widget.datapoint_id or next(filter(None, extras), None)
+        time_range, bars = config.get("time_range"), config.get("chart_type") == "bar"
+    else:
+        return None
+    return HistoryRequest(_text(identifier), _text(time_range) or DEFAULT_TIME_RANGE, bars) if identifier else None
+
+
+def _chart(widget: WidgetInstance, history: History | None, language: str) -> Card:
+    title = _text(widget.config.get("label")) or widget.name
+    if history is None or not history.points:
+        return Card(title, lines=(translate("no_history", language),))
+    if history.unit:
+        title = f"{title} ({history.unit})" if title else history.unit
+    return Card(title, chart=history)
+
+
+def _value_gauge(config: dict, value: Any, text: str, unit: str, region: str) -> ValueGauge:
+    minimum, maximum = _finite(config.get("gauge_min")), _finite(config.get("gauge_max"))
+    minimum = 0 if minimum is None else minimum
+    maximum = 100 if maximum is None else maximum
+    number = value if type(value) in (int, float) and math.isfinite(value) else minimum
+    fraction = max(0.0, min(1.0, (number - minimum) / (maximum - minimum))) if maximum > minimum else 0.0
+    return ValueGauge(
+        text, unit, _plain_number(minimum, region), _plain_number(maximum, region), fraction, circle=config.get("mode") == "gauge_circle"
+    )
+
+
+def _value_display(widget: WidgetInstance, readings: Mapping[str, Reading], history: History | None, region: str, language: str) -> Card:
     config = widget.config
     primary = _reading(readings, widget.datapoint_id)
     rule = _display_rule(config, primary.value)
@@ -159,13 +212,19 @@ def _value_display(widget: WidgetInstance, readings: Mapping[str, Reading], regi
     postfix = _text(rule.get("postfix"))
     if not postfix and type(result) in (int, float) and rule.get("output_type") != "text":
         postfix = primary.unit
+    title = _text(config.get("label")) or widget.name
+    joined = _join(_text(rule.get("prefix")), text, postfix)
+    if config.get("mode") in ("gauge_arc", "gauge_circle"):
+        return Card(title, joined, gauge=_value_gauge(config, primary.value, text, postfix, region))
+    if config.get("mode") == "history":
+        return Card(title, joined, chart=history if history is not None and history.points else None)
     lines = ()
     if secondary_id := config.get("secondary_dp_id"):
         secondary = _reading(readings, secondary_id)
         lines = (
             _join(_text(config.get("secondary_label")), _value(secondary.value, config.get("secondary_decimals"), region, language), secondary.unit),
         )
-    return Card(_text(config.get("label")) or widget.name, _join(_text(rule.get("prefix")), text, postfix), lines)
+    return Card(title, joined, lines)
 
 
 def _info(widget: WidgetInstance, readings: Mapping[str, Reading], region: str, language: str) -> Card:
@@ -220,7 +279,7 @@ def _weather_condition(current: dict, language: str) -> str:
     return translate(next(key for maximum, key in categories.items() if code <= maximum), language)
 
 
-def _timezone(name: Any):
+def timezone_or_utc(name: Any):
     try:
         return ZoneInfo(_text(name) or "UTC")
     except (ValueError, ZoneInfoNotFoundError):
@@ -228,7 +287,7 @@ def _timezone(name: Any):
 
 
 def _weather_time(value: Any, zone: Any, pattern: str, language: str) -> str:
-    tz = _timezone(zone)
+    tz = timezone_or_utc(zone)
     try:
         if type(value) in (int, float):
             date = datetime.fromtimestamp(value, tz)
@@ -436,8 +495,8 @@ def _thermostat(widget: WidgetInstance, readings: Mapping[str, Reading], region:
         _join(_value(shown_actual, decimals, region, language), unit) if shown_actual is not None else EMPTY,
         _join(unit, translate("target", language)),
         translate("actual", language),
-        f"{format_number(int(minimum) if int(minimum) == minimum else minimum, region)}°",
-        f"{format_number(int(maximum) if int(maximum) == maximum else maximum, region)}°",
+        f"{_plain_number(minimum, region)}°",
+        f"{_plain_number(maximum, region)}°",
         fraction(target),
         fraction(shown_actual),
         translate(mode_key, language) if mode_key else "",
@@ -478,7 +537,7 @@ def _agenda(widget: WidgetInstance, readings: Mapping[str, Reading], language: s
     config = widget.config
     name = _text(config.get("label")) or widget.name
     days = count(config.get("days"), 7, 1, 366)
-    today = (now or datetime.now(UTC)).astimezone(_timezone(timezone)).date()
+    today = (now or datetime.now(UTC)).astimezone(timezone_or_utc(timezone)).date()
     dates = [today + timedelta(days=offset) for offset in range(days)]
     groups: dict[date, list[tuple[str, str]]] = {day: [] for day in dates}
     sources = calendar_sources(widget)
@@ -519,9 +578,12 @@ def widget_card(
     *,
     timezone: str = "Europe/Zurich",
     now: datetime | None = None,
+    history: History | None = None,
 ) -> Card:
     if widget.type == "ValueDisplay":
-        return _value_display(widget, readings, region, language)
+        return _value_display(widget, readings, history, region, language)
+    if widget.type == "Chart":
+        return _chart(widget, history, language)
     if widget.type == "Info":
         return _info(widget, readings, region, language)
     if widget.type == "Wetter":
