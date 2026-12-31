@@ -563,11 +563,13 @@ the *Transformation* tab work as with other adapters.
   - Redirects are not followed.
   - An answer may be at most 1 MB.
 - If a new fetch fails, the object keeps its last value. If an answer does not fit the value
-  path or the data type, the value is reported as *bad*.
+  path or the data type, the value is reported as *bad*. This includes a number that gives no
+  finite decimal number, such as `1e999` for `FLOAT`; the next fetch follows as usual.
 - OBS evaluates **time series** again at every slot boundary, and value paths with `${date.*}`
   at midnight, both without a new request. A new request still follows only the interval.
 - When the request itself names a date (`${date.*}` in `query`), its answer holds for that date,
-  also when it arrives after midnight.
+  also when it arrives after midnight, and at every later evaluation, e.g. at a slot boundary or
+  after a restart.
 - If no slot holds the current time, e.g. because the stored answer is out of date or the
   series has a gap, OBS makes up no value: the object keeps its last value, and the status names
   the capability with "no current data". With forecast.solar this happens at night before the

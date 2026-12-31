@@ -953,6 +953,11 @@ def test_coerce(value, data_type, expected):
         ("nan", "INTEGER"),
         ("inf", "INTEGER"),
         ("1e999999999", "INTEGER"),  # refused before int() builds a billion digits
+        # Beyond the float range, or no finite number: a bad answer, not a stopped poll (review #1618)
+        (10**309, "FLOAT"),
+        ("1e999", "FLOAT"),
+        (float("nan"), "FLOAT"),
+        (float("inf"), "INTEGER"),
     ],
 )
 def test_coerce_rejects(value, data_type):
@@ -1183,3 +1188,28 @@ async def test_a_command_that_works_does_not_clear_the_error_of_another_relay(mo
     await adapter.write(make_binding({"capability": "relay", "params": {"relay": 2}}, direction="DEST"), True)
     assert errors(adapter)["command:relay"].code == "httpApiHttpError"
     assert statuses(mock_bus)[-1].detail_params == {"count": 1, "capabilities": "command:relay", "error": "HTTP 500"}
+
+
+async def test_a_number_beyond_the_float_range_is_a_bad_answer_and_the_poll_goes_on(mock_bus, server, monkeypatch):
+    # Review #1618: float() raised OverflowError out of the polling task, which then stopped.
+    api = server(ok({"v": 10**309}), ok({"v": 42}))
+    clock, delays = [1_000_000.0], []
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 2:
+            raise Stop
+        clock[0] += delay
+
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
+    monkeypatch.setattr(http_api, "_sleep", sleep)
+    capability = {"kind": "poll", "request": {"path": "/v"}, "value": "v", "interval_s": 60, "data_type": "FLOAT"}
+    adapter = await started(mock_bus, config(profile=profile(price=capability)))
+    group = group_of(adapter)
+    group.bindings.append(make_binding({"capability": "price"}))
+    with pytest.raises(Stop):
+        await adapter._poll_loop(group)
+    assert len(api.requests) == 2
+    assert [(event.value, event.quality) for event in values(mock_bus)] == [(None, "bad"), (42.0, "good")]
+    assert delays == [60.0, 60.0]
+    assert errors(adapter) == {}

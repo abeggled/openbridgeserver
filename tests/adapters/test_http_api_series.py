@@ -733,9 +733,53 @@ async def test_an_answer_after_midnight_is_read_for_the_date_its_request_named(m
 async def test_an_answer_after_midnight_without_a_date_in_its_request_is_read_for_now(mock_bus, clock, monkeypatch):
     clock.now = at("2026-12-25T23:59:59+01:00")
     late(clock, monkeypatch, {"days": {"2026-12-25": 25, "2026-12-26": 26}}, 2)
+    stored = []
     adapter, group = await poll(mock_bus, {"value": "days.${date.today}", "interval_s": 3600})
+
+    async def store(key, entry):
+        stored.append(entry.fetched_at)
+
+    monkeypatch.setattr(adapter._cache, "store", store)
     await run(adapter, group)
     assert published(mock_bus) == [(26, "good")]
+    # The cache keeps the time the answer was read for: the request has no date, so it renders the
+    # same at that time, and the test data export reads the value the poll published (review #1629).
+    assert stored == [at("2026-12-26T00:00:01+01:00")]
+
+
+MIDNIGHT = at("2026-12-26T00:00:00+01:00")
+# A request for 25 December whose answer holds the first slot of the 26th, too.
+DATED_SLOTS = {
+    "days": {
+        "2026-12-25": [
+            {"s": MIDNIGHT - 900, "e": MIDNIGHT, "v": 25},
+            {"s": MIDNIGHT, "e": MIDNIGHT + 900, "v": 26},
+        ]
+    }
+}
+DATED_SERIES = {"interval_s": 3600, "current_slot": {"series": "days.${date.today}", "value": "v", "slot": {"start": "s", "end": "e"}}}
+
+
+async def test_a_dated_answer_keeps_its_date_at_a_later_slot_boundary(mock_bus, clock, api):
+    # Review #1619: at the midnight boundary the stored answer was read for the 26th and gave bad.
+    api.answers.append(httpx.Response(200, json=DATED_SLOTS))
+    clock.now, clock.limit = at("2026-12-25T23:50:00+01:00"), 2
+    adapter, group = await poll(mock_bus, DATED_SERIES, query={"day": "${date.today}"})
+    await run(adapter, group)
+    assert [request.url.params["day"] for request in api.requests] == ["2026-12-25"]
+    assert published(mock_bus) == [(25, "good"), (26, "good")]
+    assert clock.delays == [600.0, pytest.approx(900.0)]
+
+
+async def test_a_dated_answer_from_the_cache_keeps_its_date_after_a_restart(mock_bus, clock, api):
+    api.answers.append(httpx.Response(500))
+    clock.now, clock.limit = at("2026-12-25T23:55:00+01:00"), 2
+    adapter, group = await poll(mock_bus, DATED_SERIES, query={"day": "${date.today}"})
+    rendered = adapter._render(group.capability, group.params, clock.now)
+    await adapter._cache.store(group.key, CachedResponse(rendered.fingerprint(), at("2026-12-25T23:50:00+01:00"), json.dumps(DATED_SLOTS).encode()))
+    await run(adapter, group)
+    assert api.requests == []
+    assert published(mock_bus) == [(25, "good"), (26, "good")]
 
 
 async def test_a_time_beyond_the_float_range_is_a_bad_answer_and_the_poll_goes_on(mock_bus, clock, api):
