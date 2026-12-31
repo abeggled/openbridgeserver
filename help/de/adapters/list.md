@@ -593,7 +593,9 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
   - Weiterleitungen werden nicht verfolgt.
   - Eine Antwort darf höchstens 1 MB groß sein.
 - Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
-  nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet.
+  nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet. Das gilt auch für eine
+  Zahl, die keine endliche Kommazahl ergibt, etwa `1e999` bei `FLOAT`; der nächste Abruf folgt
+  wie gewohnt.
 - **Zeitreihen** wertet OBS an jeder Slot-Grenze neu aus, und Wertpfade mit `${date.*}` um
   Mitternacht, beides ohne neue Anfrage. Neu abgefragt wird weiterhin nur nach dem Intervall.
 - Nennt die Anfrage selbst ein Datum (`${date.*}` in `query`), gilt ihre Antwort für dieses
