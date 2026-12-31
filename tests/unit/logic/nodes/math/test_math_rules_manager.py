@@ -291,8 +291,8 @@ async def test_an_idle_countdown_ends_or_is_aborted_but_never_both(expression, e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("count", "expected"), [(6, 50), (7, None)])
-async def test_many_triggers_of_one_block_are_bounded_as_well(count, expected):
+@pytest.mark.parametrize(("count", "expected"), [(6, [50, 51]), (7, [None, None])])
+async def test_many_triggers_of_one_block_are_off_between_firings_and_bounded(count, expected):
     consumers = [{"id": f"t{i}", "mode": "trigger"} for i in range(1, count + 1)]
     used = ", ".join(f"in{i}" for i in range(1, count + 1))
     written = await run_events(
@@ -302,9 +302,9 @@ async def test_many_triggers_of_one_block_are_bounded_as_well(count, expected):
             edge("b", "m", "value", "in20"),
             edge("m", "w", "result", "value"),
         ],
-        [("b", 50)],
+        [("b", 50), ("b", 51)],
     )
-    assert written == [expected]
+    assert written == expected
 
 
 @pytest.mark.asyncio
@@ -341,3 +341,41 @@ async def test_a_debug_override_replaces_the_pulse(overrides, expected):
         debug_overrides=overrides,
     )
     assert written == [expected]
+
+
+@pytest.mark.asyncio
+async def test_the_value_output_of_an_edge_has_no_value_between_edges():
+    written = await run_events(
+        [read("a"), read("b"), node("p", "edge_detect"), rules("max(in1, in2)")],
+        [edge("a", "p", "value"), edge("p", "m", "out", "in1"), edge("b", "m", "value", "in2"), edge("m", "w", "result", "value")],
+        [("b", 50), ("b", 51)],
+    )
+    assert written == [None, None]
+
+
+def test_a_failed_surplus_control_is_no_idle_trigger():
+    nodes = [node("h", "hems_surplus", {"consumers": [{"id": "t", "mode": "trigger"}]}), rules("in1 + 1")]
+    executor = make_executor(nodes, [edge("h", "m", "c_t", "in1")])
+    with patch("obs.logic.executor.hems_surplus.evaluate", side_effect=RuntimeError("boom")):
+        assert executor.execute()["m"] == {"__error__": "Rule 1: in1 has no numeric value"}
+
+
+@pytest.mark.parametrize("handle", ["notify", "acked"])
+def test_an_idle_alarm_report_counts_as_off(handle):
+    nodes = [node("a", "const_value", {"value": "false", "data_type": "bool"}), node("aa", "alarm_ack"), rules("in1 + 1")]
+    executor = make_executor(nodes, [edge("a", "aa", "value", "alarm"), edge("aa", "m", handle, "in1")])
+    assert executor.execute()["m"] == {"result": 1}
+
+
+@pytest.mark.parametrize(
+    ("kind", "handle"),
+    [("timer_cron", "trigger"), ("timer_delay", "trigger"), ("timer_pulse", "out"), ("countdown", "finished"), ("edge_detect", "rising")],
+)
+def test_other_idle_triggers_send_off(kind, handle):
+    executor = make_executor([node("p", kind), rules("in1 + 1")], [edge("p", "m", handle, "in1")])
+    assert executor.execute()["m"] == {"result": 1}
+
+
+def test_the_absent_text_of_an_alarm_is_no_number():
+    executor = make_executor([node("aa", "alarm_ack"), rules("in1 + 1")], [edge("aa", "m", "text", "in1")])
+    assert executor.execute()["m"] == {"__error__": "Rule 1: in1 has no numeric value"}

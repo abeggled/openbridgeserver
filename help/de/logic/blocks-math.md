@@ -48,7 +48,9 @@ und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, we
 
 - ein in einer Regel verwendeter Eingang nicht verbunden ist, noch keinen Wert hat oder keine Zahl
   liefert (anders als beim Baustein **Formel** zählt er nicht als 0). Das gilt auch für einen
-  Eingang in dem Zweig einer Bedingung, der gerade nicht gebraucht wird;
+  Eingang in dem Zweig einer Bedingung, der gerade nicht gebraucht wird, und für den **Ausgang** der
+  **Flankenerkennung**, der zwischen zwei Flanken keinen Wert hat (ihre beiden Trigger-Ausgänge
+  zählen dann als 0);
 - eine Regel nicht berechnet werden kann, z. B. bei einer Division durch null;
 - ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
 

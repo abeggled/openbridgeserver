@@ -608,6 +608,9 @@ class GraphExecutor:
         # a failed producer (see the unresolved filter below).
         hems_levels = {node.id: hems_surplus.level_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
         hems_ids = set(hems_levels)
+        # Trigger outputs that are absent between firings, for the math_rules inputs they feed.
+        silent_triggers = {node.id: hems_surplus.trigger_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
+        silent_triggers.update({node.id: {"notify", "acked"} for node in self.flow.nodes if node.type == "alarm_ack"})
         hems_only_on_change = {node.id for node in self.flow.nodes if node.type == "hems_surplus" and hems_surplus.only_on_change(node.data)}
         for node_id, handles in self.retained_boundary_handles.items():
             retained_boundary_handles.setdefault(node_id, set()).update(handles)
@@ -675,6 +678,8 @@ class GraphExecutor:
                             has_value, value = True, retained[src_handle]
                     elif src_handle not in src_out.get("_emitted", ()):
                         has_value = False  # "send every cycle": once per cycle, not on every run of the sheet
+                if not has_value and node.type == "math_rules" and src_handle in silent_triggers.get(src_id, ()) and "__error__" not in src_out:
+                    has_value, value = True, False  # a trigger output is sent only when it fires; between firings it is off
                 if has_value:
                     inputs[handle] = value
                 else:
