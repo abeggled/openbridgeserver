@@ -342,6 +342,9 @@ _HELD_ON_UNRESOLVED_SOURCE = frozenset({"change_filter", "edge_detect"})
 # its other outputs are levels. A countdown likewise pulses on
 # ``_COUNTDOWN_PULSE_HANDLES`` only.
 _PULSE_ORIGIN_NODE_TYPES = frozenset({"change_filter", "countdown", "edge_detect", "hems_surplus", "timer_delay"})
+# Combinations of pulse values probed for one math_rules block (six yes/no pulses);
+# with more, the result counts as dependent on them, which bounds the cost of a run.
+_MATH_RULES_MAX_PROBES = 64
 _COUNTDOWN_PULSE_HANDLES = frozenset({"finished", "aborted"})
 _COUNTDOWN_LEVEL_HANDLES = ("hours", "minutes", "seconds", "text", "remaining_s", "percent", "running")
 
@@ -7278,6 +7281,45 @@ class LogicManager:
                         return True
                 return False
 
+            def _pulse_values(pulse_edge: Any) -> list[Any]:
+                """The values the pulse on this edge can have."""
+                values: list[Any] = [False, True]
+                source = _node_by_id_early.get(pulse_edge.source)
+                if source is not None and source.type == "edge_detect" and (pulse_edge.sourceHandle or "out") == "out":
+                    # "out" carries a CONFIGURED value, not a boolean.
+                    # Probing only False/True would call `in1 > 5`
+                    # independent of a pulse whose real value is 10,
+                    # and the idle placeholder would then be published.
+                    for _field, _default in (("value_rising", "true"), ("value_falling", "false")):
+                        values.append(_fan_in_probe._coerce_typed_value(source, (source.data or {}).get(_field, _default), "bool"))
+                return values
+
+            def _math_rules_ignore_pulses(pulse_edge: Any, target_node: Any, target_inputs: dict[str, Any]) -> bool:
+                """Is the result the same for every combination of the block's pulses?
+
+                Flipping one pulse at a time misses in1 * in2, where each looks
+                irrelevant while the other is idle. The block has no result
+                without an input it uses, so there is no "absent" probe either.
+                """
+                pulse_edges = [
+                    edge
+                    for edge in _effective_edges
+                    if edge.target == target_node.id
+                    and (edge is pulse_edge or _pulse_input_edge(edge))
+                    and (edge.targetHandle or "in") not in debug_overrides.get(target_node.id, {})
+                ]
+                pulse_values = [_pulse_values(edge) for edge in pulse_edges]
+                if math.prod(map(len, pulse_values)) > _MATH_RULES_MAX_PROBES:
+                    return False
+                handles = [edge.targetHandle or "in" for edge in pulse_edges]
+                current = outputs.get(target_node.id, {})
+                return all(
+                    GraphExecutor._nan_aware_equal(
+                        _fan_in_probe._eval_node(target_node, {**target_inputs, **dict(zip(handles, values, strict=True))}), current
+                    )
+                    for values in itertools.product(*pulse_values)
+                )
+
             def _fresh_fan_in_preserves_output(pulse_edge: Any) -> bool:
                 target_node = _node_by_id_early.get(pulse_edge.target)
                 if target_node is None or target_node.type not in _pure_fan_in_types:
@@ -7292,30 +7334,19 @@ class LogicManager:
                 target_inputs.update(debug_overrides.get(pulse_edge.target, {}))
                 target_inputs.pop(pulse_edge.targetHandle or "in", None)
                 try:
+                    if target_node.type == "math_rules":
+                        return _math_rules_ignore_pulses(pulse_edge, target_node, target_inputs)
                     effective_inputs = GraphExecutor._resolve_effective_inputs(target_node, target_inputs)
-                    # A math_rules block has no defined result without an input it
-                    # uses; whether the pulse matters is up to the counterfactuals.
-                    if target_node.type != "math_rules":
-                        without_pulse = _fan_in_probe._eval_node(target_node, effective_inputs)
-                        if not GraphExecutor._nan_aware_equal(without_pulse, outputs.get(pulse_edge.target, {})):
-                            return False
+                    without_pulse = _fan_in_probe._eval_node(target_node, effective_inputs)
+                    if not GraphExecutor._nan_aware_equal(without_pulse, outputs.get(pulse_edge.target, {})):
+                        return False
                     if target_node.type in _pure_fan_in_types:
                         # A sibling is decisive only if either possible pulse
                         # value leaves the result unchanged. Merely matching
                         # the absent-input default would wrongly call AND(True,
                         # missing) independent when the missing False itself
                         # is what determines the output.
-                        counterfactuals: list[Any] = [False, True]
-                        _pulse_source = _node_by_id_early.get(pulse_edge.source)
-                        if _pulse_source is not None and _pulse_source.type == "edge_detect" and (pulse_edge.sourceHandle or "out") == "out":
-                            # "out" carries a CONFIGURED value, not a boolean.
-                            # Probing only False/True would call `in1 > 5`
-                            # independent of a pulse whose real value is 10,
-                            # and the idle placeholder would then be published.
-                            for _field, _default in (("value_rising", "true"), ("value_falling", "false")):
-                                counterfactuals.append(
-                                    _fan_in_probe._coerce_typed_value(_pulse_source, (_pulse_source.data or {}).get(_field, _default), "bool")
-                                )
+                        counterfactuals = _pulse_values(pulse_edge)
                         for counterfactual in counterfactuals:
                             counterfactual_inputs = dict(target_inputs)
                             counterfactual_inputs[pulse_edge.targetHandle or "in"] = counterfactual

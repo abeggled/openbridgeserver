@@ -127,3 +127,28 @@ def test_a_rule_using_a_further_input_changes_the_settings_but_not_the_wiring():
     before, after = signature("in1 > 10"), signature("in1 > 10 or in2 > 5")
     assert before[0] != after[0]
     assert before[1] == after[1]
+
+
+async def run_with_idle_pulses(kind, handle, count, expression, config=None):
+    pulses = range(1, count + 1)
+    nodes = [read("a"), read("b"), *(node(f"p{i}", kind, config) for i in pulses), rules(expression, input_count=20)]
+    edges = [edge("b", "m", "value", "in20"), edge("m", "w", "result", "value")]
+    edges += [edge("a", f"p{i}", "value") for i in pulses] + [edge(f"p{i}", "m", handle, f"in{i}") for i in pulses]
+    return await run_events(nodes, edges, [("b", 50)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "handle"), [("edge_detect", "rising"), ("change_filter", "changed")])
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [("in1 * in2 * in20", None), ("max(in1 * in2, in20)", 50)],  # only both pulses together decide the first one
+)
+async def test_idle_pulses_are_judged_together(kind, handle, expression, expected):
+    assert await run_with_idle_pulses(kind, handle, 2, expression) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "expected"), [(6, 50), (7, None)])
+async def test_too_many_pulses_to_probe_count_as_decisive(count, expected):
+    expression = f"max(in20, {', '.join(f'in{i}' for i in range(1, count + 1))})"
+    assert await run_with_idle_pulses("edge_detect", "rising", count, expression) == [expected]
