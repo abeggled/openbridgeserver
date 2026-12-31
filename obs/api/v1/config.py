@@ -51,6 +51,8 @@ from obs.core.system_datapoints import SYSTEM_DATAPOINT_IDS, is_system_datapoint
 from obs.datetime_format import DATETIME_SETTING_KEYS, validate_datetime_setting
 from obs.db.backup import copy_for_backup, restore_copy
 from obs.db.database import Database, get_db
+from obs.eink import SETTINGS_KEY as EINK_SETTINGS_KEY
+from obs.eink import DisplaySettings
 from obs.logic.capabilities import LOGIC_CAPABILITIES, LOGIC_CREATE_CAPABILITY
 from obs.logic.cron_migration import log_changes as log_cron_changes
 from obs.logic.cron_migration import migrate_flow as migrate_cron_flow
@@ -1478,6 +1480,8 @@ async def import_config(
                 validate_datetime_setting(s.key, s.value)
             elif s.key in REGIONAL_SETTING_KEYS:
                 validate_regional_setting(s.key, s.value)
+            elif s.key == EINK_SETTINGS_KEY:
+                DisplaySettings.model_validate_json(s.value)
             elif s.key == VISU_DEVICES_KEY:
                 parse_visu_devices(s.value)
             elif s.key == VISU_ALARMS_KEY:

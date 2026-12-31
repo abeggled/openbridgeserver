@@ -48,6 +48,9 @@ websockets>=17,<18       # major versions have broken the connect/send API
 # ioBroker socketio v7 still speaks Engine.IO v3; python-socketio v4 is compatible.
 python-socketio[asyncio_client]>=5.16.1,<6
 
+# e-ink displays — renders Visu pages to monochrome images
+Pillow>=11,<14
+
 # Logic Engine — iCalendar function block
 icalendar>=6.1.0,<8                  # RFC 5545 iCal parser
 recurring-ical-events>=3.3.0,<4     # expands recurring VEVENT components
