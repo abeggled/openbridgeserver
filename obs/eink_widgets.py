@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import operator
@@ -140,17 +141,41 @@ def _display_rule(config: dict, value: Any) -> dict:
     return fallback
 
 
+_ARITHMETIC = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    # The remainder keeps the sign of the dividend, as in the Visu's JavaScript.
+    ast.Mod: math.fmod,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _evaluate(node: ast.expr, value: float) -> float:
+    match node:
+        case ast.BinOp(left, operation, right) if type(operation) in _ARITHMETIC:
+            return _ARITHMETIC[type(operation)](_evaluate(left, value), _evaluate(right, value))
+        case ast.UnaryOp(operation, operand) if type(operation) in _ARITHMETIC:
+            return _ARITHMETIC[type(operation)](_evaluate(operand, value))
+        case ast.Name("x"):
+            return value
+        case ast.Constant(int() | float() as number):
+            return number
+    raise ValueError("Unsupported calculation")
+
+
 def _calculate(value: Any, formula: Any) -> Any:
     suffix = _text(formula)
-    if type(value) not in (int, float) or not re.fullmatch(r"[\d.\s+\-*/%()eE]{1,80}", suffix) or "**" in suffix or "//" in suffix:
+    if type(value) not in (int, float) or not re.fullmatch(r"[\d.\s+\-*/%()eE]{1,80}", suffix):
         return value
-    from obs.logic.executor import ExecutionError, GraphExecutor
-
     try:
-        result = GraphExecutor._safe_eval(f"x {suffix}", {"x": value})
-        return result if type(result) in (int, float) and math.isfinite(result) else value
-    except (ExecutionError, OverflowError):
+        result = _evaluate(ast.parse(f"x {suffix}", mode="eval").body, value)
+    except (SyntaxError, ValueError, ArithmeticError):
         return value
+    # Adding zero turns a negative zero into a plain one.
+    return result + 0 if math.isfinite(result) else value
 
 
 def _join(*parts: str) -> str:
@@ -366,12 +391,12 @@ def _temperatures(day: dict) -> tuple[int | None, int | None]:
 
 
 def _weather_forecast(days: list[dict], zone: Any, config: dict, degree: str, language: str) -> tuple[ForecastDay, ...]:
-    # The Visu's daily series includes today at index 0. Preserve each record's
-    # association between date, high, low, precipitation and condition.
-    valid = [(day, *_temperatures(day)) for day in days if day.get("time", day.get("dt")) is not None]
+    # The daily series starts with today. Leave it out before dropping incomplete days,
+    # so that a missing value for today does not cost the forecast for tomorrow.
+    valid = [(day, *_temperatures(day)) for day in days[1:] if day.get("time", day.get("dt")) is not None]
     valid = [(day, high, low) for day, high, low in valid if high is not None and low is not None]
     forecasts = []
-    for day, high, low in valid[1 : 1 + count(config.get("forecast_days"), 4, 1, 7)]:
+    for day, high, low in valid[: count(config.get("forecast_days"), 4, 1, 7)]:
         weekday = _weather_time(day.get("time", day.get("dt")), zone, "EEE", language).rstrip(".")
         if not weekday:
             continue

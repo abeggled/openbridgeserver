@@ -68,6 +68,10 @@ def time_range(preset: str, now: datetime, zone: tzinfo) -> tuple[datetime, date
     def midnight(day: date) -> datetime:
         return datetime.combine(day, time.min, zone).astimezone(UTC)
 
+    def before(day: date) -> datetime:
+        # History queries include their upper bound, but midnight belongs to the next day.
+        return midnight(day) - timedelta(microseconds=1)
+
     monday = today - timedelta(days=today.weekday())
     first = today.replace(day=1)
     match preset:
@@ -78,11 +82,11 @@ def time_range(preset: str, now: datetime, zone: tzinfo) -> tuple[datetime, date
         case "this_month":
             return midnight(first), now
         case "yesterday":
-            return midnight(today - timedelta(days=1)), midnight(today)
+            return midnight(today - timedelta(days=1)), before(today)
         case "last_week":
-            return midnight(monday - timedelta(days=7)), midnight(monday)
+            return midnight(monday - timedelta(days=7)), before(monday)
         case "last_month":
-            return midnight((first - timedelta(days=1)).replace(day=1)), midnight(first)
+            return midnight((first - timedelta(days=1)).replace(day=1)), before(first)
     return now - _DURATIONS[DEFAULT_TIME_RANGE], now
 
 
@@ -186,18 +190,26 @@ def _day_pattern(region: str) -> str:
     return "dd.MM." if region.startswith("de") or region.endswith("CH") else "dd/MM"
 
 
+def _instants(wall: datetime) -> list[datetime]:
+    """When a local time occurs: twice as clocks go back, never as they go forward."""
+    both = (wall, wall.replace(fold=1))
+    return [moment for moment in both if moment.astimezone(UTC).astimezone(wall.tzinfo).replace(tzinfo=None, fold=0) == wall.replace(tzinfo=None)]
+
+
 def time_ticks(history: History, maximum: int) -> list[tuple[float, str]]:
     """Labels at round local times; midnight is labelled with the date."""
     seconds = history.end - history.start
     step = next((step for step in _TICK_STEPS if seconds / step <= max(1, maximum)), _TICK_STEPS[-1])
     day = datetime.fromtimestamp(history.start, history.zone).date()
     last = datetime.fromtimestamp(history.end, history.zone).date()
-    ticks = []
+    ticks: dict[float, str] = {}
     while day <= last:
         if day.toordinal() % max(1, step // _DAY) == 1 % max(1, step // _DAY):
             for offset in range(0, _DAY, min(step, _DAY)):
-                moment = datetime.combine(day, time(offset // _HOUR, offset % _HOUR // 60), history.zone)
-                if history.start <= moment.timestamp() <= history.end:
-                    ticks.append((moment.timestamp(), format_datetime(moment, "HH:mm" if offset else _day_pattern(history.region))))
+                wall = datetime.combine(day, time(offset // _HOUR, offset % _HOUR // 60), history.zone)
+                # A day whose midnight is skipped still starts, just later, and keeps its date label.
+                for moment in _instants(wall) if offset else [wall]:
+                    if history.start <= moment.timestamp() <= history.end:
+                        ticks.setdefault(moment.timestamp(), format_datetime(wall, "HH:mm" if offset else _day_pattern(history.region)))
         day += timedelta(days=1)
-    return ticks
+    return sorted(ticks.items())

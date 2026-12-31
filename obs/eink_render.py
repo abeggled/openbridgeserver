@@ -559,7 +559,11 @@ class DisplayRenderer:
     def discard_unconfigured(self, devices: list[Display]) -> None:
         configs = {device.mac: device for device in devices}
         for mac, entry in list(self._entries.items()):
-            if configs.get(mac) != entry.config:
+            config = configs.get(mac)
+            if config is not None and config == entry.config.model_copy(update={"refresh_rate": config.refresh_rate}):
+                # The interval does not affect the image, which may already be announced to the device.
+                entry.config = config
+            else:
                 if entry.task:
                     entry.task.cancel()
                 del self._entries[mac]

@@ -89,6 +89,11 @@ async def test_managed_device_create_update_render_and_delete(client, auth_heade
         assert rendered.crop((0, 0, 79, 480)).getextrema() == (255, 255)
     assert weather_calls == [weather_url]
     assert (await client.get("/api/setup/", headers=DEVICE)).json()["image_url"] == display.json()["image_url"]
+    # A new interval must not withdraw the image that was just announced.
+    device["refresh_rate"] = 600
+    assert (await client.put(URL, json=config, headers=auth_headers)).status_code == 200
+    assert (await client.get(image_url.removeprefix("http://obs.lan:8080"))).content == image.content
+    assert (await client.get("/api/display", headers=device_headers)).json()["refresh_rate"] == 600
     device["name"] = "Eingang"
     assert (await client.put(URL, json=config, headers=auth_headers)).json()["devices"][0]["name"] == "Eingang"
     config["devices"] = []

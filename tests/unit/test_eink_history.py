@@ -32,9 +32,9 @@ def history(points, *, hours=24, width=0, **overrides):
         ("today", "2026-07-14T22:00", "2026-07-14T22:30"),
         ("this_week", "2026-07-12T22:00", "2026-07-14T22:30"),
         ("this_month", "2026-06-30T22:00", "2026-07-14T22:30"),
-        ("yesterday", "2026-07-13T22:00", "2026-07-14T22:00"),
-        ("last_week", "2026-07-05T22:00", "2026-07-12T22:00"),
-        ("last_month", "2026-05-31T22:00", "2026-06-30T22:00"),
+        ("yesterday", "2026-07-13T22:00", "2026-07-14T21:59"),
+        ("last_week", "2026-07-05T22:00", "2026-07-12T21:59"),
+        ("last_month", "2026-05-31T22:00", "2026-06-30T21:59"),
         ("unknown", "2026-07-07T22:30", "2026-07-14T22:30"),
     ],
 )
@@ -131,6 +131,24 @@ def test_value_axis_uses_round_steps_around_the_data(low, high, maximum, ticks, 
 def test_time_axis_uses_round_local_times(hours, region, maximum, labels):
     result = time_ticks(history([], hours=hours, region=region), maximum)
     assert [label for _, label in result] == labels
+
+
+@pytest.mark.parametrize(
+    ("end", "zone", "maximum", "labels"),
+    [
+        # Clocks go forward from 02:00 to 03:00, and back from 03:00 to 02:00.
+        (datetime(2026, 3, 29, 2, tzinfo=UTC), "Europe/Zurich", 6, ["29.03.", "00:30", "01:00", "01:30", "03:00", "03:30", "04:00"]),
+        (datetime(2026, 10, 25, 2, tzinfo=UTC), "Europe/Zurich", 3, ["01:00", "02:00", "02:00", "03:00"]),
+        # In Havana, midnight itself is skipped.
+        (datetime(2026, 3, 8, 7, tzinfo=UTC), "America/Havana", 3, ["23:00", "08.03.", "02:00", "03:00"]),
+    ],
+)
+def test_time_axis_follows_clock_changes(end, zone, maximum, labels):
+    data = History((), end.timestamp() - 3 * 3600, end.timestamp(), zone=ZoneInfo(zone))
+    ticks = time_ticks(data, maximum)
+    assert [label for _, label in ticks] == labels
+    moments = [moment for moment, _ in ticks]
+    assert moments == sorted(set(moments))
 
 
 def test_only_one_series_is_requested():

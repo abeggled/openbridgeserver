@@ -264,3 +264,31 @@ def test_every_text_is_translated_into_every_language():
         for language in SUPPORTED_LANGUAGES:
             text = label(key, language)
             assert text and ("{n}" in text) == (key == "no_events")
+
+
+@pytest.mark.parametrize(
+    ("value", "calculation", "expected"),
+    [
+        (-5, "% 3", "-2"),
+        (5, "% -3", "2"),
+        (-6, "% 3", "0"),
+        (10, "* -(2 + 1) / +4", "-7.5"),
+        (10, "- 2e0", "8"),
+        # Not computable: the value stays as it is.
+        *((10, formula, "10") for formula in ("** 2", "// 3", "/ 0", "% 0", "(3)", "+", "* 1e400", "* 2j")),
+    ],
+)
+def test_calculations_match_the_visu(value, calculation, expected):
+    config = {"rules": [{"fn": "default", "calculation": calculation, "decimals": 1 if "." in expected else 0}]}
+    assert widget_card(widget("ValueDisplay", config, "dp"), {"dp": Reading(value)}, None, "de-CH", "de").value == expected
+
+
+def test_incomplete_today_keeps_the_forecast_for_tomorrow():
+    daily = {
+        "time": ["2026-07-06", "2026-07-07", "2026-07-08", "2026-07-09"],
+        "temperature_2m_max": [None, 21, None, 23],
+        "temperature_2m_min": [16, 17, 18, 19],
+    }
+    payload = {"timezone": "Europe/Zurich", "current": {"temperature_2m": 20}, "daily": daily}
+    card = widget_card(widget("Wetter", {"forecast_days": 2}), {}, payload, "de-CH", "de")
+    assert [day.high for day in card.forecast] == ["21°C", "23°C"]
