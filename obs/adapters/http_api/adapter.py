@@ -27,6 +27,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -194,7 +195,13 @@ def coerce(value: Any, data_type: str) -> Any:
             return value
         if isinstance(value, str):
             return _integer_of_text(value)
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # The message leaves the value out: str() of an int fails beyond 4300 digits.
+        raise ValueError("The value is beyond the range of a number") from None
+    if not math.isfinite(number):
+        raise ValueError("The value is no finite number")
     if data_type == "FLOAT":
         return number
     if not number.is_integer():

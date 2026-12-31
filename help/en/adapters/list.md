@@ -520,7 +520,8 @@ the *Transformation* tab work as with other adapters.
   - Redirects are not followed.
   - An answer may be at most 1 MB.
 - If a new fetch fails, the object keeps its last value. If an answer does not fit the value
-  path or the data type, the value is reported as *bad*.
+  path or the data type, the value is reported as *bad*. This includes a number that gives no
+  finite decimal number, such as `1e999` for `FLOAT`; the next fetch follows as usual.
 - The instance status names the affected capabilities. A capability stays there while one of its
   requests fails, even when the same capability answers with other parameters. Secret values
   appear neither there nor in the log or the support package.

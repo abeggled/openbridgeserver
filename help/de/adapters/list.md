@@ -552,7 +552,9 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
   - Weiterleitungen werden nicht verfolgt.
   - Eine Antwort darf höchstens 1 MB groß sein.
 - Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
-  nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet.
+  nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet. Das gilt auch für eine
+  Zahl, die keine endliche Kommazahl ergibt, etwa `1e999` bei `FLOAT`; der nächste Abruf folgt
+  wie gewohnt.
 - Der Status der Instanz nennt die betroffenen Fähigkeiten. Eine Fähigkeit bleibt dort, solange
   eine ihrer Anfragen scheitert, auch wenn dieselbe Fähigkeit mit anderen Parametern antwortet.
   Geheime Werte erscheinen weder dort noch im Log oder im Support-Paket.
