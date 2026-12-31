@@ -2867,6 +2867,7 @@ class GraphExecutor:
                     "date": format_datetime(now, str(self.app_config.get("date_format", DEFAULT_DATE_FORMAT)), language),
                     "time": format_datetime(now, str(self.app_config.get("time_format", DEFAULT_TIME_FORMAT)), language),
                     "custom": format_datetime(now, str(d.get("custom_format") or DEFAULT_CUSTOM_FORMAT), language),
+                    "unix_s": int(now.timestamp()),
                 }
 
             case "timer_delay":
