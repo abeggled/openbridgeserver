@@ -52,6 +52,23 @@ describe('MathRulesConfig', () => {
     expect(w.props('data').label).toBe('Summe')
   })
 
+  it('checks the text while typing but stores it only when the field is left', async () => {
+    const w = mountCfg({ rules: [R('a', 'in1'), R('b', 'x')] })
+    const field = get(w, 'math-rule-expression-1')
+    // setValue() would fire "change" as well.
+    const type = text => { field.element.value = text; return field.trigger('input') }
+    await type('x * in3')
+    expect(w.emitted('update')).toBeUndefined()
+    expect(field.element.value).toBe('x * in3')
+    expect(get(w, 'math-rule-issue-1').text()).toContain('in3')
+    expect(get(w, 'math-rule-expression-0').element.value).toBe('in1')
+    await type('x * in2')
+    await field.trigger('change')
+    expect(w.emitted('update')).toHaveLength(1)
+    expect(stored(w)[1]).toEqual(R('b', 'x * in2'))
+    expect(get(w, 'math-rule-issue-1').exists()).toBe(false)
+  })
+
   it('skips an id that is taken further up', async () => {
     const w = mountCfg({ rules: [R('r2', 'in1')] })
     await get(w, 'math-rule-add').trigger('click')

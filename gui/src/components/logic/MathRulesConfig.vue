@@ -42,13 +42,14 @@
             >⠿</span>
             <span class="text-xs font-mono text-slate-400 w-5 shrink-0" :data-testid="'math-rule-position-' + i">{{ i + 1 }}</span>
             <input
-              :value="rule.expression"
+              :value="texts[i]"
               class="input text-xs font-mono flex-1 min-w-0"
               :class="{ 'border-red-500': issues[i].length }"
               :aria-label="$t('logic.nodeConfig.math_rules.expression', { n: i + 1 })"
               :aria-invalid="issues[i].length > 0"
               :data-testid="'math-rule-expression-' + i"
-              @input="setExpression(i, $event.target.value)"
+              @input="draft = { id: rule.id, text: $event.target.value }"
+              @change="setExpression(i, $event.target.value)"
             />
             <button
               class="text-xs text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -80,7 +81,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { VueDraggable } from 'vue-draggable-plus'
 import { mathRuleIssues, mathRules, mathRulesInputCount } from '@/utils/logicMathRules'
 
@@ -99,7 +100,11 @@ const rules = computed({
   set: rows => emit('update', { ...props.data, rules: JSON.stringify(rows) }),
 })
 
-const issues = computed(() => rules.value.map((rule, i) => mathRuleIssues(rule.expression, i, inputCount.value)))
+// Text being typed. It is checked live but stored only when the field is left:
+// every update is saved and run, and `in1 * 1` on the way to `in1 * 10` is valid.
+const draft = ref(null)
+const texts = computed(() => rules.value.map(rule => (draft.value?.id === rule.id ? draft.value.text : rule.expression)))
+const issues = computed(() => texts.value.map((text, i) => mathRuleIssues(text, i, inputCount.value)))
 
 function setInputCount(event) {
   const count = mathRulesInputCount(event.target.value)
@@ -120,6 +125,7 @@ function removeRule(i) {
 }
 
 function setExpression(i, expression) {
+  draft.value = null
   rules.value = rules.value.map((rule, idx) => (idx === i ? { ...rule, expression } : rule))
 }
 </script>

@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
-from obs.logic import alarm_ack, countdown, hems_surplus
+from obs.logic import alarm_ack, countdown, hems_surplus, math_rules
 from obs.logic.booleans import to_bool
 from obs.logic.graph_analysis import TICK_BOUNDARY_NODE_TYPES, analyze_topology
 from obs.logic.models import FlowData, LogicNode
@@ -884,7 +884,7 @@ class GraphExecutor:
 
     def _build_edge_map(self) -> dict[str, dict[str, tuple[str, str]]]:
         edge_map: dict[str, dict[str, tuple[str, str]]] = {}
-        for edge in self.flow.edges:
+        for edge in math_rules.edges_in_use(self.flow):
             src_handle = edge.sourceHandle or "out"
             tgt_handle = edge.targetHandle or "in"
             edge_map.setdefault(edge.target, {})[tgt_handle] = (edge.source, src_handle)
@@ -3636,18 +3636,16 @@ class GraphExecutor:
         of the rule directly before. A rule that cannot be calculated fails the
         whole block, so ``result`` is absent and never a partial value.
         """
-        count = int(max(2.0, min(20.0, self._to_num(d.get("input_count"), 2.0))))
-        rules = self._load_rule_list(d.get("rules", [{"expression": "in1 + in2"}]))
-        if not rules:
+        expressions = math_rules.expressions(d)
+        if not expressions:
             raise ExecutionError("No calculation rule configured")
 
-        ports = {f"in{i}" for i in range(1, count + 1)}
+        ports = {f"in{i}" for i in range(1, math_rules.input_count(d) + 1)}
         result: Any = None
-        for number, rule in enumerate(rules, start=1):
-            expression = str(rule.get("expression") or "").strip()
+        for number, expression in enumerate(expressions, start=1):
             try:
-                names = {n.id for n in ast.walk(ast.parse(expression, mode="eval")) if isinstance(n, ast.Name)}
-            except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+                names = math_rules.names(expression)
+            except ValueError as exc:
                 raise ExecutionError(f"Rule {number}: Formula error: {exc}") from exc
             # Checked before evaluating: "1 or in11" would hide the bad reference.
             invalid = sorted(n for n in names if (n == "x" and number == 1) or (re.fullmatch(r"in\d+", n) and n not in ports))

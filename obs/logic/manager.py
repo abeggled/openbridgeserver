@@ -42,7 +42,7 @@ import httpx
 
 from obs.core.json import jsonable
 from obs.core.url_values import encode_url_value
-from obs.logic import alarm_ack, hems_surplus
+from obs.logic import alarm_ack, hems_surplus, math_rules
 from obs.logic import countdown as countdown_engine
 from obs.logic.cron_dialect import croniter_expression as cron_croniter_expression
 from obs.logic.cron_dialect import schedule_problem as cron_schedule_problem
@@ -4895,7 +4895,7 @@ class LogicManager:
         # Match GraphExecutor._build_edge_map(): when several edges target
         # the same input handle, the last edge is the only effective one.
         _effective_edge_by_target_init: dict[tuple[str, str], Any] = {}
-        for _edge in flow.edges:
+        for _edge in math_rules.edges_in_use(flow):
             _effective_edge_by_target_init[(_edge.target, _edge.targetHandle or "in")] = _edge
         _effective_edges_init = list(_effective_edge_by_target_init.values())
         wired_inputs = {(e.target, e.targetHandle or "in") for e in _effective_edges_init}
@@ -6408,7 +6408,7 @@ class LogicManager:
         # both the async-replay machinery further down and the change_filter
         # correction immediately below can require it.
         _effective_edge_by_target: dict[tuple[str, str], Any] = {}
-        for _e in flow.edges:
+        for _e in math_rules.edges_in_use(flow):
             _effective_edge_by_target[(_e.target, _e.targetHandle or "in")] = _e
         _effective_edges = list(_effective_edge_by_target.values())
         _change_filter_ids = {n.id for n in flow.nodes if n.type == "change_filter"}
@@ -7292,9 +7292,12 @@ class LogicManager:
                 target_inputs.pop(pulse_edge.targetHandle or "in", None)
                 try:
                     effective_inputs = GraphExecutor._resolve_effective_inputs(target_node, target_inputs)
-                    without_pulse = _fan_in_probe._eval_node(target_node, effective_inputs)
-                    if not GraphExecutor._nan_aware_equal(without_pulse, outputs.get(pulse_edge.target, {})):
-                        return False
+                    # A math_rules block has no defined result without an input it
+                    # uses; whether the pulse matters is up to the counterfactuals.
+                    if target_node.type != "math_rules":
+                        without_pulse = _fan_in_probe._eval_node(target_node, effective_inputs)
+                        if not GraphExecutor._nan_aware_equal(without_pulse, outputs.get(pulse_edge.target, {})):
+                            return False
                     if target_node.type in _pure_fan_in_types:
                         # A sibling is decisive only if either possible pulse
                         # value leaves the result unchanged. Merely matching

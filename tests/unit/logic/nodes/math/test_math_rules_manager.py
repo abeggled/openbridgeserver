@@ -1,0 +1,76 @@
+"""``math_rules`` in a real LogicManager run: unused inputs and idle pulses (issue #1658)."""
+
+from __future__ import annotations
+
+import uuid
+from unittest.mock import patch
+
+import pytest
+
+from obs.logic import math_rules
+from tests.unit.conftest import edge, make_executor, node
+from tests.unit.test_host_check import _flow, _make_manager
+
+
+def read(node_id):
+    return node(node_id, "datapoint_read", {"datapoint_id": str(uuid.uuid4())})
+
+
+def rules(*expressions, **data):
+    return node("m", "math_rules", {"rules": [{"expression": e} for e in expressions], **data})
+
+
+async def run_events(nodes, edges, events):
+    """Run one event per entry and return the values handed to the Write Object."""
+    manager = _make_manager()
+    nodes = [*nodes, node("w", "datapoint_write", {"datapoint_id": str(uuid.uuid4())})]
+    flow = _flow(nodes, edges)
+    manager._graphs["g"] = ("test", True, flow)
+    manager._node_state["g"] = {}
+    written = []
+    for source, value in events:
+        with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
+            out = await manager._execute_graph("g", "test", flow, {source: {"value": value, "changed": True}})
+        written.append(out["w"]["_write_value"])
+    return written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "handle"), [("edge_detect", "rising"), ("change_filter", "changed")])
+@pytest.mark.parametrize(("expression", "expected"), [("max(in1, in2)", 50), ("in1 + in2", None)])
+async def test_idle_pulse_only_holds_back_a_result_that_depends_on_it(kind, handle, expression, expected):
+    written = await run_events(
+        [read("a"), read("b"), node("p", kind), rules(expression)],
+        [edge("a", "p", "value"), edge("p", "m", handle, "in1"), edge("b", "m", "value", "in2"), edge("m", "w", "result", "value")],
+        [("b", 50)],
+    )
+    assert written == [expected]
+
+
+@pytest.mark.asyncio
+async def test_unused_input_without_a_value_does_not_block_a_change_filter():
+    written = await run_events(
+        [read("a"), read("b"), rules("in1 * 2"), node("cf", "change_filter")],
+        [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2"), edge("m", "cf", "result"), edge("cf", "w", "out", "value")],
+        [("a", 1), ("a", 2)],
+    )
+    assert written == [2, 4]
+
+
+@pytest.mark.parametrize("handle", ["in2", "in3"])  # unused, and left over from a higher input count
+def test_failed_producer_on_an_unused_input_does_not_fail_the_block(handle):
+    nodes = [
+        node("a", "const_value", {"value": "10"}),
+        node("bad", "math_formula", {"formula": "1/0"}),
+        rules("in1 * 2"),
+        node("cf", "change_filter"),
+    ]
+    edges = [edge("a", "m", "value", "in1"), edge("bad", "m", "result", handle), edge("m", "cf", "result")]
+    assert make_executor(nodes, edges).execute()["m"] == {"result": 20}
+
+
+def test_rule_helpers():
+    assert math_rules.expressions({"rules": [{"expression": 0}, {}, 1]}) == ["0", ""]
+    assert math_rules.expressions({"rules": None}) == []
+    assert math_rules.used_inputs({"input_count": 3, "rules": [{"expression": "in1 +"}, {"expression": "x + in3 + in4"}]}) == {"in3"}
+    assert [math_rules.input_count({"input_count": c}) for c in (float("nan"), float("inf"), 2.9, 10**400)] == [2, 20, 2, 2]
