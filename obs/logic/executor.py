@@ -21,6 +21,8 @@ from datetime import date as _date
 from datetime import datetime as _datetime
 from datetime import time as _time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import lru_cache
+from types import CodeType
 from typing import Any
 from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
@@ -123,7 +125,7 @@ _ALARM_PULSE_OUTPUTS = frozenset(
 )
 # Blocks without state between an impulse and an alarm input: evaluating them
 # once more, with the impulse at rest, tells whether it reached the input.
-_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "clamp"})
+_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "math_rules", "clamp"})
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
@@ -517,7 +519,10 @@ class GraphExecutor:
             elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
                 value = actual  # no impulse changes what comes in
             elif nodes[source].type in _ALARM_PURE_TYPES:
-                value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+                try:
+                    value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+                except ExecutionError:
+                    value = None  # at rest the block has no result, e.g. a math_rules block dividing by the impulse
             elif source in self._state_before_run:
                 value = self._replay_at_rest(nodes[source], upstream, handle)
             else:
@@ -3767,6 +3772,13 @@ class GraphExecutor:
                 raise ExecutionError("Script attribute access is not allowed")
 
     @staticmethod
+    @lru_cache(maxsize=512)  # the same few formulas run on every event
+    def _compile_formula(expr: str) -> CodeType:
+        tree = ast.parse(expr, mode="eval")
+        GraphExecutor._validate_formula_ast(tree)
+        return compile(tree, "<formula>", "eval")
+
+    @staticmethod
     def _safe_eval(expr: str, ctx: dict[str, Any]) -> Any:
         """Evaluate a math expression safely.
 
@@ -3779,9 +3791,7 @@ class GraphExecutor:
         allowed.update({"abs": abs, "round": GraphExecutor._round_half_up, "min": min, "max": max, "math": math})
         allowed.update(ctx)
         try:
-            tree = ast.parse(expr, mode="eval")
-            GraphExecutor._validate_formula_ast(tree)
-            return eval(compile(tree, "<formula>", "eval"), {"__builtins__": {}}, allowed)
+            return eval(GraphExecutor._compile_formula(expr), {"__builtins__": {}}, allowed)
         except Exception as exc:
             raise ExecutionError(f"Formula error: {exc}") from exc
 

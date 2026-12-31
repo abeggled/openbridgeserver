@@ -10,6 +10,7 @@ import pytest
 
 from obs.adapters.message.providers.base import MessageSendResult
 from obs.logic import math_rules
+from obs.logic.executor import GraphExecutor
 from tests.unit.conftest import edge, make_executor, node
 from tests.unit.test_host_check import _flow, _make_manager
 
@@ -152,3 +153,75 @@ async def test_idle_pulses_are_judged_together(kind, handle, expression, expecte
 async def test_too_many_pulses_to_probe_count_as_decisive(count, expected):
     expression = f"max(in20, {', '.join(f'in{i}' for i in range(1, count + 1))})"
     assert await run_with_idle_pulses("edge_detect", "rising", count, expression) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statistics_first", [False, True])
+async def test_a_steady_level_beside_the_pulse_is_not_probed(statistics_first):
+    """Binary Statistics' total stays 2 whatever the pulse does; the wiring order must not matter."""
+    from_pulse = [edge("p", "m", "rising", "in1"), edge("p", "s", "rising", "in1")]
+    written = await run_events(
+        [
+            read("a"),
+            read("b"),
+            node("p", "edge_detect"),
+            node("s", "binary_stats", {"input_count": 2}),
+            rules("in3 if in2 > 1 else in1", input_count=3),
+        ],
+        [
+            edge("a", "p", "value"),
+            *(reversed(from_pulse) if statistics_first else from_pulse),
+            edge("a", "s", "value", "in2"),
+            edge("s", "m", "total", "in2"),
+            edge("b", "m", "value", "in3"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [50]
+
+
+@pytest.mark.asyncio
+async def test_one_pulse_on_two_inputs_has_the_same_value_on_both():
+    written = await run_events(
+        [read("a"), read("b"), node("p", "edge_detect"), rules("in1 - in2 + in3", input_count=3)],
+        [
+            edge("a", "p", "value"),
+            edge("p", "m", "rising", "in1"),
+            edge("p", "m", "rising", "in2"),
+            edge("b", "m", "value", "in3"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [50]
+
+
+@pytest.mark.asyncio
+async def test_the_pulse_combinations_are_probed_once_per_block():
+    with patch.object(GraphExecutor, "_eval_math_rules", autospec=True, side_effect=GraphExecutor._eval_math_rules) as evaluate:
+        written = await run_with_idle_pulses("edge_detect", "rising", 6, "max(in20, in1, in2, in3, in4, in5, in6)")
+    assert written == [50]
+    # 64 combinations in each of the two provenance passes of a run, not once per pulse edge.
+    assert evaluate.call_count < 3 * 64
+
+
+@pytest.mark.parametrize(
+    ("expression", "fired"),
+    [
+        ("in1 > 0 or in2 > 0", False),  # true with and without the impulse
+        ("in1 < 1", True),  # made true by the impulse
+        ("1 / (1 - in1)", True),  # no result while the impulse is at rest
+    ],
+)
+def test_an_impulse_reaches_an_alarm_only_if_it_makes_the_result_true(expression, fired):
+    """The inverted impulse arrives as 0 and rests at 1."""
+    nodes = [node("p", "edge_detect"), node("inv", "not"), read("b"), rules(expression), node("aa", "alarm_ack")]
+    edges = [
+        edge("p", "inv", "rising", "in1"),
+        edge("inv", "m", "out", "in1"),
+        edge("b", "m", "value", "in2"),
+        edge("m", "aa", "result", "alarm"),
+    ]
+    outputs = {"p": {"rising": True}, "inv": {"out": False}, "b": {"value": 1}, "m": {"result": True}}
+    assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is fired

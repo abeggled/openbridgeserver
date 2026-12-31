@@ -7301,24 +7301,40 @@ class LogicManager:
                 irrelevant while the other is idle. The block has no result
                 without an input it uses, so there is no "absent" probe either.
                 """
-                pulse_edges = [
-                    edge
-                    for edge in _effective_edges
-                    if edge.target == target_node.id
-                    and (edge is pulse_edge or _pulse_input_edge(edge))
-                    and (edge.targetHandle or "in") not in debug_overrides.get(target_node.id, {})
-                ]
-                pulse_values = [_pulse_values(edge) for edge in pulse_edges]
-                if math.prod(map(len, pulse_values)) > _MATH_RULES_MAX_PROBES:
+                # One output wired to several inputs has the same value on all of them.
+                pulses: dict[tuple[str, str], list[str]] = {}
+                values: list[list[Any]] = []
+                for edge in _effective_edges:
+                    handle = edge.targetHandle or "in"
+                    if edge.target != target_node.id or handle in debug_overrides.get(target_node.id, {}):
+                        continue
+                    output = (edge.source, edge.sourceHandle or "out")
+                    if edge is not pulse_edge and (
+                        not _pulse_input_edge(edge)
+                        # A level beside the pulse, like Binary Statistics' total, keeps its value.
+                        or _handle_independent(*output, _pulse_input_edge, outputs, probe_cache)
+                    ):
+                        continue
+                    if output not in pulses:
+                        values.append(_pulse_values(edge))
+                    pulses.setdefault(output, []).append(handle)
+                if math.prod(map(len, values)) > _MATH_RULES_MAX_PROBES:
                     return False
-                handles = [edge.targetHandle or "in" for edge in pulse_edges]
-                current = outputs.get(target_node.id, {})
-                return all(
-                    GraphExecutor._nan_aware_equal(
-                        _fan_in_probe._eval_node(target_node, {**target_inputs, **dict(zip(handles, values, strict=True))}), current
+                # Every pulse edge of the block asks the same question.
+                key = ("math_rules", target_node.id, frozenset(pulses))
+                if key not in probe_cache:
+                    current = outputs.get(target_node.id, {})
+                    probe_cache[key] = all(
+                        GraphExecutor._nan_aware_equal(
+                            _fan_in_probe._eval_node(
+                                target_node,
+                                {**target_inputs, **{h: value for hs, value in zip(pulses.values(), combination, strict=True) for h in hs}},
+                            ),
+                            current,
+                        )
+                        for combination in itertools.product(*values)
                     )
-                    for values in itertools.product(*pulse_values)
-                )
+                return probe_cache[key]
 
             def _fresh_fan_in_preserves_output(pulse_edge: Any) -> bool:
                 target_node = _node_by_id_early.get(pulse_edge.target)
