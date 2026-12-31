@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -213,7 +214,13 @@ def coerce(value: Any, data_type: str) -> Any:
             return value
         if isinstance(value, str):
             return _integer_of_text(value)
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # The message leaves the value out: str() of an int fails beyond 4300 digits.
+        raise ValueError("The value is beyond the range of a number") from None
+    if not math.isfinite(number):
+        raise ValueError("The value is no finite number")
     if data_type == "FLOAT":
         return number
     if not number.is_integer():
@@ -281,6 +288,9 @@ class PollGroup:
     value: Any = None
     #: The last answer, evaluated again at slot boundaries and midnight (#1616).
     body: bytes | None = None
+    #: The date the request of ``body`` named, None when it named none. Every evaluation of that
+    #: answer reads it for this date, also at a later slot boundary or midnight (review #1619).
+    body_date: float | None = None
     slots: list[Slot] = field(default_factory=list)
     #: The failure of the last fetch, until a fetch succeeds. An answer evaluated from the stored body
     #: keeps it as the status: a good value from the cache says nothing about the API (review #1619).
@@ -537,6 +547,7 @@ class HttpApiAdapter(AdapterBase):
         cached = await self._cache.load(group.key)
         if cached is not None and cached.fingerprint == rendered.fingerprint():
             group.body = cached.body
+            group.body_date = cached.fetched_at if group.capability.request_uses_date() else None
             await self._deliver(group)
             next_fetch += min(max(0.0, interval - (next_fetch - cached.fetched_at)), interval)
         hold = self._holds.get(rendered.fingerprint())
@@ -588,16 +599,18 @@ class HttpApiAdapter(AdapterBase):
                 continue
             failures = 0
             group.fetch_error = None
-            group.body = body
             self._holds.pop(fingerprint, None)
-            # Stored for the time the request was rendered for: whoever renders it again from
-            # fetched_at, e.g. the test data export, gets the request that was sent (review #1629).
-            await self._cache.store(group.key, CachedResponse(fingerprint, due, body))
             evaluated_for = max(_now(), due)
             # An answer to a request that named a date is read for that date, also when it arrives after
-            # midnight (review #1619). Without a date in the request, the answer is read for now.
-            dated = due if group.capability.request_uses_date() else None
-            await self._deliver(group, evaluated_for, date_at=dated)
+            # midnight and at every later evaluation (review #1619). Without a date in the request, the
+            # answer is read for the time it is evaluated.
+            group.body = body
+            group.body_date = due if group.capability.request_uses_date() else None
+            # Stored for the date its values were read for. A request with ${date.*} renders from it as it
+            # was sent; one without renders the same at any time. So the test data export reads the answer
+            # as the poll did (review #1629).
+            await self._cache.store(group.key, CachedResponse(fingerprint, evaluated_for if group.body_date is None else group.body_date, body))
+            await self._deliver(group, evaluated_for)
             next_fetch = _now() + interval
 
     def _next_reevaluation(self, group: PollGroup, now: float) -> float | None:
@@ -653,10 +666,10 @@ class HttpApiAdapter(AdapterBase):
             raise FetchError("httpApiNoCurrentData", "No entry of the series covers the current time: no current data")
         return slot.entry, render_text(selector.value, context)
 
-    async def _deliver(self, group: PollGroup, now: float | None = None, *, date_at: float | None = None) -> None:
+    async def _deliver(self, group: PollGroup, now: float | None = None) -> None:
         assert group.body is not None
         try:
-            value = self._evaluate(group, group.body, _now() if now is None else now, date_at)
+            value = self._evaluate(group, group.body, _now() if now is None else now, group.body_date)
         except FetchError as exc:
             await self._set_error(group.key, exc)
             if exc.code == "httpApiNoCurrentData":
