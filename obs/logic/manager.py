@@ -356,7 +356,7 @@ class _CountdownRun:
 
     def may_feed(self, node_id: str) -> bool:
         """Can it bring this countdown a start, stop or pause?"""
-        reached = _downstream_closure(set(self.sources), self.flow.edges)
+        reached = _downstream_closure(set(self.sources), math_rules.edges_in_use(self.flow))
         return any(
             edge.target == node_id and edge.targetHandle in ("start", "stop", "pause") and (not self.sources or edge.source in reached)
             for edge in self.flow.edges
@@ -887,7 +887,7 @@ def _outside_writes_scope(flow: FlowData, writes_from: str | None) -> frozenset[
     """The blocks a run of *writes_from*'s own clock leaves alone: all not downstream of it."""
     if writes_from is None:
         return frozenset()
-    edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
+    edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in math_rules.edges_in_use(flow)}.values())
     return frozenset(node.id for node in flow.nodes) - _downstream_closure({writes_from}, edges)
 
 
@@ -2659,7 +2659,7 @@ class LogicManager:
         """
         # The last edge into a handle is the effective one (GraphExecutor._build_edge_map).
         effective: dict[tuple[str, str], Any] = {}
-        for edge in flow.edges:
+        for edge in math_rules.edges_in_use(flow):
             effective[(edge.target, edge.targetHandle or "in")] = edge
         incoming: dict[str, list[Any]] = {}
         for (target, _handle), edge in effective.items():
@@ -2890,7 +2890,7 @@ class LogicManager:
                 seeds[node.id] = {"value": value, "changed": False}
             elif not missing_is_low:
                 unknown.add(node.id)
-        effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
+        effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in math_rules.edges_in_use(flow)}.values())
         unknown.update(edge.target for edge in effective if edge.sourceHandle == "changed" and edge.target not in node_ids)
         # A pulse of a countdown is no level, and its idle text may come from an input.
         no_level = {(node_id, name) for node_id in shown for name in (*_COUNTDOWN_PULSE_HANDLES, "text")}
@@ -3573,7 +3573,7 @@ class LogicManager:
                     dropped.add(node.id)
             # That one was dropped is no event for another it feeds, as in NOT(running).
             others = {node.id for node in flow.nodes if node.type == "countdown"} - dropped
-            fed = _downstream_closure(dropped, [edge for edge in flow.edges if edge.source not in others])
+            fed = _downstream_closure(dropped, [edge for edge in math_rules.edges_in_use(flow) if edge.source not in others])
             for node_id in others & fed:
                 handles = {edge.targetHandle for edge in flow.edges if edge.target == node_id and edge.source in fed}
                 self._enter_countdown_levels(graph_id, flow, node_id, handles & {"start", "stop"}, keep=True)
@@ -3656,7 +3656,7 @@ class LogicManager:
         reads = {node.id for node in flow.nodes if node.type == "datapoint_read" and node.data.get("datapoint_id") == dp_id}
         known = self._countdown_values.setdefault(graph_id, {})
         same = known.get(dp_id, _NO_VALUE) == value
-        fed = _downstream_closure(reads, flow.edges)
+        fed = _downstream_closure(reads, math_rules.edges_in_use(flow))
         if any(node.type == "countdown" and node.id in fed for node in flow.nodes):
             for event in self._countdown_events_coming.get(graph_id, ()):
                 if event.dp_id == dp_id and event.order is None:
@@ -5398,7 +5398,7 @@ class LogicManager:
                 always_commit = node.type in _INIT_STATE_ALWAYS_COMMIT
                 if node.id in (cf_tainted if always_commit else tainted):
                     continue
-                if not always_commit and not (_downstream_closure({node.id}, flow.edges) & published_writes):
+                if not always_commit and not (_downstream_closure({node.id}, math_rules.edges_in_use(flow)) & published_writes):
                     continue
                 self._hysteresis.setdefault(graph_id, {})[node.id] = hyst_copy[node.id]
                 state_committed = True
@@ -5914,7 +5914,7 @@ class LogicManager:
             executor.event_input_handles = (
                 _fresh_input_handles(
                     {node_id: {**overrides.get(node_id, {}), **debug_overrides.get(node_id, {})} for node_id in {*overrides, *debug_overrides}},
-                    flow.edges,
+                    math_rules.edges_in_use(flow),
                 )
                 if overrides or debug_overrides
                 else None
@@ -7525,7 +7525,7 @@ class LogicManager:
         _initial_event_fresh = (
             _fresh_input_handles(
                 {node_id: dict(values) for node_id, values in overrides.items()},
-                flow.edges,
+                math_rules.edges_in_use(flow),
                 # A delay or pulse passes an event on only in its own run.
                 {node.id for node in flow.nodes if node.type in TIMER_NODE_TYPES and node.id not in overrides},
             )
@@ -9503,7 +9503,7 @@ class LogicManager:
             while True:
                 cache_key = (frozenset(blocked_sources), frozenset(blocked_outputs))
                 if cache_key not in freshness_cache:
-                    freshness_cache[cache_key] = _fresh_input_handles(event_sources, flow.edges, blocked_sources, blocked_outputs)
+                    freshness_cache[cache_key] = _fresh_input_handles(event_sources, _effective_edges, blocked_sources, blocked_outputs)
                 event_fresh_inputs = freshness_cache[cache_key]
                 newly_blocked_default_gates = {
                     node.id

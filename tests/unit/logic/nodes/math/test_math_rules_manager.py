@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import uuid
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from obs.adapters.message.providers.base import MessageSendResult
 from obs.logic import math_rules
 from tests.unit.conftest import edge, make_executor, node
 from tests.unit.test_host_check import _flow, _make_manager
@@ -74,3 +76,42 @@ def test_rule_helpers():
     assert math_rules.expressions({"rules": None}) == []
     assert math_rules.used_inputs({"input_count": 3, "rules": [{"expression": "in1 +"}, {"expression": "x + in3 + in4"}]}) == {"in3"}
     assert [math_rules.input_count({"input_count": c}) for c in (float("nan"), float("inf"), 2.9, 10**400)] == [2, 20, 2, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("expression", "sent"), [("in1 > 10", 0), ("in1 > 10 or in2 > 99", 1)])
+async def test_event_on_an_unused_input_sends_no_notification(expression, sent):
+    providers = [{"provider": "telegram", "target": "alerts"}]
+    flow = _flow(
+        [
+            node("a", "const_value", {"value": "20"}),
+            read("b"),
+            rules(expression),
+            node("n", "notify_message", {"adapter_instance_id": "i", "providers": providers, "message": "Alarm"}),
+        ],
+        [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2"), edge("m", "n", "result", "trigger")],
+    )
+    manager = _make_manager()
+    manager._graphs["g"] = ("test", True, flow)
+    manager._node_state["g"] = {}
+    adapter = MagicMock(adapter_type="MESSAGE")
+    adapter.send_notification = AsyncMock(return_value=[MessageSendResult("telegram", "alerts", True)])
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        await manager._execute_graph("g", "test", flow, {"b": {"value": 5, "changed": True}})
+    assert adapter.send_notification.await_count == sent
+
+
+@pytest.mark.parametrize(("expression", "levels"), [("in1 > 10", {"d": False}), ("in1 > 10 or in2 > 99", {})])
+def test_unused_input_without_a_value_leaves_the_trigger_level_known(expression, levels):
+    known, unseeded = read("a"), read("b")
+    flow = _flow(
+        [known, unseeded, rules(expression), node("d", "timer_delay")],
+        [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2"), edge("m", "d", "result", "trigger")],
+    )
+    manager = _make_manager()
+    manager._registry.get_value.side_effect = lambda dp_id: SimpleNamespace(value=5) if str(dp_id) == known["data"]["datapoint_id"] else None
+    manager._graphs["g"] = ("test", True, flow)
+    assert manager._trigger_levels_now("g", flow, {"d"}) == levels

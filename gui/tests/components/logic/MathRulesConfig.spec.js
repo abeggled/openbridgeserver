@@ -69,6 +69,17 @@ describe('MathRulesConfig', () => {
     expect(get(w, 'math-rule-issue-1').exists()).toBe(false)
   })
 
+  it('drops text that was typed and restored, so it cannot appear in another rule', async () => {
+    const w = mountCfg({ rules: [R('r1', 'in1'), R('r2', 'in2')] })
+    const field = get(w, 'math-rule-expression-1')
+    // Restored text fires no "change", only "blur".
+    await field.trigger('input')
+    await field.trigger('blur')
+    await get(w, 'math-rule-remove-1').trigger('click')
+    await get(w, 'math-rule-add').trigger('click')
+    expect(expressions(w)).toEqual(['in1', 'x'])
+  })
+
   it('skips an id that is taken further up', async () => {
     const w = mountCfg({ rules: [R('r2', 'in1')] })
     await get(w, 'math-rule-add').trigger('click')
@@ -129,5 +140,12 @@ describe('NodeConfigPanel math_rules', () => {
     const update = w.emitted('update').at(-1)[0]
     expect(update.input_count).toBe(2)
     expect(JSON.parse(update.rules)).toHaveLength(2)
+
+    // Another block gets its own editor: no text left over from this one.
+    const field = get(w, 'math-rule-expression-0')
+    field.element.value = 'in2 / 3'
+    await field.trigger('input')
+    await w.setProps({ node: { id: 'n2', type: 'math_rules', data: { rules: [R('r1', 'in1 * 5')] } } })
+    expect(expressions(w)).toEqual(['in1 * 5'])
   })
 })

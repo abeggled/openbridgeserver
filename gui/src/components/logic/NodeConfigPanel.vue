@@ -336,7 +336,7 @@
 
     <!-- ── math_rules: input count + ordered calculation rules ──────────── -->
     <template v-else-if="isMathRulesNode">
-      <MathRulesConfig :data="localData" :description="nodeDescription(nodeDef)" @update="onBlockEditorUpdate" />
+      <MathRulesConfig :key="node.id" :data="localData" :description="nodeDescription(nodeDef)" @update="onBlockEditorUpdate" />
     </template>
 
     <!-- ── value_sequence: GUI-first step editor ─────────────────────── -->

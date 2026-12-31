@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+from functools import lru_cache
 from typing import Any
 
 from obs.logic.models import FlowData, LogicEdge
@@ -39,10 +40,11 @@ def expressions(data: dict[str, Any]) -> list[str]:
     return ["" if expression is None else str(expression).strip() for expression in found]
 
 
-def names(expression: str) -> set[str]:
+@lru_cache(maxsize=512)  # asked several times per run
+def names(expression: str) -> frozenset[str]:
     """Names an expression refers to. Raises ``ValueError`` if it cannot be parsed."""
     try:
-        return {node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name)}
+        return frozenset(node.id for node in ast.walk(ast.parse(expression, mode="eval")) if isinstance(node, ast.Name))
     except (SyntaxError, RecursionError, MemoryError) as exc:
         raise ValueError(str(exc)) from exc
 

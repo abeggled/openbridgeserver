@@ -433,7 +433,7 @@ class GraphExecutor:
         """
         node_types = {node.id: node.type for node in self.flow.nodes}
         incoming: dict[str, list[Any]] = {}
-        for edge in self.flow.edges:
+        for edge in math_rules.edges_in_use(self.flow):
             incoming.setdefault(edge.target, []).append(edge)
         pending = [edge for edge in self.flow.edges if edge.target == node_id and (edge.targetHandle or "in") == "alarm"]
         seen: set[str] = set()

@@ -49,6 +49,7 @@
               :aria-invalid="issues[i].length > 0"
               :data-testid="'math-rule-expression-' + i"
               @input="draft = { id: rule.id, text: $event.target.value }"
+              @blur="draft = null"
               @change="setExpression(i, $event.target.value)"
             />
             <button
@@ -125,7 +126,6 @@ function removeRule(i) {
 }
 
 function setExpression(i, expression) {
-  draft.value = null
   rules.value = rules.value.map((rule, idx) => (idx === i ? { ...rule, expression } : rule))
 }
 </script>
