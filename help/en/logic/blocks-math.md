@@ -14,6 +14,45 @@ variable `x` (= the main formula's result), e.g. for a unit conversion after the
 calculation. Both formulas offer presets for multiplying/dividing plus `abs`, `round`, `min`,
 `max`, `sqrt`, `floor`, `ceil`, and every `math.*` function; empty = no transformation.
 
+## Calculation rules {#logic-block-math-rules}
+
+Calculates one result from **2–20 inputs** with one or more **calculation rules**. One block thus
+replaces a whole chain of Formula blocks, e.g. to add up ten objects:
+`in1 + in2 + in3 + in4 + in5 + in6 + in7 + in8 + in9 + in10`.
+
+- **Number of inputs** sets the inputs and with them the variables `in1` to `inN`. Every rule can
+  use all of them.
+- The rules run **from top to bottom**. From rule 2 on, `x` is the result of the rule directly
+  above. The last rule provides the **Result** output.
+- Drag a rule by its handle to change the order. One rule always remains.
+- Operators and functions are the same as in the **Formula** block.
+
+| Rule | Expression | Result for in1 = 4, in2 = 6, in3 = 3 |
+| --- | --- | --- |
+| 1 | `in1 + in2` | 10 |
+| 2 | `x * in3` | 30 |
+| 3 | `x + 2` | 32 |
+
+With the second and third rule swapped, the result is 36.
+
+Whenever an input changes, the calculation starts again at rule 1 with the current input values.
+Nothing is carried over from an earlier run.
+
+**Invalid variables** are shown directly at the affected rule, e.g. `in11` with ten inputs or `x` in
+the first rule, also after moving a rule or reducing the number of inputs.
+
+**Missing values and calculation errors:** the block outputs **nothing**, not even an intermediate
+result, and a directly connected **Write Object** does not write. This applies when
+
+- an input used in a rule is not connected, has no value yet or does not deliver a number (unlike in
+  the **Formula** block, it does not count as 0). This includes an input in the branch of a
+  condition that is not needed at the moment;
+- a rule cannot be calculated, e.g. because of a division by zero;
+- a result or intermediate result is not a finite number.
+
+In debug mode the error message names the number of the rule. Inputs that no rule uses can stay
+empty.
+
 ## Scale {#logic-block-math-map}
 
 Linearly scales a value from an input range (**min/max**) to an output range (**min/max**) — e.g.

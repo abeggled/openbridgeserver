@@ -7238,6 +7238,7 @@ class LogicManager:
                 "decision",
                 "value_mapping",
                 "math_formula",
+                "math_rules",
                 "math_map",
                 "clamp",
                 "string_concat",

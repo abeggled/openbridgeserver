@@ -334,6 +334,11 @@
       </div>
     </template>
 
+    <!-- ── math_rules: input count + ordered calculation rules ──────────── -->
+    <template v-else-if="isMathRulesNode">
+      <MathRulesConfig :data="localData" :description="nodeDescription(nodeDef)" @update="onBlockEditorUpdate" />
+    </template>
+
     <!-- ── value_sequence: GUI-first step editor ─────────────────────── -->
     <template v-else-if="isValueSequenceNode">
       <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
@@ -729,7 +734,7 @@
 
     <!-- ── hems_surplus: grid measurement + priority-ordered consumer list ── -->
     <template v-else-if="isHemsSurplusNode">
-      <HemsSurplusConfig :data="localData" :description="nodeDescription(nodeDef)" :outputs="debugOutputs" @update="onHemsSurplusUpdate" />
+      <HemsSurplusConfig :data="localData" :description="nodeDescription(nodeDef)" :outputs="debugOutputs" @update="onBlockEditorUpdate" />
     </template>
 
     <!-- ── decision / value_mapping ─────────────────────────────────────── -->
@@ -1631,6 +1636,7 @@ import DebugInspector from './DebugInspector.vue'
 import PushoverOptionsFields from '@/components/notifications/PushoverOptionsFields.vue'
 import { hasPushoverTarget } from '@/utils/pushoverOptions'
 import HemsSurplusConfig from './HemsSurplusConfig.vue'
+import MathRulesConfig from './MathRulesConfig.vue'
 
 const { t, te } = useI18n()
 const auth = useAuthStore()
@@ -1916,6 +1922,7 @@ const isDatapointNode = computed(() =>
 const isWrite          = computed(() => props.node?.type === 'datapoint_write')
 const isCronNode       = computed(() => props.node?.type === 'timer_cron')
 const isMathFormulaNode = computed(() => props.node?.type === 'math_formula')
+const isMathRulesNode  = computed(() => props.node?.type === 'math_rules')
 const isApiClientNode  = computed(() => props.node?.type === 'api_client')
 const isExtractorNode  = computed(() =>
   props.node?.type === 'json_extractor' || props.node?.type === 'xml_extractor'
@@ -2212,8 +2219,8 @@ function moveReplaceRule(i, delta) {
   _saveReplaceRules(rows)
 }
 
-// ── hems_surplus: the editor component hands back the complete data object ──
-function onHemsSurplusUpdate(next) {
+// ── hems_surplus / math_rules: the editor component hands back the complete data object ──
+function onBlockEditorUpdate(next) {
   localData.value = { ...next }
   emitUpdate()
 }

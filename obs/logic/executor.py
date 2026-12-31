@@ -2406,6 +2406,9 @@ class GraphExecutor:
                     result = self._safe_eval(output_formula, {"x": result})
                 return {"result": result}
 
+            case "math_rules":
+                return self._eval_math_rules(inputs, d)
+
             case "math_map":
                 val = self._to_num(inputs.get("value"))
                 in_min = float(d.get("in_min", 0))
@@ -3625,6 +3628,50 @@ class GraphExecutor:
                 v = not v
             vals.append(v)
         return vals
+
+    def _eval_math_rules(self, inputs: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
+        """Run the rules of a math_rules block top to bottom and return the last result.
+
+        Every run starts at rule 1 with the current inputs; ``x`` is the result
+        of the rule directly before. A rule that cannot be calculated fails the
+        whole block, so ``result`` is absent and never a partial value.
+        """
+        count = int(max(2.0, min(20.0, self._to_num(d.get("input_count"), 2.0))))
+        rules = self._load_rule_list(d.get("rules", [{"expression": "in1 + in2"}]))
+        if not rules:
+            raise ExecutionError("No calculation rule configured")
+
+        ports = {f"in{i}" for i in range(1, count + 1)}
+        result: Any = None
+        for number, rule in enumerate(rules, start=1):
+            expression = str(rule.get("expression") or "").strip()
+            try:
+                names = {n.id for n in ast.walk(ast.parse(expression, mode="eval")) if isinstance(n, ast.Name)}
+            except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+                raise ExecutionError(f"Rule {number}: Formula error: {exc}") from exc
+            # Checked before evaluating: "1 or in11" would hide the bad reference.
+            invalid = sorted(n for n in names if (n == "x" and number == 1) or (re.fullmatch(r"in\d+", n) and n not in ports))
+            if invalid:
+                raise ExecutionError(f"Rule {number}: not available: {', '.join(invalid)}")
+
+            ctx: dict[str, Any] = {} if number == 1 else {"x": result}
+            for name in sorted(names & ports):
+                raw = inputs.get(name)
+                value = None if raw is None else self._try_num(raw)
+                if value is None or not math.isfinite(value):
+                    # Usual until every object has sent its first value, so it is
+                    # reported on the block without an error log entry per run.
+                    return {"__error__": f"Rule {number}: {name} has no numeric value"}
+                ctx[name] = value
+
+            try:
+                result = self._safe_eval(expression, ctx)
+                usable = isinstance(result, (int, float)) and math.isfinite(result)
+            except (ExecutionError, OverflowError) as exc:
+                raise ExecutionError(f"Rule {number}: {exc}") from exc
+            if not usable:
+                raise ExecutionError(f"Rule {number}: the result is not a finite number")
+        return {"result": result}
 
     @staticmethod
     def _round_half_up(x: Any, ndigits: int = 0) -> Any:

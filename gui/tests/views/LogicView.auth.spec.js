@@ -1224,6 +1224,9 @@ describe('LogicView inspector inputs', () => {
     wrapper.vm.selectedNode = { id: 'average', type: 'avg_multi', data: { input_count: 4 } }
     expect(wrapper.vm.debugInputs.map(input => input.id)).toEqual(['in_1', 'in_2', 'in_3', 'in_4'])
 
+    wrapper.vm.selectedNode = { id: 'rules', type: 'math_rules', data: { input_count: 3 } }
+    expect(wrapper.vm.debugInputs.map(input => input.id)).toEqual(['in1', 'in2', 'in3'])
+
     // An unwired HEMS block offers the same inputs as its card, so the meter can be injected.
     wrapper.vm.selectedNode = {
       id: 'hems',

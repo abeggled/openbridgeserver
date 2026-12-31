@@ -2119,6 +2119,7 @@
       "datapoint_read": "Objekt lesen",
       "datapoint_write": "Objekt schreiben",
       "math_formula": "Formel",
+      "math_rules": "Rechenregeln",
       "math_map": "Skalieren",
       "clamp": "Begrenzer",
       "random_value": "Zufallswert",
@@ -2949,6 +2950,24 @@
         "auth_token": "Bearer Token",
         "auth_value_file": "Bearer Token aus Datei"
       },
+      "math_rules": {
+        "input_count": "Anzahl Eingänge",
+        "rules": "Rechenregeln",
+        "add": "+ Regel",
+        "remove": "Regel löschen",
+        "dragHint": "Ziehen, um die Reihenfolge zu ändern",
+        "expression": "Ausdruck von Regel {n}",
+        "varsFirst": "Variablen: in1 bis in{n}",
+        "varsNext": "Variablen: in1 bis in{n}, x (= Ergebnis von Regel {prev})",
+        "resultHint": "Die letzte Regel liefert das Ergebnis. Fehlt ein verwendeter Wert oder schlägt eine Regel fehl, gibt der Baustein nichts aus.",
+        "functionsHint": "Operatoren und Funktionen wie beim Baustein Formel: abs round min max sqrt floor ceil und alle math.*-Funktionen.",
+        "issues": {
+          "empty": "Der Ausdruck fehlt.",
+          "noPrevious": "x gibt es erst ab Regel 2.",
+          "inputRange": "{name} gibt es nicht: Der Baustein hat die Eingänge in1 bis in{n}.",
+          "unknown": "Unbekannte Variable: {name}"
+        }
+      },
       "math_formula": {
         "formula": "Formel",
         "output_formula": "Ausgangs-Formel"
@@ -3221,6 +3240,7 @@
       "datapoint_read": "Gibt den aktuellen Wert eines DataPoints aus. Triggert bei Wertänderung.",
       "datapoint_write": "Schreibt einen Wert in einen DataPoint",
       "math_formula": "Berechnet einen Ausdruck. Variablen: a (= IN 1), b (= IN 2)",
+      "math_rules": "Berechnet aus 2–20 Eingängen in einer oder mehreren Rechenregeln ein Ergebnis. Variablen: in1 bis inN, ab Regel 2 zusätzlich x (= Ergebnis der vorherigen Regel). Die Regeln laufen von oben nach unten.",
       "math_map": "Skaliert einen Wert von einem Bereich in einen anderen",
       "clamp": "Begrenzt den Eingangswert auf [Min, Max]. Werte außerhalb werden auf den Grenzwert gesetzt.",
       "random_value": "Gibt bei jedem Trigger-Signal einen zufälligen Wert zwischen Min und Max aus. Typ 'int' liefert eine Ganzzahl (random.randint), Typ 'float' liefert eine Gleitkommazahl mit konfigurierbaren Nachkommastellen.",

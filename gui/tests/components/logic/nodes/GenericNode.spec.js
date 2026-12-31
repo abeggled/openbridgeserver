@@ -704,3 +704,24 @@ describe('GenericNode — hems_surplus', () => {
     expect(ids(w, 'source').slice(0, 4)).toEqual(['c_b', 'c_b_status', 'c_a', 'c_a_status'])
   })
 })
+
+describe('GenericNode — math_rules', () => {
+  const ids = (w, type) => w.findAll('.handle').filter(h => h.attributes('data-type') === type).map(h => h.attributes('data-id'))
+
+  it('shows two inputs, one result and the default rule when unconfigured', async () => {
+    const w = await mountGN('math_rules')
+    await flushPromises()
+    expect(w.find('.gn-title').text()).toBe('Rechenregeln')
+    expect(ids(w, 'target')).toEqual(['in1', 'in2'])
+    expect(ids(w, 'source')).toEqual(['result'])
+    expect(w.find('.gn-summary').text()).toBe('2 Eingänge · 1 Regeln')
+  })
+
+  it('generates one input per configured count, up to in20', async () => {
+    const w = await mountGN('math_rules', { input_count: 20, rules: [{ expression: 'in1' }, { expression: 'x' }] })
+    await flushPromises()
+    expect(ids(w, 'target')).toHaveLength(20)
+    expect(ids(w, 'target').at(-1)).toBe('in20')
+    expect(w.find('.gn-summary').text()).toBe('20 Eingänge · 2 Regeln')
+  })
+})

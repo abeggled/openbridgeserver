@@ -351,6 +351,7 @@ import CommentNode      from '@/components/logic/nodes/CommentNode.vue'
 import { binaryStatsInputCount } from '@/utils/binaryStatsInputCount'
 import { provideCanvasEditable } from '@/components/logic/nodes/canvasEditable'
 import { hemsInputPorts } from '@/utils/logicHemsOutputs'
+import { mathRulesInputPorts } from '@/utils/logicMathRules'
 
 // ── Store ──────────────────────────────────────────────────────────────────
 const { t, locale } = useI18n()
@@ -459,7 +460,7 @@ const nodeTypeComponents = {
   change_filter: _generic, edge_detect: _generic,
   compare: _generic, hysteresis: _generic, decision: _generic, value_mapping: _generic,
   // Math
-  math_formula: _generic, math_map: _generic,
+  math_formula: _generic, math_rules: _generic, math_map: _generic,
   // Timer
   timer_delay: _generic, timer_pulse: _generic, timer_cron: _generic, datetime: _generic,
   countdown: _generic,
@@ -1233,6 +1234,8 @@ const debugInputs = computed(() => {
     ports = Array.from({ length: Math.max(2, Math.min(20, stringCount)) }, (_, i) => ({ id: `in_${i + 1}`, label: `${i + 1}` }))
   } else if (selectedNode.value.type === 'python_script') {
     ports = ['a', 'b', 'c'].map(id => ({ id, label: id }))
+  } else if (selectedNode.value.type === 'math_rules') {
+    ports = mathRulesInputPorts(selectedNode.value.data, t)
   } else if (selectedNode.value.type === 'hems_surplus') {
     ports = hemsInputPorts(selectedNode.value.data, t)
   }

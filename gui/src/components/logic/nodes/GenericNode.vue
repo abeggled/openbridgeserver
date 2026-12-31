@@ -80,6 +80,7 @@ import { useI18n } from 'vue-i18n'
 import { nodeTint } from '@/utils/logicNodeSurface'
 import { binaryStatsInputCount } from '@/utils/binaryStatsInputCount'
 import { HEMS_DIAGNOSTICS, hemsConsumerName, hemsConsumers, hemsInputPorts } from '@/utils/logicHemsOutputs'
+import { mathRules, mathRulesInputCount, mathRulesInputPorts } from '@/utils/logicMathRules'
 import NodeTitleEditor from '@/components/logic/NodeTitleEditor.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCanvasEditable } from '@/components/logic/nodes/canvasEditable'
@@ -195,6 +196,8 @@ const NODE_DEFS = computed(() => ({
   message_archive:    { label: t('logic.nodeTypes.message_archive'), color: '#2563eb', inputs: [{id:'trigger',label:t('logic.ports.trigger')},{id:'message',label:t('logic.ports.message')},{id:'title',label:t('logic.portLabels.title')}], outputs: [{id:'stored', label:t('logic.ports.stored')}] },
   wake_on_lan:        { label: 'Wake on LAN',    color: '#e11d48', inputs: [{id:'trigger',label:t('logic.ports.trigger')}],                                              outputs: [{id:'sent',     label:t('logic.ports.sent')}]        },
   host_check:         { label: t('logic.nodeTypes.host_check'), color: '#0369a1', inputs: [{id:'trigger',label:t('logic.ports.trigger')}],                                              outputs: [{id:'reachable',label:t('logic.portLabels.reachable')},{id:'latency_ms',label:t('logic.portLabels.latencyMs')}] },
+  // Math — math_rules (in1..inN from input_count)
+  math_rules: { label: t('logic.nodeTypes.math_rules'), color: '#7c3aed', inputs: [], outputs: [{id:'result',label:t('logic.ports.result')}] },
   // Math — avg_multi (dynamic inputs, fixed outputs)
   avg_multi: { label: 'Mittelwert', color: '#7c3aed',
     inputs: [{id:'in_1',label:t('logic.ports.in_n',{n:1})},{id:'in_2',label:t('logic.ports.in_n',{n:2})}],
@@ -255,6 +258,9 @@ const def = computed(() => {
       label: String(i + 1),
     }))
     return { ...base, label, inputs, outputs: [{ id: 'result', label: t('logic.ports.result') }] }
+  }
+  if (props.type === 'math_rules') {
+    return { ...base, label, inputs: mathRulesInputPorts(props.data, t) }
   }
   if (props.type === 'avg_multi') {
     const count = Math.max(2, Math.min(20, Number(props.data?.input_count) || 2))
@@ -441,6 +447,9 @@ const summary = computed(() => {
     return parts.join('  ')
   }
   if (props.type === 'math_formula') return d.formula || 'a + b'
+  if (props.type === 'math_rules') {
+    return `${t('logic.summary.inputs', { n: mathRulesInputCount(d.input_count) })} · ${t('logic.summary.rules', { n: mathRules(d.rules).length })}`
+  }
   if (props.type === 'math_map')     return `[${d.in_min ?? 0}‒${d.in_max ?? 100}] → [${d.out_min ?? 0}‒${d.out_max ?? 1}]`
   if (props.type === 'timer_delay')  return `${d.delay_s ?? 1} s`
   if (props.type === 'timer_pulse')  return `${d.duration_s ?? 1} s`

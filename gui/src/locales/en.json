@@ -2119,6 +2119,7 @@
       "datapoint_read": "Read Object",
       "datapoint_write": "Write Object",
       "math_formula": "Formula",
+      "math_rules": "Calculation rules",
       "math_map": "Scale",
       "clamp": "Limiter",
       "random_value": "Random Value",
@@ -2949,6 +2950,24 @@
         "auth_token": "Bearer token",
         "auth_value_file": "Bearer token from file"
       },
+      "math_rules": {
+        "input_count": "Number of inputs",
+        "rules": "Calculation rules",
+        "add": "+ Rule",
+        "remove": "Delete rule",
+        "dragHint": "Drag to change the order",
+        "expression": "Expression of rule {n}",
+        "varsFirst": "Variables: in1 to in{n}",
+        "varsNext": "Variables: in1 to in{n}, x (= result of rule {prev})",
+        "resultHint": "The last rule provides the result. If a value in use is missing or a rule fails, the block outputs nothing.",
+        "functionsHint": "Operators and functions as in the Formula block: abs round min max sqrt floor ceil and all math.* functions.",
+        "issues": {
+          "empty": "The expression is missing.",
+          "noPrevious": "x is only available from rule 2 on.",
+          "inputRange": "{name} does not exist: the block has the inputs in1 to in{n}.",
+          "unknown": "Unknown variable: {name}"
+        }
+      },
       "math_formula": {
         "formula": "Formula",
         "output_formula": "Output formula"
@@ -3221,6 +3240,7 @@
       "datapoint_read": "Outputs the current value of a DataPoint. Triggers on value change.",
       "datapoint_write": "Writes a value to a DataPoint",
       "math_formula": "Evaluates an expression. Variables: a (= IN 1), b (= IN 2)",
+      "math_rules": "Calculates one result from 2–20 inputs with one or more calculation rules. Variables: in1 to inN, from rule 2 on also x (= result of the previous rule). The rules run from top to bottom.",
       "math_map": "Scales a value from one range to another",
       "clamp": "Limits the input value to [Min, Max]. Values outside the range are clamped to the boundary.",
       "random_value": "Outputs a random value between Min and Max on each trigger signal. Type 'int' returns an integer (random.randint), type 'float' returns a floating-point number with configurable decimal places.",
