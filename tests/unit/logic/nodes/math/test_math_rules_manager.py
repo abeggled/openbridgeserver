@@ -115,3 +115,15 @@ def test_unused_input_without_a_value_leaves_the_trigger_level_known(expression,
     manager._registry.get_value.side_effect = lambda dp_id: SimpleNamespace(value=5) if str(dp_id) == known["data"]["datapoint_id"] else None
     manager._graphs["g"] = ("test", True, flow)
     assert manager._trigger_levels_now("g", flow, {"d"}) == levels
+
+
+def test_a_rule_using_a_further_input_changes_the_settings_but_not_the_wiring():
+    a, b = read("a"), read("b")
+    edges = [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2"), edge("m", "d", "result", "trigger")]
+
+    def signature(expression):
+        return _make_manager()._timer_trigger_signature(_flow([a, b, rules(expression), node("d", "timer_delay")], edges), "d")
+
+    before, after = signature("in1 > 10"), signature("in1 > 10 or in2 > 5")
+    assert before[0] != after[0]
+    assert before[1] == after[1]
