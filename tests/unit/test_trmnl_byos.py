@@ -47,7 +47,10 @@ def test_fresh_device_receives_changed_images(build_client, setup_path):
     setup = reply.json()
     assert setup["is_paired"] and setup["status"] == 200
     assert setup["friendly_id"] == "334455"
-    assert setup["image_url"] == f"{_BASE_URL}/api/trmnl/image"
+    assert setup["image_url"].startswith(f"{_BASE_URL}/api/trmnl/image?device=021122334455&key=")
+    assert setup["api_key"] not in setup["image_url"]
+    # The firmware downloads the setup image without any of its headers.
+    assert client.get(setup["image_url"]).content == b"first"
     headers = {**_DEVICE, "Access-Token": setup["api_key"], "Width": "800", "Height": "480"}
 
     display = client.get("/api/display", headers=headers, follow_redirects=False)
@@ -87,6 +90,20 @@ def test_device_validation(build_client):
     assert client.get("/api/display", headers=_DEVICE).status_code == 403
     assert client.get("/api/trmnl/image", headers=invalid).status_code == 403
     assert client.post("/api/log", headers=invalid).status_code == 403
+
+
+def test_image_address_only_grants_its_own_image(build_client):
+    client = build_client(_displays(), image=RenderedImage(b"page", "image/bmp"))
+    setup = client.get("/api/setup", headers=_DEVICE).json()
+    headers = {**_DEVICE, "Access-Token": setup["api_key"]}
+    url = client.get("/api/display", headers=headers).json()["image_url"]
+    assert client.get(url).content == b"page"
+    key = url.rpartition("=")[2]
+    assert client.get("/api/display", headers={**_DEVICE, "Access-Token": key}).status_code == 403
+    assert client.get("/api/trmnl/image").status_code == 400
+    assert client.get("/api/trmnl/image", params={"key": key}).status_code == 400
+    assert client.get("/api/trmnl/image", params={"device": "021122334455", "key": "invalid"}).status_code == 403
+    assert client.get("/api/trmnl/image", params={"device": "021122334466", "key": key}).status_code == 403
 
 
 def test_reported_size_has_to_match_the_configured_display(build_client):

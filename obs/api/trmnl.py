@@ -6,7 +6,7 @@ import hashlib
 import hmac
 from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
 from obs.db.database import get_db
@@ -31,8 +31,13 @@ def create_router(secret: str, renderer: DisplayRenderer) -> APIRouter:
         payload = f"obs:trmnl:device:{mac}".encode()
         return hmac.digest(secret.encode(), payload, "sha256").hex()[:32]
 
-    def authenticate(device: Display, token: str) -> None:
-        if not hmac.compare_digest(token.encode(), api_key(device.mac).encode()):
+    def image_key(mac: str) -> str:
+        """Grant access to the image only, so the device key stays out of URLs and access logs."""
+        payload = f"obs:trmnl:image:{mac}".encode()
+        return hmac.digest(secret.encode(), payload, "sha256").hex()[:32]
+
+    def authenticate(token: str, expected: str) -> None:
+        if not hmac.compare_digest(token.encode(), expected.encode()):
             raise HTTPException(403, "Invalid TRMNL device token")
 
     async def resolve(header: str, *, needs_page: bool = True) -> tuple[Display, str]:
@@ -47,7 +52,8 @@ def create_router(secret: str, renderer: DisplayRenderer) -> APIRouter:
             raise HTTPException(403, "TRMNL device is not configured")
         if needs_page and not await page_is_renderable(db, device.page_id):
             raise HTTPException(403, "Visu page is not available for rendering")
-        return device, f"{settings.base_url}{_IMAGE_PATH}"
+        # The firmware omits its headers during setup and when its server address differs from ours.
+        return device, f"{settings.base_url}{_IMAGE_PATH}?device={device.mac}&key={image_key(device.mac)}"
 
     @router.get("/api/setup")
     @router.get("/api/setup/")
@@ -75,7 +81,7 @@ def create_router(secret: str, renderer: DisplayRenderer) -> APIRouter:
         height: Annotated[int | None, Header()] = None,
     ) -> JSONResponse:
         device, image_url = await resolve(device_id)
-        authenticate(device, token)
+        authenticate(token, api_key(device.mac))
         if (width is not None and width != device.width) or (height is not None and height != device.height):
             raise HTTPException(503, "TRMNL image dimensions do not match the device")
         # Never answer with status 202: the firmware takes it for an unregistered device.
@@ -100,9 +106,15 @@ def create_router(secret: str, renderer: DisplayRenderer) -> APIRouter:
     async def image(
         device_id: Annotated[str, Header(alias="ID")] = "",
         token: Annotated[str, Header(alias="Access-Token")] = "",
+        url_device: Annotated[str, Query(alias="device")] = "",
+        url_key: Annotated[str, Query(alias="key")] = "",
     ) -> Response:
-        device, _ = await resolve(device_id)
-        authenticate(device, token)
+        if url_key:
+            device, _ = await resolve(url_device)
+            authenticate(url_key, image_key(device.mac))
+        else:
+            device, _ = await resolve(device_id)
+            authenticate(token, api_key(device.mac))
         rendered = renderer.announced(device)
         if rendered is None:
             raise HTTPException(503, "Visu image is not ready")
@@ -115,7 +127,7 @@ def create_router(secret: str, renderer: DisplayRenderer) -> APIRouter:
         token: Annotated[str, Header(alias="Access-Token")] = "",
     ) -> Response:
         device, _ = await resolve(device_id, needs_page=False)
-        authenticate(device, token)
+        authenticate(token, api_key(device.mac))
         return Response(status_code=204)
 
     return router

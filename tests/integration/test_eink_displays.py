@@ -72,7 +72,9 @@ async def test_managed_device_create_update_render_and_delete(client, auth_heade
             break
         await asyncio.sleep(0.01)
     assert display.json()["refresh_rate"] == 120
-    assert display.json()["image_url"] == "http://obs.lan:8080/api/trmnl/image"
+    image_url = display.json()["image_url"]
+    assert image_url.startswith("http://obs.lan:8080/api/trmnl/image?device=")
+    assert (await client.get(image_url.removeprefix("http://obs.lan:8080"))).status_code == 200
     assert (await client.get("/api/trmnl/image", headers=DEVICE)).status_code == 403
     image = await client.get("/api/trmnl/image", headers=device_headers)
     assert image.headers["content-type"] == "image/bmp"
