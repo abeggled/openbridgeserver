@@ -134,14 +134,10 @@ async def test_display_shows_a_notice_until_the_page_can_be_rendered(client, aut
         assert notice.size == (800, 480) and notice.getextrema() == (0, 255)
 
 
-async def test_yaml_address_with_a_path_does_not_break_the_settings(client, auth_headers, monkeypatch, clean_displays):
-    from obs.config import TrmnlSettings, get_settings
-
-    monkeypatch.setattr(get_settings(), "trmnl", TrmnlSettings(base_url="http://obs.lan/obs"))
-    result = await client.get(URL, headers=auth_headers)
-    assert result.status_code == 200 and result.json() == {"base_url": None, "devices": []}
-    monkeypatch.setattr(get_settings(), "trmnl", TrmnlSettings(base_url="http://obs.lan:8080"))
-    assert (await client.get(URL, headers=auth_headers)).json()["base_url"] == "http://obs.lan:8080"
+async def test_nothing_is_served_before_displays_are_saved(client, auth_headers, clean_displays):
+    assert (await client.get(URL, headers=auth_headers)).json() == {"base_url": None, "devices": []}
+    for path in ("/api/setup", "/api/display", "/api/trmnl/image"):
+        assert (await client.get(path, headers=DEVICE)).status_code == 404
 
 
 async def test_import_validates_and_restores_eink_settings(client, auth_headers, clean_displays):

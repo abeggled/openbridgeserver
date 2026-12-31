@@ -408,7 +408,7 @@ def create_app() -> FastAPI:
     from obs.eink_render import DisplayRenderer
 
     app.state.eink_renderer = DisplayRenderer()
-    app.include_router(create_trmnl_router(settings.trmnl, settings.security.jwt_secret, app.state.eink_renderer))
+    app.include_router(create_trmnl_router(settings.security.jwt_secret, app.state.eink_renderer))
 
     @app.middleware("http")
     async def _setup_gate(request: Request, call_next):

@@ -52,24 +52,6 @@ class MessageArchiveSettings(BaseModel):
     path: str | None = None
 
 
-class TrmnlSettings(BaseModel):
-    base_url: str | None = None
-    image_path: Path = Path("/data/trmnl.bmp")
-    refresh_rate: int = Field(default=300, ge=60, le=86400)
-
-    @field_validator("base_url")
-    @classmethod
-    def _check_base_url(cls, value: str | None) -> str | None:
-        from pydantic import HttpUrl
-
-        if value is None:
-            return None
-        url = HttpUrl(value)
-        if any(part is not None for part in (url.username, url.password, url.query, url.fragment)):
-            raise ValueError("TRMNL base URL must not include credentials, a query or a fragment")
-        return str(url).rstrip("/")
-
-
 class SecuritySettings(BaseModel):
     jwt_secret: str = "changeme"
     jwt_expire_minutes: int = 1440
@@ -274,7 +256,6 @@ class Settings(BaseSettings):
     )
 
     server: ServerSettings = Field(default_factory=ServerSettings)
-    trmnl: TrmnlSettings = Field(default_factory=TrmnlSettings)
     mqtt: MqttSettings = Field(default_factory=MqttSettings)
     database: DatabaseSettings = Field(default_factory=lambda: DatabaseSettings(path=_resolve_default_db_path()))
     message_archive: MessageArchiveSettings = Field(default_factory=MessageArchiveSettings)
