@@ -342,7 +342,7 @@ _HELD_ON_UNRESOLVED_SOURCE = frozenset({"change_filter", "edge_detect"})
 # its other outputs are levels. A countdown likewise pulses on
 # ``_COUNTDOWN_PULSE_HANDLES`` only.
 _PULSE_ORIGIN_NODE_TYPES = frozenset({"change_filter", "countdown", "edge_detect", "hems_surplus", "timer_delay"})
-# Combinations of pulse values probed for one math_rules block (six yes/no pulses);
+# Combinations of pulse states probed for one math_rules block (six yes/no pulses);
 # with more, the result counts as dependent on them, which bounds the cost of a run.
 _MATH_RULES_MAX_PROBES = 64
 _COUNTDOWN_PULSE_HANDLES = frozenset({"finished", "aborted"})
@@ -7281,59 +7281,87 @@ class LogicManager:
                         return True
                 return False
 
-            def _pulse_values(pulse_edge: Any) -> list[Any]:
-                """The values the pulse on this edge can have."""
-                values: list[Any] = [False, True]
-                source = _node_by_id_early.get(pulse_edge.source)
-                if source is not None and source.type == "edge_detect" and (pulse_edge.sourceHandle or "out") == "out":
-                    # "out" carries a CONFIGURED value, not a boolean.
-                    # Probing only False/True would call `in1 > 5`
-                    # independent of a pulse whose real value is 10,
-                    # and the idle placeholder would then be published.
-                    for _field, _default in (("value_rising", "true"), ("value_falling", "false")):
-                        values.append(_fan_in_probe._coerce_typed_value(source, (source.data or {}).get(_field, _default), "bool"))
-                return values
+            def _pulse_states(source_id: str, handles: set[str]) -> list[dict[str, Any]]:
+                """What a pulse origin can send on *handles*: nothing, or one of its pulses."""
+                source = _node_by_id_early[source_id]
+                if source.type == "edge_detect":
+                    # One edge at a time; "out" carries the configured value of that edge.
+                    sent = [
+                        _fan_in_probe._coerce_typed_value(source, (source.data or {}).get(key, default), "bool")
+                        for key, default in (("value_rising", "true"), ("value_falling", "false"))
+                    ]
+                    states = [
+                        {"rising": False, "falling": False, "out": None},
+                        {"rising": True, "falling": False, "out": sent[0]},
+                        {"rising": False, "falling": True, "out": sent[1]},
+                    ]
+                elif source.type == "countdown":
+                    states = [{"finished": False, "aborted": False}, {"finished": True, "aborted": False}, {"finished": False, "aborted": True}]
+                else:
+                    if 2 ** len(handles) > _MATH_RULES_MAX_PROBES:
+                        raise ValueError("too many pulses")
+                    states = [dict(zip(sorted(handles), values, strict=True)) for values in itertools.product((False, True), repeat=len(handles))]
+                used = [{handle: state.get(handle) for handle in sorted(handles)} for state in states]
+                return list({repr(state): state for state in used}.values())
 
-            def _math_rules_ignore_pulses(pulse_edge: Any, target_node: Any, target_inputs: dict[str, Any]) -> bool:
-                """Is the result the same for every combination of the block's pulses?
+            def _math_rules_ignore_pulses(target_node: Any) -> bool:
+                """Is the block's result the same whatever the pulses upstream do?
 
-                Flipping one pulse at a time misses in1 * in2, where each looks
-                irrelevant while the other is idle. The block has no result
-                without an input it uses, so there is no "absent" probe either.
+                Every state the pulse origins can have together is played through
+                the stateless blocks in between, so a pulse arrives scaled or
+                inverted as it would in a run, and related pulses stay related.
                 """
-                # One output wired to several inputs has the same value on all of them.
-                pulses: dict[tuple[str, str], list[str]] = {}
-                values: list[list[Any]] = []
+                incoming: dict[str, list[Any]] = {}
                 for edge in _effective_edges:
-                    handle = edge.targetHandle or "in"
-                    if edge.target != target_node.id or handle in debug_overrides.get(target_node.id, {}):
-                        continue
-                    output = (edge.source, edge.sourceHandle or "out")
-                    if edge is not pulse_edge and (
-                        not _pulse_input_edge(edge)
-                        # A level beside the pulse, like Binary Statistics' total, keeps its value.
-                        or _handle_independent(*output, _pulse_input_edge, outputs, probe_cache)
-                    ):
-                        continue
-                    if output not in pulses:
-                        values.append(_pulse_values(edge))
-                    pulses.setdefault(output, []).append(handle)
-                if math.prod(map(len, values)) > _MATH_RULES_MAX_PROBES:
+                    if (edge.targetHandle or "in") not in debug_overrides.get(edge.target, {}):
+                        incoming.setdefault(edge.target, []).append(edge)
+                origins: dict[str, set[str]] = {}
+                between: set[str] = set()
+                pending = [target_node.id]
+                while pending:
+                    for edge in incoming.get(pending.pop(), []):
+                        source_type = _node_type_by_id.get(edge.source)
+                        if source_type in _PULSE_ORIGIN_NODE_TYPES:
+                            if _pulse_input_edge(edge):
+                                origins.setdefault(edge.source, set()).add(edge.sourceHandle or "out")
+                        elif source_type in _pure_fan_in_types or source_type in _PER_HANDLE_FAN_IN_TYPES:
+                            if edge.source not in between:
+                                between.add(edge.source)
+                                pending.append(edge.source)
+                        elif edge.source in relay_origins:
+                            return False  # what a block with state makes of a pulse is unknown
+                states = {source_id: _pulse_states(source_id, handles) for source_id, handles in origins.items()}
+                if math.prod(map(len, states.values())) > _MATH_RULES_MAX_PROBES:
                     return False
-                # Every pulse edge of the block asks the same question.
-                key = ("math_rules", target_node.id, frozenset(pulses))
-                if key not in probe_cache:
-                    current = outputs.get(target_node.id, {})
-                    probe_cache[key] = all(
-                        GraphExecutor._nan_aware_equal(
-                            _fan_in_probe._eval_node(
-                                target_node,
-                                {**target_inputs, **{h: value for hs, value in zip(pulses.values(), combination, strict=True) for h in hs}},
-                            ),
-                            current,
-                        )
-                        for combination in itertools.product(*values)
+                key = ("math_rules", target_node.id)  # every pulse edge of the block asks the same question
+                if key in probe_cache:
+                    return probe_cache[key]
+
+                def played(node_id: str, known: dict[str, dict[str, Any]]) -> dict[str, Any]:
+                    if node_id not in known:
+                        known[node_id] = outputs.get(node_id, {})  # ends a loop
+                        inputs = {
+                            edge.targetHandle or "in": GraphExecutor._get_output_value(
+                                played(edge.source, known) if edge.source in between or edge.source in known else outputs.get(edge.source, {}),
+                                edge.sourceHandle or "out",
+                            )
+                            for edge in incoming.get(node_id, [])
+                        }
+                        inputs.update(debug_overrides.get(node_id, {}))
+                        block = _node_by_id_early[node_id]
+                        known[node_id] = _fan_in_probe._eval_node(block, GraphExecutor._resolve_effective_inputs(block, inputs))
+                    return known[node_id]
+
+                current = outputs.get(target_node.id, {})
+                probe_cache[key] = all(
+                    GraphExecutor._nan_aware_equal(
+                        played(
+                            target_node.id, {source: {**outputs.get(source, {}), **state} for source, state in zip(states, combination, strict=True)}
+                        ),
+                        current,
                     )
+                    for combination in itertools.product(*states.values())
+                )
                 return probe_cache[key]
 
             def _fresh_fan_in_preserves_output(pulse_edge: Any) -> bool:
@@ -7351,7 +7379,7 @@ class LogicManager:
                 target_inputs.pop(pulse_edge.targetHandle or "in", None)
                 try:
                     if target_node.type == "math_rules":
-                        return _math_rules_ignore_pulses(pulse_edge, target_node, target_inputs)
+                        return _math_rules_ignore_pulses(target_node)
                     effective_inputs = GraphExecutor._resolve_effective_inputs(target_node, target_inputs)
                     without_pulse = _fan_in_probe._eval_node(target_node, effective_inputs)
                     if not GraphExecutor._nan_aware_equal(without_pulse, outputs.get(pulse_edge.target, {})):
@@ -7362,7 +7390,17 @@ class LogicManager:
                         # the absent-input default would wrongly call AND(True,
                         # missing) independent when the missing False itself
                         # is what determines the output.
-                        counterfactuals = _pulse_values(pulse_edge)
+                        counterfactuals: list[Any] = [False, True]
+                        _pulse_source = _node_by_id_early.get(pulse_edge.source)
+                        if _pulse_source is not None and _pulse_source.type == "edge_detect" and (pulse_edge.sourceHandle or "out") == "out":
+                            # "out" carries a CONFIGURED value, not a boolean.
+                            # Probing only False/True would call `in1 > 5`
+                            # independent of a pulse whose real value is 10,
+                            # and the idle placeholder would then be published.
+                            for _field, _default in (("value_rising", "true"), ("value_falling", "false")):
+                                counterfactuals.append(
+                                    _fan_in_probe._coerce_typed_value(_pulse_source, (_pulse_source.data or {}).get(_field, _default), "bool")
+                                )
                         for counterfactual in counterfactuals:
                             counterfactual_inputs = dict(target_inputs)
                             counterfactual_inputs[pulse_edge.targetHandle or "in"] = counterfactual

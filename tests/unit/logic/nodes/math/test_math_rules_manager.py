@@ -23,7 +23,7 @@ def rules(*expressions, **data):
     return node("m", "math_rules", {"rules": [{"expression": e} for e in expressions], **data})
 
 
-async def run_events(nodes, edges, events):
+async def run_events(nodes, edges, events, **options):
     """Run one event per entry and return the values handed to the Write Object."""
     manager = _make_manager()
     nodes = [*nodes, node("w", "datapoint_write", {"datapoint_id": str(uuid.uuid4())})]
@@ -33,7 +33,7 @@ async def run_events(nodes, edges, events):
     written = []
     for source, value in events:
         with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
-            out = await manager._execute_graph("g", "test", flow, {source: {"value": value, "changed": True}})
+            out = await manager._execute_graph("g", "test", flow, {source: {"value": value, "changed": True}}, **options)
         written.append(out["w"]["_write_value"])
     return written
 
@@ -225,3 +225,119 @@ def test_an_impulse_reaches_an_alarm_only_if_it_makes_the_result_true(expression
     ]
     outputs = {"p": {"rising": True}, "inv": {"out": False}, "b": {"value": 1}, "m": {"result": True}}
     assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is fired
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("relay", "wiring", "expression", "expected"),
+    [
+        # Scaled on the way: the pulse arrives as 100, not as 1.
+        (
+            node("r", "math_rules", {"rules": [{"expression": "in1 * 100"}]}),
+            [("p", "rising", "r", "in1"), ("r", "result", "m", "in1")],
+            "max(in1, in3)",
+            None,
+        ),
+        (node("r", "math_formula", {"formula": "a * 40"}), [("p", "rising", "r", "in1"), ("r", "result", "m", "in1")], "max(in1, in3)", 50),
+        # Related pulses: rising and falling are never true together, a pulse and its NOT always differ.
+        (None, [("p", "rising", "m", "in1"), ("p", "falling", "m", "in2")], "in3 + in1 * in2", 50),
+        (None, [("p", "rising", "m", "in1"), ("p", "falling", "m", "in2")], "in3 + in1 + in2", None),
+        (node("r", "not"), [("p", "rising", "m", "in1"), ("p", "rising", "r", "in1"), ("r", "out", "m", "in2")], "in1 + in2 + in3", 51),
+        # One relay on two inputs.
+        (node("r", "not"), [("p", "rising", "r", "in1"), ("r", "out", "m", "in1"), ("r", "out", "m", "in2")], "in1 - in2 + in3", 50),
+        # A block with state in between: its output for another pulse is unknown.
+        (node("r", "gate"), [("p", "rising", "r", "in"), ("b", "value", "r", "enable"), ("r", "out", "m", "in1")], "max(in1, in3)", None),
+    ],
+)
+async def test_pulses_are_played_through_the_blocks_in_between(relay, wiring, expression, expected):
+    written = await run_events(
+        [read("a"), read("b"), node("p", "edge_detect"), *([relay] if relay else []), rules(expression, input_count=3)],
+        [
+            edge("a", "p", "value"),
+            *(edge(source, target, out, into) for source, out, target, into in wiring),
+            edge("b", "m", "value", "in3"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("rising", "expected"), [("10", 50), ("100", 100)])
+async def test_a_fired_edge_writes_with_its_configured_value(rising, expected):
+    written = await run_events(
+        [read("a"), node("p", "edge_detect", {"value_rising": rising, "data_type": "number"}), rules("max(in1, in2 * 50)")],
+        [edge("a", "p", "value"), edge("p", "m", "out", "in1"), edge("a", "m", "value", "in2"), edge("m", "w", "result", "value")],
+        [("a", 0), ("a", 1)],
+    )
+    assert written[-1] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("expression", "expected"), [("max(in1, in2, in20)", 50), ("in1 + in2 + in20", None), ("in1 * in2 + in20", 50)])
+async def test_an_idle_countdown_ends_or_is_aborted_but_never_both(expression, expected):
+    written = await run_events(
+        [read("b"), node("cd", "countdown", {"seconds": 60}), rules(expression, input_count=20)],
+        [
+            edge("cd", "m", "finished", "in1"),
+            edge("cd", "m", "aborted", "in2"),
+            edge("b", "m", "value", "in20"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "expected"), [(6, 50), (7, None)])
+async def test_many_triggers_of_one_block_are_bounded_as_well(count, expected):
+    consumers = [{"id": f"t{i}", "mode": "trigger"} for i in range(1, count + 1)]
+    used = ", ".join(f"in{i}" for i in range(1, count + 1))
+    written = await run_events(
+        [read("b"), node("h", "hems_surplus", {"consumers": consumers}), rules(f"max(in20, {used})", input_count=20)],
+        [
+            *(edge("h", "m", f"c_t{i}", f"in{i}") for i in range(1, count + 1)),
+            edge("b", "m", "value", "in20"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("expression", "expected"), [("in1 * 0 + in2 + in3", 57), ("in1 + in2 + in3", None)])
+async def test_the_value_of_a_change_filter_is_a_level_beside_its_pulse(expression, expected):
+    written = await run_events(
+        [read("a"), read("b"), node("cf", "change_filter"), rules(expression, input_count=3)],
+        [
+            edge("a", "cf", "value"),
+            edge("cf", "m", "changed", "in1"),
+            edge("cf", "m", "out", "in2"),
+            edge("b", "m", "value", "in3"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("a", 7), ("b", 50)],
+    )
+    assert written[-1] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "expected"), [({}, None), ({"m": {"in1": 0}}, 50)])
+async def test_a_debug_override_replaces_the_pulse(overrides, expected):
+    written = await run_events(
+        [read("a"), read("b"), node("p", "edge_detect"), node("q", "edge_detect"), rules("in1 + in2 * 0 + in3", input_count=3)],
+        [
+            edge("a", "p", "value"),
+            edge("a", "q", "value"),
+            edge("p", "m", "rising", "in1"),
+            edge("q", "m", "rising", "in2"),
+            edge("b", "m", "value", "in3"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+        debug_overrides=overrides,
+    )
+    assert written == [expected]
