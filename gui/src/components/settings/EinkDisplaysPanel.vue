@@ -14,7 +14,7 @@
       <div class="grid gap-3 sm:grid-cols-2">
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.server') }}</span>
-          <input v-model.trim="baseUrl" type="url" class="input" :required="devices.length > 0" :placeholder="$t('settings.einkDisplays.serverExample')" />
+          <input v-model.trim="baseUrl" :disabled="saving" type="url" class="input" :required="devices.length > 0" :placeholder="$t('settings.einkDisplays.serverExample')" />
           <span class="text-xs text-slate-500">{{ $t('settings.einkDisplays.serverHint') }}</span>
         </label>
       </div>
@@ -22,21 +22,21 @@
       <fieldset v-for="(device, index) in devices" :key="device.key" class="grid gap-3 rounded-lg border border-slate-200 p-4 sm:grid-cols-2 dark:border-slate-700">
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.name') }}</span>
-          <input v-model.trim="device.name" class="input" required maxlength="80" />
+          <input v-model.trim="device.name" :disabled="saving" class="input" required maxlength="80" />
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.mac') }}</span>
-          <input v-model.trim="device.mac" class="input font-mono" required :pattern="macPattern" :placeholder="$t('settings.einkDisplays.macExample')" />
+          <input v-model.trim="device.mac" :disabled="saving" class="input font-mono" required :pattern="macPattern" :placeholder="$t('settings.einkDisplays.macExample')" />
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.protocol') }}</span>
-          <select v-model="device.protocol" class="input">
+          <select v-model="device.protocol" :disabled="saving" class="input">
             <option value="trmnl">{{ $t('settings.einkDisplays.trmnl') }}</option>
           </select>
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.page') }}</span>
-          <select v-model="device.page_id" class="input" required>
+          <select v-model="device.page_id" :disabled="saving" class="input" required>
             <option value="" disabled>{{ $t('settings.einkDisplays.selectPage') }}</option>
             <option v-if="device.page_id && !pages.some(page => page.id === device.page_id)" :value="device.page_id" disabled>
               {{ $t('settings.einkDisplays.unavailablePage') }}
@@ -46,22 +46,22 @@
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.width') }}</span>
-          <input v-model.number="device.width" type="number" class="input" required min="64" max="2400" />
+          <input v-model.number="device.width" :disabled="saving" type="number" class="input" required min="64" max="2400" />
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.height') }}</span>
-          <input v-model.number="device.height" type="number" class="input" required min="64" max="2400" />
+          <input v-model.number="device.height" :disabled="saving" type="number" class="input" required min="64" max="2400" />
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.aspect') }}</span>
-          <select v-model="device.aspect_ratio" class="input">
+          <select v-model="device.aspect_ratio" :disabled="saving" class="input">
             <option value="native">{{ $t('settings.einkDisplays.native') }}</option>
             <option v-for="ratio in aspectOptions(device)" :key="ratio" :value="ratio">{{ ratio }}</option>
           </select>
         </label>
         <label class="form-group">
           <span class="label">{{ $t('settings.einkDisplays.refresh') }}</span>
-          <input v-model.number="device.refresh_rate" type="number" class="input" required min="60" max="86400" />
+          <input v-model.number="device.refresh_rate" :disabled="saving" type="number" class="input" required min="60" max="86400" />
         </label>
         <div class="flex justify-end sm:col-span-2">
           <button type="button" class="btn-secondary btn-sm" :disabled="saving" @click="devices.splice(index, 1)">{{ $t('common.delete') }}</button>

@@ -69,6 +69,25 @@ describe('EinkDisplaysPanel', () => {
     expect(wrapper.get('[role="status"]').text()).toContain('Speichern fehlgeschlagen')
   })
 
+  it.each([
+    ['success', data => ({ data })],
+    ['failure', () => Promise.reject(new Error('offline'))],
+  ])('locks every field while saving, so that no newer input is lost (%s)', async (_name, answer) => {
+    let finish
+    einkDisplaysApi.update.mockImplementation(data => new Promise(resolve => { finish = () => resolve(answer(data)) }))
+    const wrapper = await panel()
+    const locked = () => wrapper.findAll('input, select, button').map(control => control.element.disabled)
+    expect(locked()).toHaveLength(12)
+    expect(locked()).not.toContain(true)
+    await wrapper.get('fieldset input').setValue('Eingang')
+    await wrapper.get('form').trigger('submit')
+    expect(locked()).not.toContain(false)
+    finish()
+    await flushPromises()
+    expect(locked()).not.toContain(true)
+    expect(wrapper.get('fieldset input').element.value).toBe('Eingang')
+  })
+
   it('blocks saving after a failed load or if an assigned page is no longer available', async () => {
     visuDevicesApi.pages.mockResolvedValue({ data: [] })
     const missing = await panel()
