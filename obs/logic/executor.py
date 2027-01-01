@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import json
 import logging
 import math
@@ -129,6 +130,10 @@ _ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision",
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
+# Blocks that only combine yes/no inputs: trying both values of an unknown input
+# tells whether it matters, for up to this many of them.
+_LOGICAL_TYPES = frozenset({"and", "or", "not", "xor", "binary_stats"})
+_MAX_UNKNOWN_INPUTS = 6
 
 
 class NotWholeFloat(float):
@@ -457,24 +462,53 @@ class GraphExecutor:
             outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
         )
 
-    def _alarm_waits_for_rules(self, node_id: str, outputs: dict[str, dict[str, Any]]) -> bool:
-        """Whether a math_rules block upstream of an alarm_ack's ``alarm`` input has no result in this run.
+    def _alarm_input_is_unknown(self, node_id: str, port: str, outputs: dict[str, dict[str, Any]]) -> bool:
+        """Whether an alarm_ack's input *port* hangs on a math_rules block without a result in this run.
 
-        A block in between, e.g. a comparison, then turns the missing result
-        into a ``false`` that is no all-clear.
+        Blocks in between compute on with 0 or false, which is neither an
+        all-clear, an alarm nor an acknowledgement. The input stays known where
+        the missing result decides nothing: an OR beside a true, an AND beside a
+        false, a closed Gate.
         """
         nodes = {node.id: node for node in self.flow.nodes}
+        if not any(node.type == "math_rules" and "result" not in outputs.get(node.id, {}) for node in self.flow.nodes):
+            return False
         edge_map = self._build_edge_map()
-        pending, seen = [edge_map.get(node_id, {}).get("alarm", (None,))[0]], set()
-        while pending:
-            source = pending.pop()
-            if source in seen or source not in nodes or nodes[source].type in TICK_BOUNDARY_NODE_TYPES:
-                continue
-            seen.add(source)
-            if nodes[source].type == "math_rules" and "result" not in outputs.get(source, {}):
+        found: dict[tuple[str, str], bool] = {}
+
+        def unknown(source: str, handle: str) -> bool:
+            key = (source, handle)
+            if key not in found:
+                found[key] = False  # a loop back to here adds nothing
+                found[key] = source in nodes and nodes[source].type not in TICK_BOUNDARY_NODE_TYPES and depends(nodes[source], handle)
+            return found[key]
+
+        def depends(node: LogicNode, handle: str) -> bool:
+            sent = outputs.get(node.id, {})
+            if node.type == "math_rules" and "result" not in sent:
                 return True
-            pending.extend(origin for origin, _handle in edge_map.get(source, {}).values())
-        return False
+            wired = edge_map.get(node.id, {})
+            values = {port: self._get_output_value(outputs.get(origin[0], {}), origin[1]) for port, origin in wired.items()}
+            missing = [port for port, origin in wired.items() if unknown(*origin)]
+            if not missing:
+                return False
+            if node.type == "gate":
+                return "enable" in missing or self._to_bool(values.get("enable")) != bool(node.data.get("negate_enable"))
+            if node.type == "merge":
+                return not any(values[port] is not None and values[port] == sent.get(handle) for port in wired if port not in missing)
+            logical = node.type in _LOGICAL_TYPES or (node.type == "math_rules" and all(isinstance(values[port], bool) for port in missing))
+            if not logical or len(missing) > _MAX_UNKNOWN_INPUTS:
+                return True
+            try:
+                return any(
+                    self._eval_node(node, {**values, **dict(zip(missing, tried, strict=True))}).get(handle) != sent.get(handle)
+                    for tried in itertools.product((False, True), repeat=len(missing))
+                )
+            except ExecutionError:
+                return True
+
+        origin = edge_map.get(node_id, {}).get(port)
+        return origin is not None and unknown(*origin)
 
     def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None, input_handle: str = "alarm") -> tuple[bool, bool]:
         """How impulses feed an alarm_ack's ``alarm`` (or *input_handle*) input (#1588): ``(only, fired)``.
@@ -3329,8 +3363,10 @@ class GraphExecutor:
                 arrived = self.event_input_handles.get(node.id, set()) if self.event_input_handles is not None else None
                 pulse_only, pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs)
                 ack_pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs, "ack")[1]
-                if inputs.get("alarm") is not None and not self._to_bool(inputs["alarm"]) and self._alarm_waits_for_rules(node.id, self._run_outputs):
-                    inputs = {**inputs, "alarm": None}  # nothing arrived: a running alarm stays
+                unknown = {port for port in ("alarm", "ack") if self._alarm_input_is_unknown(node.id, port, self._run_outputs)}
+                if unknown:
+                    inputs = {port: value for port, value in inputs.items() if port not in unknown}  # nothing arrived there
+                    ack_pulse_fired = ack_pulse_fired and "ack" not in unknown
                 return alarm_ack.evaluate(
                     d,
                     inputs,

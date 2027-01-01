@@ -663,15 +663,101 @@ def test_a_failed_calculation_does_not_end_an_alarm(compared, divisor, active):
     assert executor.execute({"a": {"value": 100}, "b": {"value": divisor}})["aa"]["active"] is active
 
 
-@pytest.mark.parametrize(("source", "waits"), [("m", True), ("mem", False), ("or", True), ("gone", False), (None, False)])
-def test_an_alarm_waits_only_for_rules_of_this_run(source, waits):
-    nodes = [node("aa", "alarm_ack"), node("mem", "memory"), node("or", "or"), rules("in1")]
-    edges = [edge("m", "mem", "result"), edge("m", "or", "result", "in1"), edge("m", "or", "result", "in2"), edge("or", "m", "out", "in2")]
+@pytest.mark.parametrize("port", ["alarm", "ack"])
+@pytest.mark.parametrize(
+    ("blocks", "edges", "source", "unknown"),
+    [
+        ([], [], ("m", "result"), True),
+        ([], [], ("gone", "out"), False),
+        ([], [], None, False),
+        ([node("x", "memory")], [("m", "result", "x", "in")], ("x", "out"), False),  # a value of an earlier run
+        ([node("x", "compare", {"operator": ">", "operand": 5})], [("m", "result", "x", "in1")], ("x", "out"), True),
+        ([node("x", "not")], [("m", "result", "x", "in1")], ("x", "out"), True),
+        ([node("x", "or")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), False),
+        ([node("x", "or")], [("m", "result", "x", "in1"), ("off", "value", "x", "in2")], ("x", "out"), True),
+        ([node("x", "and")], [("m", "result", "x", "in1"), ("off", "value", "x", "in2")], ("x", "out"), False),
+        ([node("x", "and")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), True),
+        ([node("x", "or")], [("on", "value", "x", "in1"), ("off", "value", "x", "in2")], ("x", "out"), False),
+        ([node("x", "or")], [("m", "result", "x", "in1"), ("x", "out", "x", "in2")], ("x", "out"), True),  # a loop
+        ([node("x", "gate")], [("m", "result", "x", "in"), ("on", "value", "x", "enable")], ("x", "out"), True),
+        ([node("x", "gate")], [("m", "result", "x", "in"), ("off", "value", "x", "enable")], ("x", "out"), False),
+        ([node("x", "gate")], [("on", "value", "x", "in"), ("m", "result", "x", "enable")], ("x", "out"), True),
+        ([node("x", "merge")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), False),
+        ([node("x", "merge")], [("m", "result", "x", "in1")], ("x", "out"), True),
+        (
+            [node("x", "or", {"input_count": 8})],
+            [*(("m", "result", "x", f"in{i}") for i in range(1, 8)), ("off", "value", "x", "in8")],
+            ("x", "out"),
+            True,
+        ),
+        # Another rules block: a yes/no input is tried, a number is not.
+        (
+            [node("n", "not"), node("x", "math_rules", {"rules": [{"expression": "in1 or in2"}]})],
+            [("m", "result", "n", "in1"), ("n", "out", "x", "in1"), ("on", "value", "x", "in2")],
+            ("x", "result"),
+            False,
+        ),
+        (
+            [node("n", "not"), node("x", "math_rules", {"rules": [{"expression": "1 / in1"}]})],
+            [("m", "result", "n", "in1"), ("n", "out", "x", "in1")],
+            ("x", "result"),
+            True,
+        ),
+        (
+            [node("n", "clamp", {"min": 0, "max": 9}), node("x", "math_rules", {"rules": [{"expression": "in1 * 0 + 1"}]})],
+            [("m", "result", "n", "value"), ("n", "result", "x", "in1")],
+            ("x", "result"),
+            True,
+        ),
+    ],
+)
+def test_an_alarm_input_is_unknown_only_where_the_missing_result_decides(blocks, edges, source, unknown, port):
+    nodes = [node("on", "const_value", {"value": "true", "data_type": "bool"}), node("off", "const_value", {"value": "false", "data_type": "bool"})]
+    nodes += [rules("1 / in1"), *blocks, node("aa", "alarm_ack")]
+    wires = [edge("off", "m", "value", "in1"), *(edge(src, target, out, into) for src, out, target, into in edges)]
     if source:
-        edges.append(edge(source, "aa", "out", "alarm"))
-    executor = make_executor(nodes, edges)
-    assert executor._alarm_waits_for_rules("aa", {"m": {"__error__": "x"}}) is waits
-    assert executor._alarm_waits_for_rules("aa", {"m": {"result": 0}}) is False
+        wires.append(edge(source[0], "aa", source[1], port))
+    executor = make_executor(nodes, wires)
+    outputs = executor.execute()
+    assert "result" not in outputs["m"]
+    if ("x", "out", "x", "in2") in edges:
+        outputs["x"] = {"out": False}  # a loop is not evaluated
+    assert executor._alarm_input_is_unknown("aa", port, outputs) is unknown
+    assert executor._alarm_input_is_unknown("aa", port, {**outputs, "m": {"result": 1}}) is False
+
+
+def rules_through(kind, port, expression="in1 / in2 > 5", **config):
+    nodes = [read("a"), read("b"), read("s"), rules(expression), node("x", kind), node("aa", "alarm_ack", {"clear_mode": "auto", **config})]
+    edges = [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2"), edge("m", "x", "result", "in1"), edge("x", "aa", "out", port)]
+    return nodes, edges
+
+
+def values(**given):
+    return {source: {"value": value} for source, value in given.items()}
+
+
+def test_a_missing_result_behind_a_not_raises_no_alarm():
+    executor = make_executor(*rules_through("not", "alarm"))
+    assert executor.execute(values(a=100, b=0))["aa"]["active"] is False
+    assert executor.execute(values(a=100, b=50))["aa"]["active"] is True
+
+
+def test_a_missing_result_does_not_prepare_an_acknowledgement():
+    nodes, edges = rules_through("or", "ack", "in1 / in2 > 0")
+    executor = make_executor(nodes, [*edges, edge("s", "aa", "value", "alarm")])
+    assert executor.execute(values(a=1, b=1, s=True))["aa"]["unacked"] is True
+    assert executor.execute(values(a=1, b=0, s=True))["aa"]["unacked"] is True
+    assert executor.execute(values(a=1, b=1, s=True))["aa"]["unacked"] is True
+    executor.execute(values(a=0, b=1, s=True))  # released
+    assert executor.execute(values(a=1, b=1, s=True))["aa"]["unacked"] is False
+
+
+def test_a_sensor_that_is_clear_ends_the_alarm_beside_a_missing_result():
+    nodes, edges = rules_through("and", "alarm")
+    executor = make_executor(nodes, [*edges, edge("s", "x", "value", "in2")])
+    assert executor.execute(values(a=100, b=1, s=True))["aa"]["active"] is True
+    assert executor.execute(values(a=100, b=0, s=True))["aa"]["active"] is True
+    assert executor.execute(values(a=100, b=0, s=False))["aa"]["active"] is False
 
 
 def test_a_true_beside_a_failed_calculation_still_raises_an_alarm():
