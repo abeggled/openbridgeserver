@@ -611,9 +611,12 @@ class GraphExecutor:
             if isinstance(part, ast.IfExp):
                 selected, resting = (bool(value) for value in values(part.test))
                 parts = [part.body if selected else part.orelse]
-                # The condition can carry the impulse only by selecting a
-                # different value. The selected branch can carry its own pulse.
-                if selected != resting and current != at_rest:
+                if selected != resting:
+                    # Compare the two branches actually taken. Replaying the
+                    # active branch at rest can invent an effect of the same
+                    # impulse that selected it.
+                    if current == at_rest:
+                        return False
                     parts.append(part.test)
             return any(part_passes_on(child) for child in parts if isinstance(child, ast.expr))
 
