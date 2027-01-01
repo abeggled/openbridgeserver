@@ -34,11 +34,17 @@
     <div class="form-group">
       <div class="flex items-center justify-between">
         <label class="label">{{ $t('adapters.httpApi.profile') }} <span class="text-red-400 ml-0.5">*</span></label>
-        <label class="btn-secondary px-3 py-1 text-xs cursor-pointer">
-          {{ $t('adapters.httpApi.loadFile') }}
-          <input type="file" accept=".json,application/json" class="hidden" data-testid="http-api-profile-file" @change="loadFile" />
-        </label>
+        <div class="flex items-center gap-2">
+          <button type="button" class="btn-secondary px-3 py-1 text-xs" data-testid="http-api-profile-catalog" @click="catalogOpen = !catalogOpen">
+            {{ $t('adapters.httpApi.catalog.open') }}
+          </button>
+          <label class="btn-secondary px-3 py-1 text-xs cursor-pointer">
+            {{ $t('adapters.httpApi.loadFile') }}
+            <input type="file" accept=".json,application/json" class="hidden" data-testid="http-api-profile-file" @change="loadFile" />
+          </label>
+        </div>
       </div>
+      <HttpApiProfileCatalog v-if="catalogOpen" class="mb-2" @pick="onCatalogPick" />
       <textarea
         :value="profileText"
         rows="12"
@@ -63,6 +69,12 @@
         {{ profile.name }} <span class="text-slate-400 font-normal">{{ profile.version }}</span>
       </div>
       <div v-if="profile.author" class="text-xs text-slate-500">{{ $t('adapters.httpApi.author', { author: profile.author }) }}</div>
+      <div v-if="modelValue.catalog_source" class="text-xs text-blue-500" data-testid="http-api-profile-origin">
+        {{ $t('adapters.httpApi.catalog.picked', { id: modelValue.catalog_source.id }) }}
+      </div>
+      <div v-else-if="modelValue.profile_origin" class="text-xs text-slate-500" data-testid="http-api-profile-origin">
+        {{ $t('adapters.httpApi.catalog.origin', { id: modelValue.profile_origin.id, version: modelValue.profile_origin.version }) }}
+      </div>
       <ul class="text-xs text-slate-500 mt-1">
         <li v-for="cap in capabilities" :key="cap.id">
           <code class="text-blue-400">{{ cap.id }}</code>
@@ -109,6 +121,7 @@
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue'
 import HelpButton from '@/components/ui/HelpButton.vue'
+import HttpApiProfileCatalog from '@/components/adapters/HttpApiProfileCatalog.vue'
 import { fieldInputType, fieldValue } from './httpApiFields'
 
 const props = defineProps({
@@ -162,11 +175,13 @@ function patch(changes) {
   emit('update:modelValue', { ...props.modelValue, ...changes })
 }
 
-function onProfileText(text) {
+// A profile from the catalog names its entry (catalog_source); the server checks it on save.
+// Typing or a file afterwards makes it a profile of its own again.
+function onProfileText(text, source = undefined) {
   profileText.value = text
   if (!text.trim()) {
     parseError.value = ''
-    patch({ profile: null })
+    patch({ profile: null, catalog_source: undefined })
     return
   }
   try {
@@ -175,7 +190,7 @@ function onProfileText(text) {
     // Values of fields the new profile no longer has would be refused by the server.
     const fields = parsed && typeof parsed === 'object' ? Object.keys(parsed.instance_fields ?? {}) : []
     const kept = Object.fromEntries(Object.entries(values.value).filter(([name]) => fields.includes(name)))
-    patch({ profile: parsed, values: kept })
+    patch({ profile: parsed, values: kept, catalog_source: source })
   } catch (err) {
     parseError.value = err.message
   }
@@ -183,6 +198,13 @@ function onProfileText(text) {
 
 function setValue(field, raw) {
   patch({ values: { ...values.value, [field.name]: fieldValue(field, raw) } })
+}
+
+const catalogOpen = ref(false)
+
+function onCatalogPick({ profile: picked, source }) {
+  onProfileText(stringify(picked), source)
+  catalogOpen.value = false
 }
 
 async function loadFile(event) {

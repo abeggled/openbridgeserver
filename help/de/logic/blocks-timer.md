@@ -69,6 +69,14 @@ Gibt das aktuelle Datum und die aktuelle Uhrzeit in der eingestellten Anwendungs
 dieselben Formatierungs-Tokens wie unter **Einstellungen → Allgemein** (`d`/`dd`, `EE`/`EEE`/`EEEE`,
 `M`/`MM`/`MMM`/`MMMM`, `yy`/`yyyy`, `H`/`HH`, `m`/`mm`, `s`/`ss`).
 
+**Unixzeit (s)** liefert denselben Zeitpunkt als ganze Sekunden seit dem 1. Januar 1970,
+00:00 Uhr UTC. Dieser Zahlenwert ist unabhängig von Zeitzone und Anzeigeformat.
+Für eine Ablaufprüfung mit einem Zeitstempel in Sekunden verbinde den Ausgang mit dem
+ersten Eingang eines Vergleichers und prüfe `Unixzeit (s) >= Ablaufzeit`.
+
+Alle vier Ausgänge werden bei jeder Auswertung des Bausteins aktualisiert.
+Für regelmäßige Prüfungen verwende den Baustein **Trigger**.
+
 ## Verzögerung {#logic-block-timer-delay}
 
 Verzögert ein Trigger-Signal um eine konfigurierte Anzahl Sekunden, bevor es am Ausgang erscheint.

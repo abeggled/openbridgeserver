@@ -1017,6 +1017,20 @@ def test_secret_value_fields():
 # ── cache ─────────────────────────────────────────────────────────────────
 
 
+async def test_the_column_of_the_read_time_is_added_once(tmp_path):
+    """V63 runs again on a database that has the column, like every migration may (review #1629)."""
+    from obs.db import database
+
+    db = database.Database(str(tmp_path / "obs.db"))
+    await db.connect()
+    try:
+        await database._migration_v63_http_api_cache_evaluated_at(db.conn)
+        columns = [row["name"] for row in await db.fetchall("PRAGMA table_info(http_api_response_cache)")]
+    finally:
+        await db.disconnect()
+    assert columns.count("evaluated_at") == 1
+
+
 async def test_the_cache_survives_a_restart(monkeypatch):
     from obs.db import database
 
@@ -1036,6 +1050,19 @@ async def test_the_cache_survives_a_restart(monkeypatch):
         assert await restarted.load("price:1") == CachedResponse("fp2", 13.5, b'{"a":2}')
         assert await restarted.load("price:1") == CachedResponse("fp2", 13.5, b'{"a":2}')  # from memory now
         assert await ResponseCache(instance_id).load("other") is None
+        # The time an answer was read for survives the restart as well (review #1629).
+        await ResponseCache(instance_id).store("price:2", CachedResponse("fp3", 14.5, b"{}", 15.5))
+        assert await ResponseCache(instance_id).load("price:2") == CachedResponse("fp3", 14.5, b"{}", 15.5)
+        # A later read of the stored answer, e.g. at a slot boundary, is kept as well; the same time writes nothing.
+        cache = ResponseCache(instance_id)
+        await cache.store("price:3", CachedResponse("fp4", 20.0, b"{}"))
+        await cache.mark_read("price:3", 20.0)
+        assert await ResponseCache(instance_id).load("price:3") == CachedResponse("fp4", 20.0, b"{}")
+        await cache.mark_read("price:3", 80.0)
+        await cache.mark_read("price:3", 80.0)
+        assert await ResponseCache(instance_id).load("price:3") == CachedResponse("fp4", 20.0, b"{}", 80.0)
+        await cache.mark_read("unknown", 80.0)  # no stored answer: nothing to note
+        assert await ResponseCache(instance_id).load("unknown") is None
         await db.execute("DELETE FROM adapter_instances WHERE id=?", (instance_id,))
         await db.commit()
         assert await ResponseCache(instance_id).load("price:1") is None  # deleted with its instance
@@ -1051,6 +1078,8 @@ async def test_the_cache_works_without_a_database(monkeypatch):
     assert await cache.load("k") is None
     await cache.store("k", CachedResponse("fp", 1.0, b"x"))
     assert await cache.load("k") == CachedResponse("fp", 1.0, b"x")
+    await cache.mark_read("k", 2.0)
+    assert await cache.load("k") == CachedResponse("fp", 1.0, b"x", 2.0)
     assert await ResponseCache(None).load("k") is None
 
 
@@ -1068,7 +1097,9 @@ async def test_cache_failures_are_logged_not_raised(monkeypatch, caplog):
     cache = ResponseCache("instance")
     assert await cache.load("k") is None
     await cache.store("k", CachedResponse("fp", 1.0, b"x"))
+    await cache.mark_read("k", 2.0)
     assert "could not be read" in caplog.text and "could not be cached" in caplog.text
+    assert "read time of k could not be cached" in caplog.text
 
 
 # ── errors per request, Retry-After across reloads (review #1618) ─────────

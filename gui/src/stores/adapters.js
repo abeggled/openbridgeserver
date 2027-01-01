@@ -69,7 +69,7 @@ export const useAdapterStore = defineStore('adapters', () => {
   // Versteckte Typen (hidden=true) werden nicht angezeigt
   async function fetchTypes() {
     const { data } = await adapterApi.list()
-    return data.filter(a => !a.hidden).map(a => a.adapter_type)
+    return data.filter(a => !a.hidden).map(a => a.adapter_type).sort((a, b) => a.localeCompare(b))
   }
 
   // Legacy-Kompatibilität

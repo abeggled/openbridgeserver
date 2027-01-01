@@ -10,9 +10,14 @@ NODE_TYPE = NodeTypeDef(
     type="datetime",
     label="Datum/Zeit",
     category="timer",
-    description="Gibt das aktuelle Datum und die aktuelle Zeit in der Anwendungs-Zeitzone aus.",
+    description="Gibt Datum und Uhrzeit in der Anwendungs-Zeitzone sowie die Unixzeit in Sekunden aus.",
     inputs=[],
-    outputs=[port("date", "Datum"), port("time", "Zeit"), port("custom", "Benutzerdefiniert")],
+    outputs=[
+        port("date", "Datum"),
+        port("time", "Zeit"),
+        port("custom", "Benutzerdefiniert"),
+        port("unix_s", "Unixzeit (s)", "number"),
+    ],
     config_schema={
         "custom_format": {"type": "string", "default": DEFAULT_CUSTOM_FORMAT, "label": "Benutzerdefiniertes Format"},
     },

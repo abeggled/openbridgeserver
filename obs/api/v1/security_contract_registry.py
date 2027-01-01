@@ -423,6 +423,9 @@ ROUTE_SECURITY_CONTRACTS: Final[dict[RouteSignature, RouteSecurityContract]] = {
     ),
     ("POST", "/api/v1/adapters/{adapter_type}/test"): _admin("adapter_type", "adapter.type.tested", result=True),
     ("PATCH", "/api/v1/adapters/{adapter_type}/config"): _admin("adapter_type", "adapter.type.config_updated"),
+    ("PUT", "/api/v1/adapters/http-api/catalog-settings"): _admin(
+        "http_api_catalog", "adapter.http_api.catalog_settings_updated", result=True, details=("after", "before")
+    ),
     # Central settings, support, RingBuffer and backup/config lifecycle.
     ("PUT", "/api/v1/system/settings"): _user("app_settings", "system.settings.updated", details=("after", "before", "changed_fields")),
     ("PUT", "/api/v1/system/history/settings"): _admin(
