@@ -2424,7 +2424,8 @@
       "avg": "∅",
       "date": "Date",
       "time": "Time",
-      "custom": "Custom"
+      "custom": "Custom",
+      "unix_s": "Unix time (s)"
     },
     "summary": {
       "inputs": "{n} Inputs",
@@ -3321,7 +3322,7 @@
       }
     },
     "nodeDescriptions": {
-      "datetime": "Outputs the current date and time in the configured timezone and format.",
+      "datetime": "Outputs the date and time in the configured time zone and the Unix time in seconds.",
       "const_value": "Outputs a fixed value — number, bool or text. Useful as threshold or reference.",
       "comment": "Free-form multi-line note placed directly on the canvas for documentation. Purely visual — has no effect on execution.",
       "and": "Output is true when ALL inputs are true. Inputs (2–30) and output can be individually negated.",

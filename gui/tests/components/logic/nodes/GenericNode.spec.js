@@ -563,7 +563,8 @@ describe('GenericNode — summary', () => {
     await flushPromises()
     expect(configured.find('.gn-title').text()).toBe('Datum/Zeit')
     expect(configured.find('.gn-summary').text()).toBe('yyyy/MM/dd')
-    expect(configured.findAll('.handle').map(handle => handle.attributes('data-id'))).toEqual(['date', 'time', 'custom'])
+    expect(configured.findAll('.handle').map(handle => handle.attributes('data-id'))).toEqual(['date', 'time', 'custom', 'unix_s'])
+    expect(configured.findAll('.gn-port-right').at(-1).text()).toBe('Unixzeit (s)')
 
     const defaults = await mountGN('datetime')
     await flushPromises()
