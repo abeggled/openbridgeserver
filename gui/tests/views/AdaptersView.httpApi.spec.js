@@ -137,3 +137,53 @@ describe('AdaptersView — HTTP_API profile & objects', () => {
     expect(wrapper.findAll('[data-testid="btn-http-api-sharing"]')).toHaveLength(1)
   })
 })
+
+// ─── A changed catalog entry on save (#1627, review #1629) ────────────────────
+
+describe('AdaptersView — HTTP_API catalog errors on save', () => {
+  const entry = { id: 'acme/heater', name: 'Heater', version: '1', sha256: 'a'.repeat(64), compatible: true }
+  const detail = { code: 'entryChanged', message: 'acme/heater changed in the catalog meanwhile', params: { id: entry.id } }
+  const TEXT = 'Der Eintrag acme/heater hat sich im Katalog inzwischen geändert. Öffne die Vorschau neu.'
+
+  it('shows a localized error when the catalog changes before creating', async () => {
+    const profile = { schema: 1, name: 'Heater', version: '1', capabilities: {} }
+    adapterApiMock.httpApiGlobalCatalog = vi.fn().mockResolvedValue({ data: { enabled: true, entries: [entry] } })
+    adapterApiMock.httpApiGlobalCatalogEntry = vi.fn().mockResolvedValue({ data: { entry, profile } })
+    adapterApiMock.httpApiCatalogSettings = vi.fn().mockResolvedValue({ data: { enabled: true } })
+    adapterApiMock.createInstance.mockRejectedValue({ response: { status: 502, data: { detail } } })
+
+    const formStub = STUBS.HttpApiConfigForm
+    delete STUBS.HttpApiConfigForm
+    try {
+      const { wrapper } = await mountAdapters({ types: ['HTTP_API'] })
+      const byId = id => wrapper.get(`[data-testid="${id}"]`)
+      await byId('btn-new-instance').trigger('click')
+      await byId('select-adapter-type').setValue('HTTP_API')
+      await byId('input-instance-name').setValue('Heater')
+      await byId('http-api-profile-catalog').trigger('click')
+      await flushPromises()
+      await byId('http-api-catalog-pick-acme/heater').trigger('click')
+      await flushPromises()
+      await byId('btn-save-instance').trigger('click')
+      await flushPromises()
+
+      expect(adapterApiMock.createInstance.mock.calls[0][0].config.catalog_source).toEqual({ id: entry.id, sha256: entry.sha256 })
+      const error = wrapper.findAll('div').find(node => node.classes().includes('bg-red-500/10'))
+      expect(error.text()).toBe(TEXT)
+    } finally {
+      STUBS.HttpApiConfigForm = formStub
+    }
+  })
+
+  it('shows a localized error when the catalog changes before saving an instance', async () => {
+    adapterApiMock.updateInstance.mockRejectedValue({ response: { status: 502, data: { detail } } })
+    const { wrapper } = await mountAdapters({ instances: [makeInstance()] })
+    await expandInstance(wrapper)
+    const save = wrapper.findAll('button').find(node => node.attributes('title') === wrapper.vm.$t('adapters.saveTitle'))
+    await save.trigger('click')
+    await flushPromises()
+    expect(adapterApiMock.updateInstance).toHaveBeenCalled()
+    expect(wrapper.text()).toContain(TEXT)
+    expect(wrapper.text()).not.toContain('entryChanged')
+  })
+})
