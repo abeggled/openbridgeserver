@@ -64,6 +64,14 @@ Outputs the current date and time in the configured application timezone (**Date
 **Custom** outputs). The custom format uses the same formatting tokens as **Settings → General**
 (`d`/`dd`, `EE`/`EEE`/`EEEE`, `M`/`MM`/`MMM`/`MMMM`, `yy`/`yyyy`, `H`/`HH`, `m`/`mm`, `s`/`ss`).
 
+**Unix time (s)** gives the same instant as a whole number of seconds since 1 January 1970,
+00:00 UTC. The number is independent of the time zone and display format.
+To check an expiry timestamp in seconds, connect this output to the first input of a
+comparison block and test `Unix time (s) >= expiry`.
+
+All four outputs update whenever the block is evaluated.
+Use the **Trigger** block to schedule regular checks.
+
 ## Delay {#logic-block-timer-delay}
 
 Delays a trigger signal by a configured number of seconds before it appears at the output. When
