@@ -640,3 +640,41 @@ async def test_both_edges_of_several_edge_blocks_are_probed(blocks, expected):
         [("b", 50)],
     )
     assert written == [expected]
+
+
+@pytest.mark.parametrize("compared", [True, False])
+@pytest.mark.parametrize(("divisor", "active"), [(0, True), ("text", True), (50, False)])
+def test_a_failed_calculation_does_not_end_an_alarm(compared, divisor, active):
+    """Only a calculated false is an all-clear; 100 / 50 is one."""
+    nodes = [
+        read("a"),
+        read("b"),
+        rules("in1 / in2" if compared else "in1 / in2 > 5"),
+        node("c", "compare", {"operator": ">", "operand": 5}),
+        node("aa", "alarm_ack", {"clear_mode": "auto"}),
+    ]
+    edges = [
+        edge("a", "m", "value", "in1"),
+        edge("b", "m", "value", "in2"),
+        *([edge("m", "c", "result", "in1"), edge("c", "aa", "out", "alarm")] if compared else [edge("m", "aa", "result", "alarm")]),
+    ]
+    executor = make_executor(nodes, edges)
+    assert executor.execute({"a": {"value": 100}, "b": {"value": 1}})["aa"]["active"] is True
+    assert executor.execute({"a": {"value": 100}, "b": {"value": divisor}})["aa"]["active"] is active
+
+
+@pytest.mark.parametrize(("source", "waits"), [("m", True), ("mem", False), ("or", True), ("gone", False), (None, False)])
+def test_an_alarm_waits_only_for_rules_of_this_run(source, waits):
+    nodes = [node("aa", "alarm_ack"), node("mem", "memory"), node("or", "or"), rules("in1")]
+    edges = [edge("m", "mem", "result"), edge("m", "or", "result", "in1"), edge("m", "or", "result", "in2"), edge("or", "m", "out", "in2")]
+    if source:
+        edges.append(edge(source, "aa", "out", "alarm"))
+    executor = make_executor(nodes, edges)
+    assert executor._alarm_waits_for_rules("aa", {"m": {"__error__": "x"}}) is waits
+    assert executor._alarm_waits_for_rules("aa", {"m": {"result": 0}}) is False
+
+
+def test_a_true_beside_a_failed_calculation_still_raises_an_alarm():
+    nodes = [read("a"), read("b"), rules("in1 / 0"), node("or", "or"), node("aa", "alarm_ack", {"clear_mode": "auto"})]
+    edges = [edge("a", "m", "value", "in1"), edge("m", "or", "result", "in1"), edge("b", "or", "value", "in2"), edge("or", "aa", "out", "alarm")]
+    assert make_executor(nodes, edges).execute({"a": {"value": 1}, "b": {"value": True}})["aa"]["active"] is True

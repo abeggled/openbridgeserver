@@ -457,6 +457,25 @@ class GraphExecutor:
             outputs.get(source, {}).get("value") is not None for source in sources if node_types.get(source) == "datapoint_read"
         )
 
+    def _alarm_waits_for_rules(self, node_id: str, outputs: dict[str, dict[str, Any]]) -> bool:
+        """Whether a math_rules block upstream of an alarm_ack's ``alarm`` input has no result in this run.
+
+        A block in between, e.g. a comparison, then turns the missing result
+        into a ``false`` that is no all-clear.
+        """
+        nodes = {node.id: node for node in self.flow.nodes}
+        edge_map = self._build_edge_map()
+        pending, seen = [edge_map.get(node_id, {}).get("alarm", (None,))[0]], set()
+        while pending:
+            source = pending.pop()
+            if source in seen or source not in nodes or nodes[source].type in TICK_BOUNDARY_NODE_TYPES:
+                continue
+            seen.add(source)
+            if nodes[source].type == "math_rules" and "result" not in outputs.get(source, {}):
+                return True
+            pending.extend(origin for origin, _handle in edge_map.get(source, {}).values())
+        return False
+
     def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None, input_handle: str = "alarm") -> tuple[bool, bool]:
         """How impulses feed an alarm_ack's ``alarm`` (or *input_handle*) input (#1588): ``(only, fired)``.
 
@@ -3310,6 +3329,8 @@ class GraphExecutor:
                 arrived = self.event_input_handles.get(node.id, set()) if self.event_input_handles is not None else None
                 pulse_only, pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs)
                 ack_pulse_fired = self._alarm_pulse_input(node.id, self._run_outputs, "ack")[1]
+                if inputs.get("alarm") is not None and not self._to_bool(inputs["alarm"]) and self._alarm_waits_for_rules(node.id, self._run_outputs):
+                    inputs = {**inputs, "alarm": None}  # nothing arrived: a running alarm stays
                 return alarm_ack.evaluate(
                     d,
                     inputs,
