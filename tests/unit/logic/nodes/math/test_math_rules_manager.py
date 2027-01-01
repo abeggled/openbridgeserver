@@ -150,7 +150,7 @@ async def test_idle_pulses_are_judged_together(kind, handle, expression, expecte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("count", "expected"), [(6, 50), (7, None)])
+@pytest.mark.parametrize(("count", "expected"), [(8, 50), (9, None)])
 async def test_too_many_pulses_to_probe_count_as_decisive(count, expected):
     expression = f"max(in20, {', '.join(f'in{i}' for i in range(1, count + 1))})"
     assert await run_with_idle_pulses("edge_detect", "rising", count, expression) == [expected]
@@ -292,7 +292,7 @@ async def test_an_idle_countdown_ends_or_is_aborted_but_never_both(expression, e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("count", "expected"), [(6, [50, 51]), (7, [None, None])])
+@pytest.mark.parametrize(("count", "expected"), [(8, [50, 51]), (9, [None, None])])
 async def test_many_triggers_of_one_block_are_off_between_firings_and_bounded(count, expected):
     consumers = [{"id": f"t{i}", "mode": "trigger"} for i in range(1, count + 1)]
     used = ", ".join(f"in{i}" for i in range(1, count + 1))
@@ -616,3 +616,27 @@ def test_an_entry_that_is_no_rule_fails_the_block_instead_of_being_skipped(entry
     result = make_executor([node("a", "const_value", {"value": "4"}), block], [edge("a", "m", "value", "in1")]).execute()["m"]
     assert "result" not in result
     assert result["__error__"].startswith("Rule 2: ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("blocks", "expected"), [(5, 50), (6, None)])
+async def test_both_edges_of_several_edge_blocks_are_probed(blocks, expected):
+    """Three states per block: 3**5 = 243 combinations are probed, 3**6 are not."""
+    numbers = range(1, blocks + 1)
+    written = await run_events(
+        [
+            read("a"),
+            read("b"),
+            *(node(f"p{i}", "edge_detect") for i in numbers),
+            rules(f"max(in20, {', '.join(f'in{i}' for i in range(1, 2 * blocks + 1))})", input_count=20),
+        ],
+        [
+            *(edge("a", f"p{i}", "value") for i in numbers),
+            *(edge(f"p{i}", "m", "rising", f"in{2 * i - 1}") for i in numbers),
+            *(edge(f"p{i}", "m", "falling", f"in{2 * i}") for i in numbers),
+            edge("b", "m", "value", "in20"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [expected]

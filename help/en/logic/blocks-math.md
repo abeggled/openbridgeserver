@@ -53,6 +53,11 @@ result, and a directly connected **Write Object** does not write. This applies w
 - a rule cannot be calculated, e.g. because of a division by zero;
 - a result or intermediate result is not a finite number.
 
+**Triggers on the inputs:** while a trigger is idle, a **Write Object** only writes results this
+trigger could not change, e.g. for `max(in1, in2)` with a trigger on `in1` and the value 50 on
+`in2`. OBS checks this for up to eight independent triggers, or five **Edge detection** blocks with
+both edges connected. With more triggers it only writes when one of them fires.
+
 **Take care with a further block behind it:** blocks such as **Limiter**, **Scale** or **NOT** carry
 on with 0 or false when they have no input value, as behind any other block without a result. A
 **Write Object** behind them then writes that value. Limit or convert in a last rule instead, e.g.

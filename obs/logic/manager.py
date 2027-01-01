@@ -342,9 +342,6 @@ _HELD_ON_UNRESOLVED_SOURCE = frozenset({"change_filter", "edge_detect"})
 # its other outputs are levels. A countdown likewise pulses on
 # ``_COUNTDOWN_PULSE_HANDLES`` only.
 _PULSE_ORIGIN_NODE_TYPES = frozenset({"change_filter", "countdown", "edge_detect", "hems_surplus", "timer_delay"})
-# Combinations of pulse states probed for one math_rules block (six yes/no pulses);
-# with more, the result counts as dependent on them, which bounds the cost of a run.
-_MATH_RULES_MAX_PROBES = 64
 _COUNTDOWN_PULSE_HANDLES = frozenset({"finished", "aborted"})
 _COUNTDOWN_LEVEL_HANDLES = ("hours", "minutes", "seconds", "text", "remaining_s", "percent", "running")
 
@@ -7300,7 +7297,7 @@ class LogicManager:
                 elif source.type == "countdown":
                     states = [{"finished": False, "aborted": False}, {"finished": True, "aborted": False}, {"finished": False, "aborted": True}]
                 else:
-                    if 2 ** len(handles) > _MATH_RULES_MAX_PROBES:
+                    if 2 ** len(handles) > _MAX_PROBED_COMBINATIONS:
                         raise ValueError("too many pulses")
                     states = [dict(zip(sorted(handles), values, strict=True)) for values in itertools.product((False, True), repeat=len(handles))]
                 used = [{handle: state.get(handle) for handle in sorted(handles)} for state in states]
@@ -7333,8 +7330,8 @@ class LogicManager:
                         elif edge.source in relay_origins:
                             return False  # what a block with state makes of a pulse is unknown
                 states = {source_id: _pulse_states(source_id, handles) for source_id, handles in origins.items()}
-                if math.prod(map(len, states.values())) > _MATH_RULES_MAX_PROBES:
-                    return False
+                if math.prod(map(len, states.values())) > _MAX_PROBED_COMBINATIONS:
+                    return False  # bounds the cost of a run; the help names the limit
                 key = ("math_rules", target_node.id)  # every pulse edge of the block asks the same question
                 if key in probe_cache:
                     return probe_cache[key]

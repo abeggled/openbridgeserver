@@ -56,6 +56,12 @@ und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, we
 - eine Regel nicht berechnet werden kann, z. B. bei einer Division durch null;
 - ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
 
+**Trigger an den Eingängen:** Solange ein Trigger ruht, schreibt **Objekt schreiben** nur
+Ergebnisse, an denen dieser Trigger nichts ändern könnte, z. B. bei `max(in1, in2)` mit einem
+Trigger an `in1` und dem Wert 50 an `in2`. Das prüft OBS für bis zu acht voneinander unabhängige
+Trigger oder fünf **Flankenerkennungen**, bei denen beide Flanken verbunden sind. Bei mehr Triggern
+schreibt es erst, wenn einer davon auslöst.
+
 **Achtung bei einem weiteren Baustein dahinter:** Bausteine wie **Begrenzer**, **Skalieren** oder
 **NOT** rechnen ohne Eingangswert mit 0 bzw. falsch weiter, wie nach jedem anderen Baustein ohne
 Ergebnis. Ein **Objekt schreiben** dahinter schreibt dann diesen Wert. Begrenzen und Umrechnen
