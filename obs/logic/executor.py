@@ -22,6 +22,7 @@ from datetime import datetime as _datetime
 from datetime import time as _time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import cache, lru_cache
+from itertools import chain, combinations
 from types import CodeType
 from typing import Any
 from zoneinfo import ZoneInfo as _ZoneInfo
@@ -129,6 +130,7 @@ _ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision",
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
+_MAX_ALARM_SELECTOR_COMBINATION_INPUTS = 8
 _AlarmPulse = tuple[str, str]
 
 
@@ -642,6 +644,37 @@ class GraphExecutor:
             except ExecutionError:
                 return None
 
+        def selected_branch_passes_on(test: ast.expr, active: ast.expr, selected: bool) -> bool:
+            fixed = kept | pulse_sources(referenced_inputs(test) & changed_inputs)
+            shared = (fixed - kept) & pulse_sources(referenced_inputs(active) & now.keys())
+            required = fixed - shared
+            # Try smaller sets of fixed pulses first. Redundant selectors can
+            # have several minimal sets, each exposing different branch pulses.
+            if len(shared) <= _MAX_ALARM_SELECTOR_COMBINATION_INPUTS:
+                trials = (required | set(group) for size in range(len(shared) + 1) for group in combinations(shared, size))
+            else:
+                # Bound work on broad fan-in while still giving each pulse the
+                # same chance to act as a selector or as a branch pulse.
+                trials = chain(
+                    (required,),
+                    (required | {origin} for origin in shared),
+                    (fixed - {origin} for origin in shared),
+                    (fixed,),
+                )
+
+            branch_rules = [*expressions[:index], ast.unparse(active)]
+            sufficient: list[frozenset[_AlarmPulse]] = []
+            for trial in trials:
+                # Leave jointly independent pulses at rest together. Pinning
+                # extra pulses can hide a cancellation within the branch.
+                if trial == kept or any(prior <= trial for prior in sufficient):
+                    continue
+                if selection_with(test, trial) is selected:
+                    sufficient.append(trial)
+                    if self._rules_pass_on(branch_rules, now, replay, pulse_sources, trial):
+                        return True
+            return False
+
         def part_passes_on(part: ast.expr) -> bool:
             if not any(isinstance(name, ast.Name) and name.id in carried | changed for name in ast.walk(part)):
                 return False
@@ -665,15 +698,7 @@ class GraphExecutor:
                         # Selection made no difference. Hold its impulses
                         # fixed while checking the active branch for a pulse
                         # of its own, including through previous rules' x.
-                        fixed = kept | pulse_sources(referenced_inputs(part.test) & changed_inputs)
-                        # A referenced pulse may leave the selector unchanged.
-                        # Let it be replayed if the active branch can use it.
-                        shared = (fixed - kept) & pulse_sources(referenced_inputs(active) & now.keys())
-                        for origin in sorted(shared):
-                            trial = fixed - {origin}
-                            if selection_with(part.test, trial) is selected:
-                                fixed = trial
-                        return fixed != kept and self._rules_pass_on([*expressions[:index], ast.unparse(active)], now, replay, pulse_sources, fixed)
+                        return selected_branch_passes_on(part.test, active, selected)
                     parts.append(part.test)
             return any(part_passes_on(child) for child in parts if isinstance(child, ast.expr))
 

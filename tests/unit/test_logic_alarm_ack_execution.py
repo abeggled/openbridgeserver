@@ -1100,6 +1100,56 @@ async def test_only_an_independent_pulse_reopens_an_alarm_when_the_branch_switch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("selector", "alarm"), [("a-selector", "z-alarm"), ("z-selector", "a-alarm")])
+@pytest.mark.parametrize(
+    ("both_fire", "extra_count", "branch_uses_alarm", "reopened"),
+    [(False, 0, True, False), (True, 0, True, True), (True, 1, True, True), (True, 7, True, True), (True, 7, False, False)],
+)
+async def test_redundant_selector_preserves_an_independent_alarm_pulse_regardless_of_ids(
+    selector, alarm, both_fire, extra_count, branch_uses_alarm, reopened
+):
+    extras = [f"extra-{i}" for i in range(extra_count)]
+    extra_inputs = [f"in{i}" for i in range(4, 4 + extra_count)]
+    condition = " or ".join(["in2", "in3", *extra_inputs])
+    if extra_count == 1:
+        # The two branch pulses can rest together while the selector
+        # keeps the branch open. Removing just one would close it.
+        condition = "in2 and (in3 == in4)"
+    neutral = " + ".join(["in2", *extra_inputs])
+    active = f"round(in1 + 0 * ({neutral})) or in3" if branch_uses_alarm else f"round(in1 + 0 * ({neutral} + in3))"
+    expression = f"({active}) if ({condition}) else round(in1)"
+    flow = _flow(
+        [
+            *(node(trigger, "timer_cron") for trigger in (selector, alarm, *extras)),
+            node("m", "math_rules", {"input_count": 3 + extra_count, "rules": [{"expression": expression}]}),
+        ],
+        [
+            edge("ra", "m", "value", "in1"),
+            edge(selector, "m", "trigger", "in2"),
+            edge(alarm, "m", "trigger", "in3"),
+            *(edge(trigger, "m", "trigger", port) for trigger, port in zip(extras, extra_inputs, strict=True)),
+            edge("m", "aa", "result", "alarm"),
+        ],
+    )
+    flow.edges.pop(0)
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    before = await sheet.event(ALARM_DP, True)
+    ack = await sheet.event(ACK_DP, True)
+    assert ack["aa"]["unacked"] is False and len(sheet.sent) == 1
+
+    firing = [selector, alarm, *extras] if both_fire else [selector]
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        out, _ = await sheet.manager.execute_graph_debug(GRAPH, fire_triggers=firing)
+
+    assert out["m"]["result"] == before["m"]["result"] == 1
+    assert out["aa"]["unacked"] is reopened
+    assert len(sheet.sent) == (2 if reopened else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("clear_mode", ["auto", "latching"])
 async def test_the_next_trigger_pulse_after_an_acknowledgement_reports_again(clear_mode):
     sheet = Sheet({ACK_DP: False}, _cron_flow(clear_mode=clear_mode, end_message="Ende"))
