@@ -664,9 +664,13 @@ class HttpApiAdapter(AdapterBase):
             group.body = body
             group.body_date = due if group.capability.request_uses_date() else None
             # Stored for the date its values were read for. A request with ${date.*} renders from it as it
-            # was sent; one without renders the same at any time. So the test data export reads the answer
-            # as the poll did (review #1629).
-            await self._cache.store(group.key, CachedResponse(fingerprint, evaluated_for if group.body_date is None else group.body_date, body))
+            # was sent; one without renders the same at any time. The time of the slot just delivered goes
+            # beside it when it differs. So the test data export reads the answer as the poll did (review #1629).
+            if group.body_date is None or group.body_date == evaluated_for:
+                stored = CachedResponse(fingerprint, evaluated_for, body)
+            else:
+                stored = CachedResponse(fingerprint, group.body_date, body, evaluated_for)
+            await self._cache.store(group.key, stored)
             await self._deliver(group, evaluated_for)
             next_fetch = _now() + interval
 

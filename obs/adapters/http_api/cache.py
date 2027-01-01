@@ -19,8 +19,17 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class CachedResponse:
     fingerprint: str
+    #: The time the request was made for: its ``${date.*}`` renders from it.
     fetched_at: float
     body: bytes
+    #: The time the poll read the answer for, when it differs: a dated request sent before midnight and
+    #: answered after it gives the slot after midnight (review #1629). None: the same as ``fetched_at``.
+    evaluated_at: float | None = None
+
+    @classmethod
+    def from_row(cls, row: Any) -> CachedResponse:
+        evaluated_at = row["evaluated_at"]
+        return cls(row["fingerprint"], float(row["fetched_at"]), bytes(row["body"]), None if evaluated_at is None else float(evaluated_at))
 
 
 class ResponseCache:
@@ -48,7 +57,7 @@ class ResponseCache:
             return None
         try:
             row = await db.fetchone(
-                "SELECT fingerprint, fetched_at, body FROM http_api_response_cache WHERE instance_id=? AND cache_key=?",
+                "SELECT fingerprint, fetched_at, body, evaluated_at FROM http_api_response_cache WHERE instance_id=? AND cache_key=?",
                 (self._instance_id, key),
             )
         except Exception:
@@ -56,7 +65,7 @@ class ResponseCache:
             return None
         if row is None:
             return None
-        cached = CachedResponse(row["fingerprint"], float(row["fetched_at"]), bytes(row["body"]))
+        cached = CachedResponse.from_row(row)
         self._memory[key] = cached
         return cached
 
@@ -68,13 +77,14 @@ class ResponseCache:
         try:
             async with db.transaction():
                 await db.execute(
-                    """INSERT INTO http_api_response_cache (instance_id, cache_key, fingerprint, fetched_at, body)
-                       VALUES (?, ?, ?, ?, ?)
+                    """INSERT INTO http_api_response_cache (instance_id, cache_key, fingerprint, fetched_at, body, evaluated_at)
+                       VALUES (?, ?, ?, ?, ?, ?)
                        ON CONFLICT (instance_id, cache_key) DO UPDATE SET
                            fingerprint = excluded.fingerprint,
                            fetched_at = excluded.fetched_at,
-                           body = excluded.body""",
-                    (self._instance_id, key, cached.fingerprint, cached.fetched_at, cached.body),
+                           body = excluded.body,
+                           evaluated_at = excluded.evaluated_at""",
+                    (self._instance_id, key, cached.fingerprint, cached.fetched_at, cached.body, cached.evaluated_at),
                 )
         except Exception:
             # The answer was delivered already; only the next restart pays for this.

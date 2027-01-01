@@ -18,6 +18,10 @@ the base URL still sits in the result.
 
     {"schema": 1, "timezone": "Europe/Zurich",
      "answers": [{"capability": "power", "params": {}, "fetched_at": "2026-12-26T14:40:00+01:00", "body": {...}}]}
+
+``fetched_at`` is the time the request was made for, its ``${date.*}`` included. An answer the poll read
+for another time carries it as ``evaluated_at``: a request for the 25th, sent a moment before midnight
+and answered after it, gives the slot after midnight (review #1629).
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from obs.core.json_path import extract_json_path
 
 FIXTURES_SCHEMA_VERSION = 1
 MAX_FIXTURES_BYTES = 2_000_000
+MAX_FIXTURES_ANSWERS = 256
 _BRACKET_INDEX = re.compile(r"\[(\d+)\]")
 _STRICT = ConfigDict(extra="forbid")
 
@@ -53,6 +58,8 @@ class Answer(BaseModel):
     params: dict[str, Scalar | None] = Field(default_factory=dict)
     fetched_at: AwareDatetime
     body: Any
+    #: The time the poll read the answer for, when it is not ``fetched_at``.
+    evaluated_at: AwareDatetime | None = None
 
 
 class Fixtures(BaseModel):
@@ -63,7 +70,7 @@ class Fixtures(BaseModel):
     #: Non-secret instance values the value paths use (e.g. ``${instance.meter}``), so the check reads
     #: the answers the way the exporting instance did (review #1629). Absent: the profile defaults.
     instance: dict[str, Scalar] = Field(default_factory=dict, max_length=64)
-    answers: list[Answer] = Field(max_length=256)
+    answers: list[Answer] = Field(max_length=MAX_FIXTURES_ANSWERS)
 
     @field_validator("timezone")
     @classmethod
@@ -235,14 +242,22 @@ def export_fixtures(
         path_fields.update(
             ref.partition(".")[2] for text in group.capability.value_paths() if text for ref in placeholders(text) if ref.startswith("instance.")
         )
-        answers.append(
-            {
-                "capability": group.capability_id,
-                "params": group.params,
-                # With its fraction: a slot can begin within a second, and the check reads the answer for this time.
-                "fetched_at": datetime.fromtimestamp(entry.fetched_at, tz).isoformat(),
-                "body": body,
-            }
+        answer: dict[str, Any] = {
+            "capability": group.capability_id,
+            "params": group.params,
+            # With its fraction: a slot can begin within a second, and the check reads the answer for this time.
+            "fetched_at": datetime.fromtimestamp(entry.fetched_at, tz).isoformat(),
+            "body": body,
+        }
+        if entry.evaluated_at is not None:
+            answer["evaluated_at"] = datetime.fromtimestamp(entry.evaluated_at, tz).isoformat()
+        answers.append(answer)
+    # The check takes no more: refused here, before the download (review #1629).
+    if len(answers) > MAX_FIXTURES_ANSWERS:
+        raise ExportError(
+            "fixturesTooManyAnswers",
+            f"The test data has {len(answers)} answers, more than {MAX_FIXTURES_ANSWERS}",
+            {"count": len(answers), "limit": MAX_FIXTURES_ANSWERS},
         )
     answers.sort(key=lambda answer: (answer["capability"], json.dumps(answer["params"], sort_keys=True)))
     fixtures: dict[str, Any] = {"schema": FIXTURES_SCHEMA_VERSION, "timezone": str(getattr(tz, "key", tz))}
@@ -309,8 +324,10 @@ def check_fixtures(profile: HttpApiProfile, raw: Any) -> tuple[list[str], list[s
             continue
         try:
             params = check_values(profile.binding_fields, dict(answer.params), "params")
-            now = answer.fetched_at.timestamp()
-            value = evaluate_answer(capability, _body_bytes(capability, answer.body), Context(defaults, params, today=local_date(now, tz)), tz, now)
+            fetched_at = answer.fetched_at.timestamp()
+            now = fetched_at if answer.evaluated_at is None else answer.evaluated_at.timestamp()
+            context = Context(defaults, params, today=local_date(fetched_at, tz))
+            value = evaluate_answer(capability, _body_bytes(capability, answer.body), context, tz, now)
         except FetchError as exc:
             problems.append(f"{where}: {exc.detail}")
             continue

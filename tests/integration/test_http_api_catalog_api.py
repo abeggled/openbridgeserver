@@ -517,28 +517,24 @@ async def test_the_export_keeps_the_answer_of_a_poll_due_at_midnight(client, aut
     assert resp.json()["missing"] == []
 
 
-async def test_the_export_reads_an_answer_for_the_time_the_poll_read_it(client, auth_headers, monkeypatch, tmp_path):
-    """Review #1629: sent at 23:59:59 without a date, read at 00:00:01 for the new day, exported for the old one."""
+async def _poll_once(monkeypatch, instance_id, start, upstream):
+    """One poll of the instance's binding on ``power`` from *start* on; the values it published."""
     import asyncio
     from datetime import datetime
     from unittest.mock import AsyncMock
     from zoneinfo import ZoneInfo
 
     from obs.adapters.http_api import adapter as runtime
-    from obs.adapters.http_api import check
     from obs.core.event_bus import DataValueEvent
     from tests.adapters.conftest import make_binding
 
-    profile = copy.deepcopy(PROFILE)
-    profile["capabilities"]["power"]["value"] = "days.${date.today}"
-    instance_id = await _instance(client, auth_headers, profile)
-    clock = [datetime.fromisoformat("2026-12-25T23:59:59+01:00").timestamp()]
+    clock = [datetime.fromisoformat(start).timestamp()]
     values = []
     ready = asyncio.Event()
 
-    def upstream(_request):
-        clock[0] += 2
-        return httpx.Response(200, json={"days": {"2026-12-26": 26}})
+    def answer(request):
+        clock[0] += 2  # the answer arrives two seconds after the request went out
+        return upstream(request)
 
     async def publish(event):
         if isinstance(event, DataValueEvent):
@@ -550,7 +546,7 @@ async def test_the_export_reads_an_answer_for_the_time_the_poll_read_it(client, 
 
     bus = AsyncMock()
     bus.publish.side_effect = publish
-    transport = httpx.MockTransport(upstream)
+    transport = httpx.MockTransport(answer)
     monkeypatch.setattr(runtime, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
     monkeypatch.setattr(runtime, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
     monkeypatch.setattr(runtime, "_now", lambda: clock[0])
@@ -563,16 +559,99 @@ async def test_the_export_reads_an_answer_for_the_time_the_poll_read_it(client, 
         await asyncio.wait_for(ready.wait(), 3)
     finally:
         await adapter.disconnect()
+    return values
+
+
+def _check_file(tmp_path, profile, text):
+    """The exit code of the check command on *profile* with the downloaded test data *text*."""
+    from obs.adapters.http_api import check
+
+    profile_file, fixtures_file = tmp_path / "profile.json", tmp_path / "fixtures.json"
+    profile_file.write_text(json.dumps(profile))
+    fixtures_file.write_text(text)
+    return check.main([str(profile_file), "--fixtures", str(fixtures_file)])
+
+
+async def test_the_export_reads_an_answer_for_the_time_the_poll_read_it(client, auth_headers, monkeypatch, tmp_path):
+    """Review #1629: sent at 23:59:59 without a date, read at 00:00:01 for the new day, exported for the old one."""
+    profile = copy.deepcopy(PROFILE)
+    profile["capabilities"]["power"]["value"] = "days.${date.today}"
+    instance_id = await _instance(client, auth_headers, profile)
+    values = await _poll_once(
+        monkeypatch, instance_id, "2026-12-25T23:59:59+01:00", lambda _r: httpx.Response(200, json={"days": {"2026-12-26": 26}})
+    )
     assert values == [(26.0, "good")]
 
     resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
     assert resp.status_code == 200, resp.text
-    fixtures = resp.json()["fixtures"]
-    assert [answer["body"] for answer in fixtures["answers"]] == [{"days": {"2026-12-26": 26}}]
-    profile_file, fixtures_file = tmp_path / "profile.json", tmp_path / "fixtures.json"
-    profile_file.write_text(json.dumps(profile))
-    fixtures_file.write_text(resp.json()["text"])
-    assert check.main([str(profile_file), "--fixtures", str(fixtures_file)]) == 0
+    (answer,) = resp.json()["fixtures"]["answers"]
+    assert answer["body"] == {"days": {"2026-12-26": 26}}
+    assert "evaluated_at" not in answer  # without a date in the request both times are one
+    assert _check_file(tmp_path, profile, resp.json()["text"]) == 0
+
+
+async def test_the_export_keeps_request_date_and_slot_time_of_a_dated_answer(client, auth_headers, monkeypatch, tmp_path):
+    """Review #1629: a request for the 25th, sent at 23:59:59 and answered at 00:00:01, gives the slot after midnight."""
+    from datetime import datetime
+
+    profile = copy.deepcopy(PROFILE)
+    power = profile["capabilities"]["power"]
+    del power["value"]
+    power["request"]["query"] = {"date": "${date.today}"}
+    power["current_slot"] = {"series": "days.${date.today}", "value": "v", "slot": {"start": "s", "end": "e"}}
+    instance_id = await _instance(client, auth_headers, profile)
+    midnight = datetime.fromisoformat("2026-12-26T00:00:00+01:00").timestamp()
+    dates = []
+
+    def upstream(request):
+        dates.append(request.url.params["date"])
+        return httpx.Response(200, json={"days": {"2026-12-25": [{"s": midnight, "e": midnight + 3600, "v": 26}]}})
+
+    values = await _poll_once(monkeypatch, instance_id, "2026-12-25T23:59:59+01:00", upstream)
+    assert (dates, values) == (["2026-12-25"], [(26.0, "good")])
+
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    (answer,) = resp.json()["fixtures"]["answers"]
+    assert (answer["fetched_at"], answer["evaluated_at"]) == ("2026-12-25T23:59:59+01:00", "2026-12-26T00:00:01+01:00")
+    assert _check_file(tmp_path, profile, resp.json()["text"]) == 0
+
+
+async def test_the_export_refuses_more_answers_than_the_check_takes(client, auth_headers):
+    """Review #1629: 257 polled parameter sets gave a file the check refused as a whole."""
+    from obs.adapters.http_api.adapter import HttpApiAdapterConfig, PollGroup
+    from obs.adapters.http_api.fixtures import MAX_FIXTURES_ANSWERS
+    from obs.adapters.http_api.render import Context, render_request
+    from tests.integration.test_http_api_adapter_api import _create_dp
+
+    profile = copy.deepcopy(PROFILE)
+    profile["binding_fields"] = {"channel": {"type": "integer", "default": 0}}
+    profile["capabilities"]["power"]["request"]["query"] = {"channel": "${binding.channel}"}
+    instance_id = await _instance(client, auth_headers, profile)
+    dp = await _create_dp(client, auth_headers)
+    server_config = HttpApiAdapterConfig(**await _config(instance_id))
+    parsed = server_config.parsed_profile
+    capability = parsed.capabilities["power"]
+    rows = []
+    for channel in range(MAX_FIXTURES_ANSWERS + 1):
+        params = {"channel": channel}
+        binding = await client.post(
+            f"/api/v1/datapoints/{dp['id']}/bindings",
+            headers=auth_headers,
+            json={"adapter_instance_id": instance_id, "direction": "SOURCE", "config": {"capability": "power", "params": params}},
+        )
+        assert binding.status_code == 201, binding.text
+        request = render_request(server_config.base_url, parsed, capability, Context(server_config.resolved_values, params))
+        rows.append((instance_id, PollGroup("power", capability, params).key, request.fingerprint(), time.time(), b'{"power": 42}'))
+    db = get_db()
+    async with db.transaction():
+        await db.executemany(
+            "INSERT INTO http_api_response_cache (instance_id, cache_key, fingerprint, fetched_at, body) VALUES (?, ?, ?, ?, ?)", rows
+        )
+    resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "fixturesTooManyAnswers"
+    assert resp.json()["detail"]["params"] == {"count": MAX_FIXTURES_ANSWERS + 1, "limit": MAX_FIXTURES_ANSWERS}
 
 
 async def test_the_test_data_file_keeps_an_integer_beyond_2_53_exact(client, auth_headers):

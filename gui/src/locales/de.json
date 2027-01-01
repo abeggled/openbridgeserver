@@ -1712,6 +1712,7 @@
           "secretInFixtures": "Export abgebrochen: ein Geheimnis der Instanz steht in den Testdaten ({where}).",
           "baseUrlInFixtures": "Export abgebrochen: die Basis-URL der Instanz steht in den Testdaten ({where}).",
           "fixturesTooLarge": "Export abgebrochen: die Testdaten sind mit {size} Bytes größer als die erlaubten {limit} Bytes. Entferne Verknüpfungen auf Fähigkeiten mit großen Antworten oder kürze die Antworten im Profil.",
+          "fixturesTooManyAnswers": "Export abgebrochen: die Testdaten haben {count} Antworten, mehr als die erlaubten {limit}. Entferne Verknüpfungen, die dieselbe Fähigkeit mit verschiedenen Parametern abfragen.",
           "catalogDisabled": "Der Katalog ist abgeschaltet.",
           "targetBlocked": "Der Katalog-Server ist nicht erlaubt ({host}).",
           "httpError": "Der Katalog-Server antwortet mit HTTP {status}.",

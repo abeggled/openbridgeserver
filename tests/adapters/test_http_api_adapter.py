@@ -1017,6 +1017,20 @@ def test_secret_value_fields():
 # ── cache ─────────────────────────────────────────────────────────────────
 
 
+async def test_the_column_of_the_read_time_is_added_once(tmp_path):
+    """V63 runs again on a database that has the column, like every migration may (review #1629)."""
+    from obs.db import database
+
+    db = database.Database(str(tmp_path / "obs.db"))
+    await db.connect()
+    try:
+        await database._migration_v63_http_api_cache_evaluated_at(db.conn)
+        columns = [row["name"] for row in await db.fetchall("PRAGMA table_info(http_api_response_cache)")]
+    finally:
+        await db.disconnect()
+    assert columns.count("evaluated_at") == 1
+
+
 async def test_the_cache_survives_a_restart(monkeypatch):
     from obs.db import database
 
@@ -1036,6 +1050,9 @@ async def test_the_cache_survives_a_restart(monkeypatch):
         assert await restarted.load("price:1") == CachedResponse("fp2", 13.5, b'{"a":2}')
         assert await restarted.load("price:1") == CachedResponse("fp2", 13.5, b'{"a":2}')  # from memory now
         assert await ResponseCache(instance_id).load("other") is None
+        # The time an answer was read for survives the restart as well (review #1629).
+        await ResponseCache(instance_id).store("price:2", CachedResponse("fp3", 14.5, b"{}", 15.5))
+        assert await ResponseCache(instance_id).load("price:2") == CachedResponse("fp3", 14.5, b"{}", 15.5)
         await db.execute("DELETE FROM adapter_instances WHERE id=?", (instance_id,))
         await db.commit()
         assert await ResponseCache(instance_id).load("price:1") is None  # deleted with its instance

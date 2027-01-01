@@ -728,8 +728,14 @@ longer build, e.g. because the optional field in it is empty.
 
 If a value path uses an instance field such as `${instance.meter}`, its value goes into the test
 data under `instance`, so the check reads the answers the way your instance does. Secret fields
-never go in. The file may have at most 2,000,000 bytes; if it gets larger, the export stops and
-names the size.
+never go in. The file may have at most 2,000,000 bytes and at most 256 answers, one per
+capability and set of parameters; if it gets larger, the export stops and names the size or the
+number of answers.
+
+Each answer carries under `fetched_at` the time its request was made for. If OBS read it for
+another time, that time is under `evaluated_at`: a request for the 25th, sent a moment before
+midnight and answered after it, gives the slot after midnight. The check reads the answer for the
+same two times.
 
 ### Layout of the repository
 

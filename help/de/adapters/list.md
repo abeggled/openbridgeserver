@@ -769,8 +769,14 @@ optionale Feld darin leer ist.
 
 Nutzt ein Wertpfad ein Instanzfeld wie `${instance.meter}`, steht dessen Wert unter `instance` in
 den Testdaten, damit die Prüfung die Antworten genauso liest wie deine Instanz. Geheime Felder
-kommen nie hinein. Die Datei darf höchstens 2 000 000 Bytes groß sein; wird sie größer, bricht
-der Export mit der Größe ab.
+kommen nie hinein. Die Datei darf höchstens 2 000 000 Bytes groß sein und höchstens 256
+Antworten enthalten, eine je Fähigkeit und Parametersatz; wird sie größer, bricht der Export
+mit der Größe oder der Zahl der Antworten ab.
+
+Jede Antwort trägt unter `fetched_at` den Zeitpunkt, für den ihre Anfrage gestellt wurde. Hat
+OBS sie für einen anderen Zeitpunkt gelesen, steht dieser unter `evaluated_at`: Eine Anfrage
+für den 25., kurz vor Mitternacht gestellt und danach beantwortet, liefert den Slot nach
+Mitternacht. Die Prüfung liest die Antwort für dieselben beiden Zeitpunkte.
 
 ### Aufbau des Repositorys
 

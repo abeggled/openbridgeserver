@@ -2210,13 +2210,13 @@ async def http_api_export_fixtures(
     row = await _http_api_instance(db, str(instance_id))
     bindings = await db.fetchall("SELECT direction, config FROM adapter_bindings WHERE adapter_instance_id=?", (str(instance_id),))
     cached = await db.fetchall(
-        "SELECT cache_key, fingerprint, fetched_at, body FROM http_api_response_cache WHERE instance_id=?", (str(instance_id),)
+        "SELECT cache_key, fingerprint, fetched_at, body, evaluated_at FROM http_api_response_cache WHERE instance_id=?", (str(instance_id),)
     )
     try:
         return http_api_fixtures.export_fixtures(
             _json_config(row["config"]),
             [(binding["direction"], _json_config(binding["config"])) for binding in bindings],
-            {entry["cache_key"]: CachedResponse(entry["fingerprint"], float(entry["fetched_at"]), bytes(entry["body"])) for entry in cached},
+            {entry["cache_key"]: CachedResponse.from_row(entry) for entry in cached},
             await server_timezone(),
         )
     except http_api_sharing.ExportError as exc:

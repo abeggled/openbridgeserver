@@ -286,6 +286,20 @@ def test_the_export_refuses_test_data_the_check_would_refuse_as_too_large(monkey
     assert caught.value.params["limit"] == 400 and caught.value.params["size"] > 400
 
 
+def test_the_export_refuses_more_answers_than_the_check_takes(monkeypatch):
+    """Review #1629: the check takes at most 256 answers, so the export stops before the download."""
+    from obs.adapters.http_api import fixtures as module
+
+    answers = len(export_fixtures(config(), [], all_cached(), TZ).fixtures["answers"])
+    monkeypatch.setattr(module, "MAX_FIXTURES_ANSWERS", answers - 1)
+    with pytest.raises(ExportError) as caught:
+        export_fixtures(config(), [], all_cached(), TZ)
+    assert caught.value.code == "fixturesTooManyAnswers"
+    assert caught.value.params == {"count": answers, "limit": answers - 1}
+    monkeypatch.setattr(module, "MAX_FIXTURES_ANSWERS", answers)
+    assert len(export_fixtures(config(), [], all_cached(), TZ).fixtures["answers"]) == answers
+
+
 def test_an_answer_that_is_no_json_counts_as_missing():
     result = export_fixtures(config(), [], {key("power"): cached(b"<html>")}, TZ)
     assert result.missing == ["power", "price", "relay"]
@@ -473,3 +487,32 @@ def test_the_export_keeps_the_fraction_of_the_time_an_answer_was_fetched_for():
     # A whole second keeps its short form.
     whole = export_fixtures(cfg, [], {key("power"): CachedResponse(entry.fingerprint, 1800000001.0, entry.body)}, TZ)
     assert whole.fixtures["answers"][0]["fetched_at"] == datetime.fromtimestamp(1800000001, TZ).isoformat(timespec="seconds")
+
+
+def test_a_dated_answer_read_after_midnight_keeps_both_times():
+    """Review #1629: a request for the 25th answered after midnight; the poll read the slot of 00:00:01."""
+    from obs.adapters.http_api.adapter import HttpApiAdapterConfig
+    from obs.adapters.http_api.render import render_request
+    from obs.adapters.http_api.series import local_date
+
+    midnight = datetime.fromisoformat("2026-12-26T00:00:00+01:00").timestamp()
+    raw = profile()
+    power = raw["capabilities"]["power"]
+    power.pop("value")
+    power["request"]["query"] = {"day": "${date.today}"}
+    power["current_slot"] = {"series": "days.${date.today}", "value": "v", "slot": {"start": "s", "end": "e"}}
+    raw["objects"] = {"power": {"capability": "power", "name": "Leistung", "data_type": "FLOAT"}}
+    cfg = config(profile=raw)
+    parsed = HttpApiAdapterConfig(**cfg)
+    requested = midnight - 1
+    context = Context(parsed.resolved_values, {}, today=local_date(requested, TZ))
+    fp = render_request(parsed.base_url, parsed.parsed_profile, parsed.parsed_profile.capabilities["power"], context).fingerprint()
+    body = json.dumps({"days": {"2026-12-25": [{"s": midnight, "e": midnight + 900, "v": 26}]}}).encode()
+    result = export_fixtures(cfg, [], {key("power"): CachedResponse(fp, requested, body, midnight + 1)}, TZ)
+    (answer,) = result.fixtures["answers"]
+    assert (answer["fetched_at"], answer["evaluated_at"]) == ("2026-12-25T23:59:59+01:00", "2026-12-26T00:00:01+01:00")
+    assert check_fixtures(parse_profile(raw), result.fixtures) == (["answers[0] power = 26.0"], [])
+    # Read at the time of the request alone, the slot of 00:00:01 is not current yet.
+    del answer["evaluated_at"]
+    checked, problems = check_fixtures(parse_profile(raw), result.fixtures)
+    assert checked == [] and "covers the current time" in problems[0]
