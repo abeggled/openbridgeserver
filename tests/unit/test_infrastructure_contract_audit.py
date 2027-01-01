@@ -91,7 +91,7 @@ async def db() -> Database:
         await database.disconnect()
 
 
-def test_all_46_infrastructure_mutations_have_exactly_one_literal_audit_binding() -> None:
+def test_all_50_infrastructure_mutations_have_exactly_one_literal_audit_binding() -> None:
     live = collect_live_routes()
     infrastructure = {
         signature: route
@@ -101,9 +101,9 @@ def test_all_46_infrastructure_mutations_have_exactly_one_literal_audit_binding(
         and ROUTE_CLASSIFICATIONS[signature] == "config_mutation"
     }
 
-    assert len(infrastructure) == 46
+    assert len(infrastructure) == 50
     assert {module: sum(route.endpoint.__module__ == module for route in infrastructure.values()) for module in _INFRASTRUCTURE_MODULES} == {
-        "obs.api.v1.adapters": 15,
+        "obs.api.v1.adapters": 19,
         "obs.api.v1.bindings": 3,
         "obs.api.v1.datapoints": 4,
         "obs.api.v1.hierarchy": 13,
@@ -236,6 +236,8 @@ def test_runtime_side_effect_contracts_are_result_external_mutations() -> None:
         ("POST", "/api/v1/adapters/instances/{source_instance_id}/bindings/migrate"),
         ("POST", "/api/v1/adapters/instances/{instance_id}/iobroker/import"),
         ("POST", "/api/v1/adapters/instances/{instance_id}/homeassistant/import"),
+        ("POST", "/api/v1/adapters/instances/{instance_id}/http-api/profile"),
+        ("POST", "/api/v1/adapters/instances/{instance_id}/http-api/objects"),
         ("POST", "/api/v1/adapters/instances/{instance_id}/anwesenheit/sync-bindings"),
         ("DELETE", "/api/v1/config/reset/adapters"),
         ("POST", "/api/v1/knxproj/import"),
