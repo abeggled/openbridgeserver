@@ -1040,6 +1040,7 @@ async def test_cancelled_arithmetic_impulse_does_not_reopen_an_acknowledged_alar
         (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["select"], False),
         (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["alarm"], False),
         (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["select", "alarm"], True),
+        (["(round(in1) or in3) if in2 and pi else round(in1)"], "alarm", ["select", "alarm"], True),
         (["(round(in1 + in2) or in3) if in2 else round(in1 + 1)"], "alarm", ["select"], False),
         (["(round(in1 + in2) or in3) if in2 else round(in1 + 1)"], "alarm", ["select", "alarm"], True),
         (["round(in1 + in3) if in2 else round(in1 + 1)"], "select", ["select"], False),
@@ -1152,6 +1153,10 @@ async def test_redundant_selector_preserves_an_independent_alarm_pulse_regardles
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selector_ids", [("a-1", "a-2"), ("z-1", "z-2")], ids=["selectors-first", "selectors-last"])
 @pytest.mark.parametrize(
+    ("source_count", "selector_kind"),
+    [(9, "boolean"), (10, "boolean"), (10, "arithmetic"), (10, "guarded"), (19, "boolean")],
+)
+@pytest.mark.parametrize(
     ("firing", "reopened"),
     [
         pytest.param(slice(2), False, id="first-selector-group-only"),
@@ -1159,23 +1164,37 @@ async def test_redundant_selector_preserves_an_independent_alarm_pulse_regardles
         pytest.param(slice(None), True, id="both-selector-groups"),
     ],
 )
-async def test_nine_pulse_sources_can_reopen_an_alarm_through_a_redundant_selector(selector_ids, firing, reopened):
-    trigger_ids = [*selector_ids, *(f"m-{i}" for i in range(7))]
-    selector = "(in2 and in3) or (in4 and in5 and in6 and in7 and in8 and in9 and in10)"
+async def test_many_pulse_sources_can_reopen_an_alarm_through_a_redundant_selector(selector_ids, source_count, selector_kind, firing, reopened):
+    trigger_ids = [*selector_ids, *(f"m-{i}" for i in range(source_count - 2))]
+    inputs = [f"in{i}" for i in range(2, source_count + 2)]
+    first, second = inputs[:2], inputs[2:]
+    expressions = []
+    if selector_kind == "arithmetic":
+        selector = f"min({', '.join(first)}) + min({', '.join(second)})"
+    else:
+        selector = f"({' and '.join(first)}) or ({' and '.join(second)})"
+    fire_triggers = trigger_ids[firing]
+    if selector_kind == "guarded":
+        # The first group's minimal Boolean mask selects the branch but
+        # leaves rule 1 undefined. Retaining in6 as well makes it usable.
+        expressions.append("1 / (1 - in2 + in6)")
+        if trigger_ids[4] not in fire_triggers:
+            fire_triggers.append(trigger_ids[4])
     # Each group can select the same branch. With the first group held
     # active, both in4 and in5 must rest together for rounding to reveal
-    # the independent alarm impulse. Mention all nine trigger inputs on
-    # both sides of the replay without letting the others affect the result.
-    neutral = " + ".join(f"in{i}" for i in range(2, 11))
+    # the independent alarm impulse. Mention all trigger inputs on both
+    # sides of the replay without letting the others affect the result.
+    neutral = " + ".join(inputs)
     expression = f"(round(in1 + 0 * ({neutral})) or round((in4 + in5) / 2 + 0.1)) if ({selector}) else round(in1)"
+    expressions.append(expression)
     sheet = _sheet_without(
         [
             *(node(trigger, "timer_cron") for trigger in trigger_ids),
-            node("m", "math_rules", {"input_count": 10, "rules": [{"expression": expression}]}),
+            node("m", "math_rules", {"input_count": source_count + 1, "rules": [{"expression": expr} for expr in expressions]}),
         ],
         [
             edge("ra", "m", "value", "in1"),
-            *(edge(trigger, "m", "trigger", f"in{i}") for i, trigger in enumerate(trigger_ids, 2)),
+            *(edge(trigger, "m", "trigger", port) for trigger, port in zip(trigger_ids, inputs, strict=True)),
             edge("m", "aa", "result", "alarm"),
         ],
         {("ra", "aa")},
@@ -1188,11 +1207,50 @@ async def test_nine_pulse_sources_can_reopen_an_alarm_through_a_redundant_select
         patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
         patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
     ):
-        out, _ = await sheet.manager.execute_graph_debug(GRAPH, fire_triggers=trigger_ids[firing])
+        out, _ = await sheet.manager.execute_graph_debug(GRAPH, fire_triggers=fire_triggers)
 
     assert out["m"]["result"] == before["m"]["result"] == 1
     assert out["aa"]["unacked"] is reopened
     assert len(sheet.sent) == (2 if reopened else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("both_fire", [False, True])
+@pytest.mark.parametrize("relay", ["or", "not"])
+async def test_redundant_selector_replays_combined_and_falling_inputs(relay, both_fire):
+    wires = [
+        edge("ra", "m", "value", "in1"),
+        edge("relay", "m", "out", "in2"),
+        edge("alarm", "m", "trigger", "in3"),
+        edge("m", "aa", "result", "alarm"),
+    ]
+    if relay == "or":
+        # Two origins reach the same selector input.
+        wires.extend([edge("select", "relay", "trigger", "in1"), edge("alarm", "relay", "trigger", "in2")])
+        expression = "(round(in1 + 0 * in2) or in3) if in2 else round(in1)"
+    else:
+        # The same impulse makes one selector input fall and another rise.
+        wires.extend([edge("alarm", "relay", "trigger", "in1"), edge("select", "m", "trigger", "in4")])
+        expression = "(round(in1 + 0 * (in2 + in4)) or in3) if ((in2 and in4) or in3) else round(in1)"
+    sheet = _sheet_without(
+        [
+            node("select", "timer_cron"),
+            node("alarm", "timer_cron"),
+            node("relay", relay),
+            node("m", "math_rules", {"input_count": 4, "rules": [{"expression": expression}]}),
+        ],
+        wires,
+        {("ra", "aa")},
+    )
+    before = await sheet.event(ALARM_DP, True)
+    ack = await sheet.event(ACK_DP, True)
+    assert ack["aa"]["unacked"] is False and len(sheet.sent) == 1
+
+    firing = ("select", "alarm") if both_fire else ("select",)
+    out = await sheet.run({trigger: {"trigger": True} for trigger in firing})
+    assert out["m"]["result"] == before["m"]["result"] == 1
+    assert out["aa"]["unacked"] is both_fire
+    assert len(sheet.sent) == (2 if both_fire else 1)
 
 
 @pytest.mark.asyncio

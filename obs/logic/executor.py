@@ -22,7 +22,7 @@ from datetime import datetime as _datetime
 from datetime import time as _time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import cache, lru_cache
-from itertools import chain, combinations
+from itertools import combinations, product
 from types import CodeType
 from typing import Any
 from zoneinfo import ZoneInfo as _ZoneInfo
@@ -130,7 +130,6 @@ _ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision",
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
-_MAX_ALARM_SELECTOR_COMBINATION_INPUTS = 9  # at most 512 masks per exhaustive selector search
 _AlarmPulse = tuple[str, str]
 
 
@@ -509,15 +508,20 @@ class GraphExecutor:
 
         resting: dict[tuple[str, str, frozenset[_AlarmPulse]], Any] = {}
 
-        def at_rest(source: str, handle: str, kept: frozenset[_AlarmPulse]) -> Any:
+        def at_rest(
+            source: str,
+            handle: str,
+            kept: frozenset[_AlarmPulse],
+            values: dict[tuple[str, str, frozenset[_AlarmPulse]], Any],
+        ) -> Any:
             """The value with upstream impulses at rest except the ones held active in *kept*."""
             key = (source, handle, kept)
-            if key in resting:
-                return resting[key]
+            if key in values:
+                return values[key]
             actual = outputs.get(source, {}).get(handle)
-            resting[key] = actual  # a loop back to here changes nothing
+            values[key] = actual  # a loop back to here changes nothing
             wired = feeding(source)
-            upstream = {port: at_rest(*origin, kept) for port, origin in wired.items()}
+            upstream = {port: at_rest(*origin, kept, values) for port, origin in wired.items()}
             if is_pulse(source, handle):
                 value = False if (source, handle) not in kept and self._to_bool(actual) else actual
             elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
@@ -535,7 +539,7 @@ class GraphExecutor:
                 value = self._replay_at_rest(nodes[source], upstream, handle)
             else:
                 value = False if self._to_bool(actual) else actual
-            resting[key] = value
+            values[key] = value
             return value
 
         handing_on: dict[tuple[str, str, frozenset[_AlarmPulse]], bool] = {}
@@ -557,7 +561,7 @@ class GraphExecutor:
                     )
                     wired = {port: origin for port, origin in wired.items() if port == "in" and open_}
                 handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
-                    not self._to_bool(at_rest(source, handle, kept)) or passes_on(source, wired, kept)
+                    not self._to_bool(at_rest(source, handle, kept, resting)) or passes_on(source, wired, kept)
                 )
             return handing_on[key]
 
@@ -566,9 +570,15 @@ class GraphExecutor:
                 return any(hands_on(*origin, kept) for origin in wired.values())
             now = {port: outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()}
 
+            def selector_inputs(fixed: frozenset[_AlarmPulse]) -> dict[str, Any]:
+                # A failed selector trial needs neither impulse propagation
+                # through the graph nor a place in the run's replay cache.
+                values: dict[tuple[str, str, frozenset[_AlarmPulse]], Any] = {}
+                return {port: at_rest(*origin, fixed, values) for port, origin in wired.items()}
+
             @cache
             def replay(fixed: frozenset[_AlarmPulse]) -> tuple[dict[str, Any], set[str]]:
-                rest = {port: at_rest(*origin, fixed) for port, origin in wired.items()}
+                rest = {port: at_rest(*origin, fixed, resting) for port, origin in wired.items()}
                 carrying = {port for port, origin in wired.items() if hands_on(*origin, fixed)}
                 return rest, carrying
 
@@ -589,7 +599,7 @@ class GraphExecutor:
                         upstream.extend(feeding(node).values())
                 return fired
 
-            return self._rules_pass_on(math_rules.expressions(nodes[source].data), now, replay, pulse_sources, kept)
+            return self._rules_pass_on(math_rules.expressions(nodes[source].data), now, replay, selector_inputs, pulse_sources, kept)
 
         return only, hands_on(*alarm_source, frozenset())
 
@@ -598,6 +608,7 @@ class GraphExecutor:
         expressions: list[str],
         now: dict[str, Any],
         replay: Callable[[frozenset[_AlarmPulse]], tuple[dict[str, Any], set[str]]],
+        selector_inputs: Callable[[frozenset[_AlarmPulse]], dict[str, Any]],
         pulse_sources: Callable[[set[str]], set[_AlarmPulse]],
         kept: frozenset[_AlarmPulse],
     ) -> bool:
@@ -635,14 +646,54 @@ class GraphExecutor:
                     found.append(None)  # a part that is not reached, or has no result at rest
             return found
 
-        def selection_with(test: ast.expr, fixed: frozenset[_AlarmPulse]) -> bool | None:
-            context = numbers(replay(fixed)[0])
+        def selection_with(test: str, fixed: frozenset[_AlarmPulse]) -> bool | None:
+            context = numbers(selector_inputs(fixed))
             try:
                 for expression in expressions[:index]:
                     context["x"] = self._safe_eval(expression, context)
-                return bool(self._safe_eval(ast.unparse(test), context))
+                return bool(self._safe_eval(test, context))
             except ExecutionError:
                 return None
+
+        def boolean_selector_masks(
+            test: ast.expr, selected: bool, required: frozenset[_AlarmPulse], fixed: frozenset[_AlarmPulse]
+        ) -> set[frozenset[_AlarmPulse]] | None:
+            # For Boolean selectors whose inputs each depend on at most one
+            # shared pulse, combine the sufficient groups directly. This
+            # avoids replaying all subsets just to satisfy a wide AND.
+            parts = list(ast.walk(test))
+            if any(not isinstance(part, (ast.Name, ast.Load, ast.BoolOp, ast.And, ast.Or)) for part in parts):
+                return None
+            ports = {part.id for part in parts if isinstance(part, ast.Name)}
+            if not ports <= now.keys():
+                return None
+            baseline = numbers(selector_inputs(required))
+            pinned = numbers(selector_inputs(fixed))
+            shared = fixed - required
+            leaves: dict[str, set[frozenset[_AlarmPulse]]] = {}
+            for port in ports:
+                origins = pulse_sources({port}) & shared
+                if len(origins) > 1:
+                    return None
+                if bool(baseline[port]) is selected:
+                    if bool(pinned[port]) is not selected:
+                        return None  # a negative constraint needs general replay
+                    leaves[port] = {frozenset()}
+                elif bool(pinned[port]) is selected:
+                    leaves[port] = {frozenset(origins)}
+                else:
+                    leaves[port] = set()
+
+            def combine(part: ast.expr) -> set[frozenset[_AlarmPulse]]:
+                if isinstance(part, ast.Name):
+                    return leaves[part.id]
+                assert isinstance(part, ast.BoolOp)
+                groups = [combine(child) for child in part.values]
+                if isinstance(part.op, ast.And) is selected:
+                    return {frozenset().union(*choices) for choices in product(*groups)}
+                return set().union(*groups)
+
+            return combine(test)
 
         def selected_branch_passes_on(test: ast.expr, active: ast.expr, selected: bool) -> bool:
             fixed = kept | pulse_sources(referenced_inputs(test) & changed_inputs)
@@ -650,28 +701,26 @@ class GraphExecutor:
             required = fixed - shared
             # Try smaller sets of fixed pulses first. Redundant selectors can
             # have several minimal sets, each exposing different branch pulses.
-            if len(shared) <= _MAX_ALARM_SELECTOR_COMBINATION_INPUTS:
-                trials = (required | set(group) for size in range(len(shared) + 1) for group in combinations(shared, size))
+            # Previous rules can fail on a Boolean mask that selects the
+            # branch. An additional pulse can make those rules evaluable.
+            masks = None if index else boolean_selector_masks(test, selected, required, fixed)
+            if masks is None:
+                trials = (frozenset(group) for size in range(len(shared) + 1) for group in combinations(shared, size))
             else:
-                # Bound work on broad fan-in while still giving each pulse the
-                # same chance to act as a selector or as a branch pulse.
-                trials = chain(
-                    (required,),
-                    (required | {origin} for origin in shared),
-                    (fixed - {origin} for origin in shared),
-                    (fixed,),
-                )
+                trials = iter(sorted(masks, key=len))
 
+            selector = ast.unparse(test)
             branch_rules = [*expressions[:index], ast.unparse(active)]
             sufficient: list[frozenset[_AlarmPulse]] = []
-            for trial in trials:
+            for mask in trials:
+                trial = required | mask
                 # Leave jointly independent pulses at rest together. Pinning
                 # extra pulses can hide a cancellation within the branch.
                 if trial == kept or any(prior <= trial for prior in sufficient):
                     continue
-                if selection_with(test, trial) is selected:
+                if selection_with(selector, trial) is selected:
                     sufficient.append(trial)
-                    if self._rules_pass_on(branch_rules, now, replay, pulse_sources, trial):
+                    if self._rules_pass_on(branch_rules, now, replay, selector_inputs, pulse_sources, trial):
                         return True
             return False
 
