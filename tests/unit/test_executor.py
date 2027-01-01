@@ -325,6 +325,54 @@ def test_string_replace_with_unparsable_rules_passes_the_text_through():
     assert outputs["target"]["result"] == "unchanged"
 
 
+@pytest.mark.parametrize(
+    ("zone", "local_time"),
+    [("UTC", "00:00:00"), ("Europe/Berlin", "01:00:00"), ("Asia/Singapore", "08:00:00")],
+)
+def test_datetime_unix_seconds_share_the_formatted_instant(monkeypatch, zone, local_time):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2025, 1, 1, microsecond=900_000, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr("obs.logic.executor._datetime", FixedClock)
+    executor = make_executor(
+        [node("clock", "datetime", {"custom_format": "yyyy-MM-dd HH:mm:ss"})],
+        app_config={"timezone": zone, "date_format": "dd/MM/yyyy", "time_format": "HH:mm:ss"},
+    )
+
+    output = executor.execute()["clock"]
+
+    assert type(output["unix_s"]) is int
+    assert output == {"date": "01/01/2025", "time": local_time, "custom": f"2025-01-01 {local_time}", "unix_s": 1_735_689_600}
+
+
+def test_datetime_expiry_comparison_across_repeated_hour(monkeypatch):
+    # Both instants read 02:30 in Berlin. Only the second reaches the expiry threshold.
+    first = datetime(2025, 10, 26, 0, 30, tzinfo=UTC)
+    expiry = first + timedelta(hours=1)
+    instants = iter([first, expiry - timedelta(seconds=1), expiry])
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(instants).astimezone(tz)
+
+    monkeypatch.setattr("obs.logic.executor._datetime", Clock)
+    executor = make_executor(
+        [node("clock", "datetime"), node("expired", "compare", {"operator": ">=", "operand": int(expiry.timestamp())})],
+        [edge("clock", "expired", "unix_s", "in1")],
+        app_config={"timezone": "Europe/Berlin", "time_format": "HH:mm:ss"},
+    )
+
+    early, before, at = (executor.execute() for _ in range(3))
+
+    assert early["clock"]["time"] == at["clock"]["time"] == "02:30:00"
+    assert at["clock"]["unix_s"] - early["clock"]["unix_s"] == 3600
+    assert before["expired"]["out"] is False
+    assert at["expired"]["out"] is True
+
+
 def test_datetime_node_uses_application_formats():
     executor = make_executor(
         [node("clock", "datetime", {"custom_format": "yyyy-MM-dd HH:mm:ss"})],

@@ -28,6 +28,7 @@ from typing import Any
 from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
+from obs.core.json_path import extract_json_path
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
 from obs.logic import alarm_ack, countdown, hems_surplus, math_rules
 from obs.logic.booleans import to_bool
@@ -3115,6 +3116,7 @@ class GraphExecutor:
                     "date": format_datetime(now, str(self.app_config.get("date_format", DEFAULT_DATE_FORMAT)), language),
                     "time": format_datetime(now, str(self.app_config.get("time_format", DEFAULT_TIME_FORMAT)), language),
                     "custom": format_datetime(now, str(d.get("custom_format") or DEFAULT_CUSTOM_FORMAT), language),
+                    "unix_s": int(now.timestamp()),
                 }
 
             case "timer_delay":
@@ -3797,28 +3799,8 @@ class GraphExecutor:
             return None
         return (el.text or "").strip() if el is not None else None
 
-    @staticmethod
-    def _json_extract(obj: Any, path: str) -> Any:
-        """Extract a value from a nested dict/list using dotted-notation path.
-
-        Supports:
-          "key"           → obj["key"]
-          "parent.child"  → obj["parent"]["child"]
-          "items.0.name"  → obj["items"][0]["name"]
-          "a[0].b"        → obj["a"][0]["b"]  (bracket notation normalised)
-        """
-        # Normalise array brackets: "items[0]" → "items.0"
-        path = re.sub(r"\[(\d+)\]", r".\1", path)
-        parts = [p for p in path.split(".") if p]
-        current = obj
-        for part in parts:
-            if isinstance(current, dict):
-                current = current[part]
-            elif isinstance(current, (list, tuple)):
-                current = current[int(part)]
-            else:
-                raise TypeError(f"Cannot traverse {type(current).__name__} with key '{part}'")
-        return current
+    # Shared with the HTTP_API adapter (#1615): one path syntax for both.
+    _json_extract = staticmethod(extract_json_path)
 
     def _eval_merge(self, node: LogicNode, inputs: dict[str, Any]) -> Any:
         """Route whichever wired input last produced a new value to ``out``.

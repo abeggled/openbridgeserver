@@ -27,7 +27,9 @@ import contextlib
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -40,6 +42,12 @@ from obs.adapters.homeassistant.importer import HaImportCandidate, HaImportReque
 from obs.adapters.homeassistant.importer import filter_entities as filter_ha_entities
 from obs.adapters.homeassistant.importer import plan_import as plan_ha_import
 from obs.adapters.homeassistant.profiles import profile_catalog
+from obs.adapters.http_api import catalog as http_api_catalog
+from obs.adapters.http_api import fixtures as http_api_fixtures
+from obs.adapters.http_api import sharing as http_api_sharing
+from obs.adapters.http_api.profile import MAX_OBJECTS as HTTP_API_MAX_OBJECTS
+from obs.adapters.http_api.profile import ProfileError
+from obs.adapters.http_api.profile import parse_profile as parse_http_api_profile
 from obs.adapters.knx.dpt_registry import DPTRegistry
 from obs.api.audit import (
     AuditOutcome,
@@ -471,13 +479,41 @@ def _redact_instance_config(adapter_type: str, config: dict[str, Any], *, privil
     if privileged:
         # Admins configure instances in the Admin GUI and keep seeing the real values.
         return config
+    if adapter_type == "HTTP_API":
+        return _redact_http_api_config(config)
     # Delegated readers never see a secret the schema marks with `format: password` (#1392, #1400).
     return redact_sensitive_fields(config, _secret_config_fields(adapter_type))
 
 
+def _redact_http_api_config(config: dict[str, Any]) -> dict[str, Any]:
+    """HTTP_API keeps its credentials among ``values``; the profile marks which are secret (#1615)."""
+    from obs.adapters.http_api.adapter import redact_secret_values
+
+    return redact_secret_values(config, REDACTED)
+
+
 def _restore_redacted_secrets(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Keep the stored secrets wherever a client sends the redacted placeholder back."""
+    if adapter_type == "HTTP_API":
+        return _restore_http_api_secrets(stored, incoming)
     return restore_redacted_fields(stored, incoming, _secret_config_fields(adapter_type))
+
+
+def _restore_http_api_secrets(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Echoed placeholders in ``values`` take the stored secret where both profiles mark the field secret.
+
+    The new profile must still call it secret: otherwise a profile edit could turn a
+    stored credential into a plain value that redaction no longer covers.
+    """
+    from obs.adapters.http_api.adapter import secret_value_fields
+
+    values = incoming.get("values")
+    stored_values = stored.get("values")
+    if not isinstance(values, dict):
+        return dict(incoming)
+    secret = secret_value_fields(stored) & secret_value_fields(incoming)
+    restored = restore_redacted_fields(stored_values if isinstance(stored_values, dict) else {}, values, secret)
+    return {**incoming, "values": restored}
 
 
 def _instance_out(row: Any, instance: Any | None, *, privileged: bool) -> AdapterInstanceOut:
@@ -641,6 +677,8 @@ async def create_instance(
             _reject_unresolved_redacted_message_config(body.config)
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    if body.adapter_type == "HTTP_API":
+        body.config = await _http_api_config_origin(db, body.config, None)
     # Config validieren
     try:
         cls.config_schema(**body.config)
@@ -749,6 +787,8 @@ async def update_instance(
                     _reject_unresolved_redacted_message_config(config_new)
                 except ValueError as exc:
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+            if row["adapter_type"] == "HTTP_API":
+                config_new = await _http_api_config_origin(db, config_new, json.loads(config_raw) if config_raw else {})
             if row["adapter_type"] == "ONEWIRE":
                 # `aliases` is maintained exclusively by onewire_set_alias() (the
                 # binding-form sensor scan), never by this form — always keep the
@@ -1428,6 +1468,11 @@ class _ImportSpec:
     tags: list[str]
     direction: str
     config: dict[str, Any]
+    #: More fields of the binding, e.g. value_formula and value_map of an HTTP_API object.
+    binding: dict[str, Any] = dataclass_field(default_factory=dict)
+    #: An existing DataPoint that only gets the binding again (a restored HTTP_API object whose
+    #: binding alone was deleted): logic and Visu that reference it keep working.
+    existing_datapoint_id: str | None = None
 
 
 async def _create_imported_objects(
@@ -1439,6 +1484,7 @@ async def _create_imported_objects(
     persist_value: bool,
     record_history: bool,
     label: str,
+    on_created: Callable[[_ImportSpec, str, str], Awaitable[None]] | None = None,
 ) -> tuple[int, list[str]]:
     """Create a DataPoint and its binding per spec; returns (created, errors).
 
@@ -1456,7 +1502,25 @@ async def _create_imported_objects(
     async with adapter_registry.deferred_binding_reloads(db):
         for spec in specs:
             dp = None
+            restored = None
             try:
+                if spec.existing_datapoint_id is not None:
+                    # Not created here, so a failing binding leaves it alone
+                    binding = await create_binding(
+                        uuid.UUID(spec.existing_datapoint_id),
+                        AdapterBindingCreate(
+                            adapter_instance_id=instance_id, direction=spec.direction, config=spec.config, enabled=True, **spec.binding
+                        ),
+                        principal,
+                        db,
+                    )
+                    restored = binding.id
+                    # Binding a DataPoint again only happens for a restore, which records the new binding
+                    assert on_created is not None
+                    await on_created(spec, spec.existing_datapoint_id, str(binding.id))
+                    # Counted once recorded: a failure below rolls the object back (review #1620).
+                    created += 1
+                    continue
                 dp = await registry.create(
                     DataPointCreate(
                         name=spec.name,
@@ -1474,16 +1538,24 @@ async def _create_imported_objects(
                            VALUES ('user', ?, 'datapoint', ?, 'operator', 'allow')""",
                         (principal.subject, str(dp.id)),
                     )
-                await create_binding(
+                binding = await create_binding(
                     dp.id,
-                    AdapterBindingCreate(adapter_instance_id=instance_id, direction=spec.direction, config=spec.config, enabled=True),
+                    AdapterBindingCreate(adapter_instance_id=instance_id, direction=spec.direction, config=spec.config, enabled=True, **spec.binding),
                     principal,
                     db,
                 )
+                if on_created is not None:
+                    await on_created(spec, str(dp.id), str(binding.id))
                 created += 1
             except Exception as exc:
                 logger.exception("%s-Import fehlgeschlagen für %s", label, spec.key)
                 errors.append(f"{spec.key}: {exc.detail if isinstance(exc, HTTPException) else exc}")
+                if restored is not None:
+                    # The DataPoint was there before: only the new binding goes again.
+                    try:
+                        await db.execute_and_commit("DELETE FROM adapter_bindings WHERE id=?", (str(restored),))
+                    except Exception:
+                        logger.exception("%s-Import: Verknüpfung %s konnte nicht entfernt werden", label, restored)
                 if dp is not None:
                     try:
                         await registry.delete(dp.id)
@@ -1866,6 +1938,533 @@ async def ha_import_entities(
         payload=body.model_dump(),
         errors=result.errors,
     )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# HTTP_API: share profiles, create objects, update profiles (#1617)
+# ---------------------------------------------------------------------------
+
+HttpApiValue = str | int | float | bool | None
+
+
+class HttpApiProfileRequest(BaseModel):
+    profile: dict[str, Any]
+    #: Values for instance fields the new profile adds; the stored values stay.
+    values: dict[str, HttpApiValue] = Field(default_factory=dict, max_length=32)
+
+
+class HttpApiCatalogSource(BaseModel):
+    """The catalog entry a profile was loaded from, as ``GET .../http-api/catalog-entry`` named it (#1627)."""
+
+    id: str = Field(pattern=http_api_catalog.ENTRY_ID_PATTERN)
+    sha256: str = Field(pattern=http_api_catalog.SHA256_PATTERN)
+
+
+class HttpApiProfileApplyRequest(HttpApiProfileRequest):
+    #: Where the profile came from; None for a file. The entry must still be in the catalog with this hash.
+    catalog: HttpApiCatalogSource | None = None
+    #: Objects to create; None takes the proposal of the preview.
+    objects: list[str] | None = Field(default=None, max_length=HTTP_API_MAX_OBJECTS)
+    restore_missing: bool = False
+    #: Needed when bindings use a capability the new profile drops.
+    confirm_removed_capabilities: bool = False
+
+
+class HttpApiObjectsRequest(BaseModel):
+    objects: list[str] | None = Field(default=None, max_length=HTTP_API_MAX_OBJECTS)
+    restore_missing: bool = False
+
+
+class HttpApiObjectsResult(BaseModel):
+    objects: list[http_api_sharing.ObjectCandidate]
+    created: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+class HttpApiProfileApplyResult(BaseModel):
+    preview: http_api_sharing.ProfilePreview
+    created: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+# Plan + create of one instance must not interleave, or two imports create every object twice.
+_HTTP_API_PROFILE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+async def _http_api_instance(db: Database, instance_id: str) -> Any:
+    row = await db.fetchone("SELECT id, adapter_type, config, enabled FROM adapter_instances WHERE id=?", (instance_id,))
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Instanz nicht gefunden")
+    if row["adapter_type"] != "HTTP_API":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Nur für HTTP_API-Instanzen verfügbar")
+    return row
+
+
+async def _ensure_http_api_objects_authority(db: Database, principal: Principal, instance_id: str) -> Any:
+    """Creating objects: the instance's write grant plus CREATE_DATAPOINT and LINK_BINDING."""
+    await _ensure_instance_write_grant(db, principal, instance_id)
+    row = await _http_api_instance(db, instance_id)
+    _ensure_adapter_delegates_operation(principal, "HTTP_API", AdapterDelegationCapability.CREATE_DATAPOINT, AdapterDelegationCapability.LINK_BINDING)
+    return row
+
+
+async def _ensure_http_api_profile_authority(db: Database, principal: Principal, instance_id: str) -> Any:
+    """Changing the profile changes what the instance sends: as editing the instance."""
+    await _ensure_instance_mutation(db, principal, instance_id, "HTTP_API")
+    return await _http_api_instance(db, instance_id)
+
+
+async def _http_api_links(db: Database, instance_id: str) -> list[http_api_sharing.ObjectLink]:
+    rows = await db.fetchall(
+        """SELECT o.object_id, o.datapoint_id, o.binding_id, b.id AS bound, d.id AS dp
+           FROM http_api_profile_objects o
+           LEFT JOIN adapter_bindings b ON b.id = o.binding_id
+           LEFT JOIN datapoints d ON d.id = o.datapoint_id
+           WHERE o.instance_id=?""",
+        (instance_id,),
+    )
+    return [
+        http_api_sharing.ObjectLink(
+            object_id=row["object_id"],
+            datapoint_id=row["datapoint_id"],
+            binding_id=row["binding_id"],
+            binding_exists=row["bound"] is not None,
+            datapoint_exists=row["dp"] is not None,
+        )
+        for row in rows
+    ]
+
+
+async def _http_api_bindings(db: Database, instance_id: str) -> list[http_api_sharing.BoundBinding]:
+    rows = await db.fetchall(
+        """SELECT b.id, b.datapoint_id, d.name, b.direction, b.config
+           FROM adapter_bindings b LEFT JOIN datapoints d ON d.id = b.datapoint_id
+           WHERE b.adapter_instance_id=? ORDER BY d.name""",
+        (instance_id,),
+    )
+    return [(str(row["id"]), str(row["datapoint_id"]), row["name"], str(row["direction"]), _json_config(row["config"])) for row in rows]
+
+
+async def _create_http_api_objects(
+    candidates: list[http_api_sharing.ObjectCandidate], instance_id: uuid.UUID, principal: Principal, db: Database
+) -> tuple[int, list[str]]:
+    async def remember(spec: _ImportSpec, datapoint_id: str, binding_id: str) -> None:
+        await db.execute_and_commit(
+            """INSERT INTO http_api_profile_objects (instance_id, object_id, datapoint_id, binding_id, created_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (instance_id, object_id) DO UPDATE SET
+                   datapoint_id = excluded.datapoint_id, binding_id = excluded.binding_id, created_at = excluded.created_at""",
+            (str(instance_id), spec.key, datapoint_id, binding_id, datetime.now(UTC).isoformat()),
+        )
+
+    specs = [
+        _ImportSpec(
+            item.object_id,
+            item.name,
+            item.data_type,
+            item.unit,
+            item.tags,
+            item.direction,
+            item.config,
+            {"value_formula": item.value_formula, "value_map": item.value_map},
+            existing_datapoint_id=item.datapoint_id if item.status == "deleted" else None,
+        )
+        for item in candidates
+    ]
+    return await _create_imported_objects(
+        specs,
+        instance_id=instance_id,
+        principal=principal,
+        db=db,
+        persist_value=True,
+        record_history=True,
+        label="HTTP-API",
+        on_created=remember,
+    )
+
+
+async def _http_api_objects_plan(db: Database, instance_id: str, config: dict[str, Any]) -> list[http_api_sharing.ObjectCandidate]:
+    try:
+        profile = parse_http_api_profile(config.get("profile"))
+    except (ProfileError, ValidationError) as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Die Instanz hat kein gültiges Profil: {exc}") from None
+    links = await _http_api_links(db, instance_id)
+    bound = [
+        (binding_id, direction, binding_config) for binding_id, _dp, _name, direction, binding_config in await _http_api_bindings(db, instance_id)
+    ]
+    return http_api_sharing.plan_objects(profile, links, bound, first_import=not links)
+
+
+async def _http_api_preview(db: Database, instance_id: str, config: dict[str, Any], body: HttpApiProfileRequest) -> http_api_sharing.ProfilePreview:
+    values = {**(config.get("values") or {}), **body.values}
+    try:
+        return http_api_sharing.preview_profile(
+            body.profile, config.get("profile"), values, await _http_api_links(db, instance_id), await _http_api_bindings(db, instance_id)
+        )
+    except (ProfileError, ValidationError) as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Ungültiges Profil: {exc}") from None
+
+
+@router.get("/instances/{instance_id}/http-api/profile")
+async def http_api_export_profile(
+    instance_id: uuid.UUID,
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> dict[str, Any]:
+    """The instance's profile to share: never instance data, and refused if a secret hides in it."""
+    principal = _principal_from_dependency(_user)
+    await _ensure_instance_read(db, principal, str(instance_id))
+    row = await _http_api_instance(db, str(instance_id))
+    try:
+        return http_api_sharing.export_profile(_json_config(row["config"]))
+    except http_api_sharing.ExportError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"code": exc.code, "message": str(exc), "params": exc.params}) from None
+
+
+@router.post(
+    "/instances/{instance_id}/http-api/profile-preview",
+    response_model=http_api_sharing.ProfilePreview,
+    dependencies=[Depends(contract_audit("POST", "/api/v1/adapters/instances/{instance_id}/http-api/profile-preview"))],
+)
+async def http_api_profile_preview(
+    instance_id: uuid.UUID,
+    body: HttpApiProfileRequest,
+    request: Request = None,
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> http_api_sharing.ProfilePreview:
+    """What taking a profile over would do: capabilities, requests, objects, affected bindings."""
+    principal = _principal_from_dependency(_user)
+    row = await _ensure_http_api_profile_authority(db, principal, str(instance_id))
+    preview = await _http_api_preview(db, str(instance_id), _json_config(row["config"]), body)
+    _bulk_summary(request, count=len(preview.objects), payload=body.model_dump())
+    return preview
+
+
+@router.post(
+    "/instances/{instance_id}/http-api/profile",
+    response_model=HttpApiProfileApplyResult,
+    dependencies=[Depends(contract_audit("POST", "/api/v1/adapters/instances/{instance_id}/http-api/profile"))],
+)
+async def http_api_apply_profile(
+    instance_id: uuid.UUID,
+    body: HttpApiProfileApplyRequest,
+    request: Request = None,
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiProfileApplyResult:
+    """Take a profile over (import or update) and create the chosen objects."""
+    from obs.adapters.http_api.adapter import HttpApiAdapterConfig
+    from obs.core.event_bus import get_event_bus
+
+    principal = _principal_from_dependency(_user)
+    await _ensure_http_api_profile_authority(db, principal, str(instance_id))
+    async with _HTTP_API_PROFILE_LOCKS.setdefault(str(instance_id), asyncio.Lock()):
+        row = await _http_api_instance(db, str(instance_id))
+        config = _json_config(row["config"])
+        preview = await _http_api_preview(db, str(instance_id), config, body)
+        if preview.affected_bindings and not body.confirm_removed_capabilities:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {
+                    "code": "capabilitiesInUse",
+                    "message": "Verknüpfungen passen nicht mehr zum neuen Profil",
+                    "bindings": [item.model_dump() for item in preview.affected_bindings],
+                },
+            )
+        kept = {name: value for name, value in (config.get("values") or {}).items() if name not in preview.dropped_values}
+        config_new = {**config, "profile": body.profile, "values": {**kept, **body.values}}
+        config_new.pop("profile_origin", None)
+        if body.catalog is not None:
+            config_new["profile_origin"] = (await _http_api_catalog_origin(db, body.catalog, body.profile)).model_dump()
+        try:
+            HttpApiAdapterConfig(**config_new)
+        except (ValidationError, ProfileError, TypeError) as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Config-Validierungsfehler: {exc}") from None
+        await db.execute_and_commit(
+            "UPDATE adapter_instances SET config=?, updated_at=? WHERE id=?",
+            (json.dumps(config_new), datetime.now(UTC).isoformat(), str(instance_id)),
+        )
+        if row["enabled"]:
+            await adapter_registry.restart_instance(str(instance_id), get_event_bus(), db)
+        result = HttpApiProfileApplyResult(preview=preview)
+        chosen = http_api_sharing.objects_to_create(preview.objects, body.objects, restore_missing=body.restore_missing)
+        result.created, result.errors = await _create_http_api_objects(chosen, instance_id, principal, db)
+    _bulk_mutation_result(request, count=result.created, payload=body.model_dump(), errors=result.errors)
+    return result
+
+
+@router.get("/instances/{instance_id}/http-api/fixtures", response_model=http_api_fixtures.FixturesExport)
+async def http_api_export_fixtures(
+    instance_id: uuid.UUID,
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> http_api_fixtures.FixturesExport:
+    """The instance's last answers as test data for a shared profile, trimmed to the values the profile reads (#1627)."""
+    from obs.adapters.http_api.adapter import server_timezone
+    from obs.adapters.http_api.cache import CachedResponse
+
+    principal = _principal_from_dependency(_user)
+    await _ensure_instance_read(db, principal, str(instance_id))
+    row = await _http_api_instance(db, str(instance_id))
+    bindings = await db.fetchall("SELECT direction, config FROM adapter_bindings WHERE adapter_instance_id=?", (str(instance_id),))
+    cached = await db.fetchall(
+        "SELECT cache_key, fingerprint, fetched_at, body, evaluated_at FROM http_api_response_cache WHERE instance_id=?", (str(instance_id),)
+    )
+    try:
+        return http_api_fixtures.export_fixtures(
+            _json_config(row["config"]),
+            [(binding["direction"], _json_config(binding["config"])) for binding in bindings],
+            {entry["cache_key"]: CachedResponse.from_row(entry) for entry in cached},
+            await server_timezone(),
+        )
+    except http_api_sharing.ExportError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"code": exc.code, "message": str(exc), "params": exc.params}) from None
+
+
+# ── Profile catalog (#1627) ─────────────────────────────────────────────
+
+
+class HttpApiCatalogListing(BaseModel):
+    enabled: bool
+    url: str
+    entries: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class HttpApiCatalogEntryOut(BaseModel):
+    entry: dict[str, Any]
+    profile: dict[str, Any]
+
+
+async def _http_api_catalog_settings(db: Database) -> http_api_catalog.CatalogSettings:
+    rows = await db.fetchall(
+        "SELECT key, value FROM app_settings WHERE key IN (?, ?)", (http_api_catalog.SETTING_ENABLED, http_api_catalog.SETTING_URL)
+    )
+    stored = {row["key"]: row["value"] for row in rows}
+    settings = http_api_catalog.CatalogSettings()
+    if stored.get(http_api_catalog.SETTING_ENABLED) == "0":
+        settings.enabled = False
+    try:
+        if stored.get(http_api_catalog.SETTING_URL):
+            settings.url = http_api_catalog.check_catalog_url(stored[http_api_catalog.SETTING_URL])
+    except ValueError:
+        logger.warning("HTTP_API: stored catalog URL is invalid, using the default")
+    return settings
+
+
+def _http_api_catalog_error(exc: http_api_catalog.CatalogError) -> HTTPException:
+    return HTTPException(status.HTTP_502_BAD_GATEWAY, {"code": exc.code, "message": str(exc), "params": exc.params})
+
+
+async def _http_api_enabled_catalog(db: Database) -> http_api_catalog.CatalogSettings:
+    settings = await _http_api_catalog_settings(db)
+    if not settings.enabled:
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": "catalogDisabled", "message": "Der Profil-Katalog ist abgeschaltet", "params": {}})
+    return settings
+
+
+async def _http_api_catalog_origin(db: Database, source: HttpApiCatalogSource, profile: dict[str, Any]) -> http_api_catalog.ProfileOrigin:
+    """The origin of a profile taken from the catalog: the entry still has this hash and this very profile.
+
+    The index is read fresh, not from the preview's cache: a version published between the preview and
+    the save must show as ``entryChanged`` instead of being recorded as verified (review #1629).
+    """
+    settings = await _http_api_enabled_catalog(db)
+    try:
+        index = await http_api_catalog.load_index(settings.url, refresh=True)
+        entry = http_api_catalog.find_entry(index, source.id)
+        if entry.sha256 != source.sha256:
+            raise http_api_catalog.CatalogError("entryChanged", f"{source.id} changed in the catalog meanwhile", {"id": source.id})
+        loaded = await http_api_catalog.load_profile(settings.url, entry)
+    except http_api_catalog.CatalogError as exc:
+        raise _http_api_catalog_error(exc) from None
+    digest = http_api_catalog.profile_digest(profile)
+    if digest != http_api_catalog.profile_digest(loaded):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"code": "notTheCatalogProfile", "message": "Das Profil ist nicht das des Katalogeintrags", "params": {"id": source.id}},
+        )
+    return http_api_catalog.ProfileOrigin(catalog_url=settings.url, id=entry.id, version=entry.version, sha256=entry.sha256, profile_digest=digest)
+
+
+async def _http_api_listing(db: Database, refresh: bool, origin: http_api_catalog.ProfileOrigin | None, digest: str | None) -> HttpApiCatalogListing:
+    settings = await _http_api_catalog_settings(db)
+    if not settings.enabled:
+        return HttpApiCatalogListing(enabled=False, url=settings.url)
+    try:
+        index = await http_api_catalog.load_index(settings.url, refresh=refresh)
+    except http_api_catalog.CatalogError as exc:
+        raise _http_api_catalog_error(exc) from None
+    listed = http_api_catalog.listing(settings.url, index, origin, digest)
+    return HttpApiCatalogListing(enabled=True, url=listed.url, entries=listed.entries)
+
+
+async def _http_api_entry(db: Database, entry_id: str) -> HttpApiCatalogEntryOut:
+    settings = await _http_api_enabled_catalog(db)
+    try:
+        index = await http_api_catalog.load_index(settings.url)
+        entry = http_api_catalog.find_entry(index, entry_id)
+        profile = await http_api_catalog.load_profile(settings.url, entry)
+    except http_api_catalog.CatalogError as exc:
+        raise _http_api_catalog_error(exc) from None
+    return HttpApiCatalogEntryOut(entry=entry.model_dump(), profile=profile)
+
+
+async def _http_api_config_origin(db: Database, config: dict[str, Any], stored: dict[str, Any] | None) -> dict[str, Any]:
+    """The instance form's config with the origin the server vouches for.
+
+    The form names the entry it took the profile from as ``catalog_source``;
+    the origin is then checked against the catalog like a take-over. A
+    ``profile_origin`` sent along is never trusted: without a source, the
+    stored origin stays (an edited profile then shows as changed locally).
+    """
+    config = dict(config)
+    source = config.pop("catalog_source", None)
+    config.pop("profile_origin", None)
+    if source is not None:
+        try:
+            checked = HttpApiCatalogSource.model_validate(source)
+        except ValidationError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"catalog_source: {exc}") from None
+        config["profile_origin"] = (await _http_api_catalog_origin(db, checked, config.get("profile"))).model_dump()
+    elif stored and stored.get("profile_origin"):
+        config["profile_origin"] = stored["profile_origin"]
+    return config
+
+
+@router.get("/http-api/catalog", response_model=HttpApiCatalogListing)
+async def http_api_catalog_global(
+    refresh: bool = Query(default=False),
+    _user: str = Depends(get_admin_user),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiCatalogListing:
+    """The catalog's profiles for a new instance or the instance form."""
+    return await _http_api_listing(db, refresh, None, None)
+
+
+@router.get("/http-api/catalog-entry", response_model=HttpApiCatalogEntryOut)
+async def http_api_catalog_entry_global(
+    entry_id: str = Query(alias="id", pattern=http_api_catalog.ENTRY_ID_PATTERN),
+    _user: str = Depends(get_admin_user),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiCatalogEntryOut:
+    """The hash-checked profile of one catalog entry, for the instance form."""
+    return await _http_api_entry(db, entry_id)
+
+
+@router.get("/http-api/catalog-settings", response_model=http_api_catalog.CatalogSettings)
+async def http_api_get_catalog_settings(
+    _user: str = Depends(get_admin_user),
+    db: Database = Depends(lambda: get_db()),
+) -> http_api_catalog.CatalogSettings:
+    """Whether the profile catalog is on, and the URL of its index."""
+    return await _http_api_catalog_settings(db)
+
+
+@router.put("/http-api/catalog-settings", response_model=http_api_catalog.CatalogSettings)
+@audit_application_contract("PUT", "/api/v1/adapters/http-api/catalog-settings", principal_param="_user")
+async def http_api_put_catalog_settings(
+    body: http_api_catalog.CatalogSettings,
+    request: Request = None,  # type: ignore[assignment]
+    _user: str = Depends(get_admin_user),
+    db: Database = Depends(lambda: get_db()),
+) -> http_api_catalog.CatalogSettings:
+    """Switch the catalog on or off, or point it to a fork or an internal catalog."""
+    before = await _http_api_catalog_settings(db)
+    async with db.transaction():
+        await db.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (http_api_catalog.SETTING_ENABLED, "1" if body.enabled else "0")
+        )
+        await db.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (http_api_catalog.SETTING_URL, body.url))
+    await write_application_success(
+        db,
+        request,
+        _user,
+        "PUT",
+        "/api/v1/adapters/http-api/catalog-settings",
+        resource_id="global",
+        details={"before": before.model_dump(), "after": body.model_dump()},
+        commit=True,
+    )
+    return body
+
+
+@router.get("/instances/{instance_id}/http-api/catalog", response_model=HttpApiCatalogListing)
+async def http_api_catalog_listing(
+    instance_id: uuid.UUID,
+    refresh: bool = Query(default=False),
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiCatalogListing:
+    """The catalog's profiles for one instance: which fit, which one it uses, whether a newer version exists."""
+    principal = _principal_from_dependency(_user)
+    row = await _ensure_http_api_profile_authority(db, principal, str(instance_id))
+    config = _json_config(row["config"])
+    try:
+        origin = http_api_catalog.ProfileOrigin.model_validate(config["profile_origin"]) if config.get("profile_origin") else None
+    except ValidationError:
+        origin = None
+    return await _http_api_listing(db, refresh, origin, http_api_catalog.profile_digest(config.get("profile")))
+
+
+@router.get("/instances/{instance_id}/http-api/catalog-entry", response_model=HttpApiCatalogEntryOut)
+async def http_api_catalog_entry(
+    instance_id: uuid.UUID,
+    entry_id: str = Query(alias="id", pattern=http_api_catalog.ENTRY_ID_PATTERN),
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiCatalogEntryOut:
+    """The profile of one catalog entry, its hash checked: the input of the usual preview and import."""
+    principal = _principal_from_dependency(_user)
+    await _ensure_http_api_profile_authority(db, principal, str(instance_id))
+    return await _http_api_entry(db, entry_id)
+
+
+@router.post(
+    "/instances/{instance_id}/http-api/objects-preview",
+    response_model=HttpApiObjectsResult,
+    dependencies=[Depends(contract_audit("POST", "/api/v1/adapters/instances/{instance_id}/http-api/objects-preview"))],
+)
+async def http_api_objects_preview(
+    instance_id: uuid.UUID,
+    body: HttpApiObjectsRequest,
+    request: Request = None,
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiObjectsResult:
+    """The objects of the instance's profile and which of them exist, were deleted or are new."""
+    principal = _principal_from_dependency(_user)
+    row = await _ensure_http_api_objects_authority(db, principal, str(instance_id))
+    result = HttpApiObjectsResult(objects=await _http_api_objects_plan(db, str(instance_id), _json_config(row["config"])))
+    _bulk_summary(request, count=len(result.objects), payload=body.model_dump())
+    return result
+
+
+@router.post(
+    "/instances/{instance_id}/http-api/objects",
+    response_model=HttpApiObjectsResult,
+    dependencies=[Depends(contract_audit("POST", "/api/v1/adapters/instances/{instance_id}/http-api/objects"))],
+)
+async def http_api_create_objects(
+    instance_id: uuid.UUID,
+    body: HttpApiObjectsRequest,
+    request: Request = None,
+    _user: Principal | str = Depends(get_current_principal),
+    db: Database = Depends(lambda: get_db()),
+) -> HttpApiObjectsResult:
+    """Create the chosen objects of the instance's profile; existing ones are never touched."""
+    principal = _principal_from_dependency(_user)
+    await _ensure_http_api_objects_authority(db, principal, str(instance_id))
+    async with _HTTP_API_PROFILE_LOCKS.setdefault(str(instance_id), asyncio.Lock()):
+        row = await _http_api_instance(db, str(instance_id))
+        plan = await _http_api_objects_plan(db, str(instance_id), _json_config(row["config"]))
+        chosen = http_api_sharing.objects_to_create(plan, body.objects, restore_missing=body.restore_missing)
+        created, errors = await _create_http_api_objects(chosen, instance_id, principal, db)
+        result = HttpApiObjectsResult(
+            objects=await _http_api_objects_plan(db, str(instance_id), _json_config(row["config"])), created=created, errors=errors
+        )
+    _bulk_mutation_result(request, count=created, payload=body.model_dump(), errors=errors)
     return result
 
 

@@ -835,7 +835,14 @@
         "boolean": "Boolean (on/off)",
         "number": "Zahl",
         "string": "Text"
-      }
+      },
+      "httpApiSection": "HTTP-API",
+      "httpApiNoProfile": "Die Instanz hat kein gültiges Profil.",
+      "httpApiCapability": "Fähigkeit",
+      "httpApiSelectCapability": "Fähigkeit wählen…",
+      "httpApiPollHint": "Liest alle {seconds} s; Richtung: Lesen.",
+      "httpApiCommandHint": "Sendet den geschriebenen Wert; Richtung: Schreiben.",
+      "httpApiDefault": "Standard ({value})"
     },
     "knx": {
       "scan": {
@@ -1414,7 +1421,11 @@
       "streamSourceNoHost": "Kein Host konfiguriert",
       "streamSourceConnected": "Verbunden",
       "streamSourceDisconnected": "Getrennt",
-      "streamSourceUnreachable": "Nicht erreichbar: {error}"
+      "streamSourceUnreachable": "Nicht erreichbar: {error}",
+      "httpApiInvalidConfig": "Ungültiges Profil oder ungültige Instanzdaten",
+      "httpApiCapabilityErrors": "{count} Fähigkeit(en) mit Fehler: {capabilities} — {error}",
+      "httpApiBindingIssues": "{count} ungültige Verknüpfung(en): {examples}",
+      "httpApiReady": "Profil {profile} {version}"
     },
     "testResult": {
       "typeNotRegistered": "Adapter-Typ '{type}' nicht registriert",
@@ -1641,6 +1652,115 @@
         "silent": "Keine Antwort von Unit-ID: {units}",
         "untested": "Nicht geprüft, Unit-ID: {units}"
       }
+    },
+    "httpApi": {
+      "baseUrl": "Basis-URL",
+      "baseUrlHint": "Ziel aller Anfragen, z. B. https://api.tibber.com. Das Profil hängt nur Pfade an; ein Gerät im lokalen Netz braucht einen Eintrag in der URL Target Allowlist.",
+      "verifyTls": "TLS-Zertifikat prüfen",
+      "profile": "Profil",
+      "loadFile": "Datei laden",
+      "profilePlaceholder": "Profil als JSON einfügen",
+      "profileInvalidJson": "Kein gültiges JSON: {error}",
+      "profileHint": "Das Profil beschreibt Anmeldung, Anfragen und Werte. Der Server prüft es beim Speichern.",
+      "author": "von {author}",
+      "kindPoll": "Lesen",
+      "kindCommand": "Befehl",
+      "instanceFields": "Instanzdaten",
+      "secretHint": "Geheim: wird nur hier gespeichert, nie ins Profil übernommen und in Logs ausgeblendet.",
+      "sharing": {
+        "open": "Profil & Objekte",
+        "openTitle": "Objekte aus dem Profil anlegen, Profil exportieren oder ein anderes übernehmen",
+        "modalTitle": "Profil & Objekte – {name}",
+        "objectsTitle": "Objekte",
+        "objectsHint": "Das Profil schlägt Datenpunkte mit fertiger Verknüpfung vor. Vorhandene bleiben unberührt, auch wenn du sie umbenannt oder deaktiviert hast.",
+        "noObjects": "Das Profil schlägt keine Objekte vor.",
+        "restoreMissing": "Gelöschte Objekte wiederherstellen",
+        "createObjects": "{n} Objekte anlegen",
+        "created": "{n} Objekte angelegt.",
+        "profileTitle": "Profil teilen",
+        "exportHint": "Der Export enthält nur das Profil: keine Basis-URL, keine Zugangsdaten, keine Instanzwerte.",
+        "export": "Profil exportieren",
+        "import": "Profil importieren",
+        "capabilities": "Fähigkeiten",
+        "versionUpdate": "{from} → {to}",
+        "affectedHint": "{n} Verknüpfungen passen nicht mehr zum neuen Profil. Sie bleiben bestehen, liefern aber nichts mehr.",
+        "confirmRemoved": "Verstanden, Profil trotzdem übernehmen",
+        "missingValues": "Neue Instanzdaten",
+        "apply": "Profil übernehmen und {n} Objekte anlegen",
+        "loadError": "Objekte konnten nicht geladen werden",
+        "createError": "Objekte konnten nicht angelegt werden",
+        "exportError": "Export fehlgeschlagen",
+        "previewError": "Profil konnte nicht geprüft werden",
+        "applyError": "Profil konnte nicht übernommen werden",
+        "status": {
+          "new": "Neu",
+          "exists": "Vorhanden",
+          "deleted": "Gelöscht"
+        },
+        "change": {
+          "new": "Neu",
+          "changed": "Geändert",
+          "unchanged": "Unverändert",
+          "removed": "Entfällt"
+        },
+        "error": {
+          "secretInProfile": "Export abgebrochen: ein Geheimnis der Instanz steht im Profil ({where}). Entferne es und verwende ein geheimes Instanzfeld.",
+          "baseUrlInProfile": "Export abgebrochen: die Basis-URL der Instanz steht im Profil ({where}).",
+          "authorMissing": "Export abgebrochen: das Profil braucht einen Autor.",
+          "invalidProfile": "Export abgebrochen: die Instanz hat kein gültiges Profil.",
+          "capabilitiesInUse": "Verknüpfungen passen nicht mehr zum neuen Profil. Bestätige das zuerst.",
+          "secretInFixtures": "Export abgebrochen: ein Geheimnis der Instanz steht in den Testdaten ({where}).",
+          "baseUrlInFixtures": "Export abgebrochen: die Basis-URL der Instanz steht in den Testdaten ({where}).",
+          "fixturesTooLarge": "Export abgebrochen: die Testdaten sind mit {size} Bytes größer als die erlaubten {limit} Bytes. Entferne Verknüpfungen auf Fähigkeiten mit großen Antworten oder kürze die Antworten im Profil.",
+          "fixturesTooManyAnswers": "Export abgebrochen: die Testdaten haben {count} Antworten, mehr als die erlaubten {limit}. Entferne Verknüpfungen, die dieselbe Fähigkeit mit verschiedenen Parametern abfragen.",
+          "catalogDisabled": "Der Katalog ist abgeschaltet.",
+          "targetBlocked": "Der Katalog-Server ist nicht erlaubt ({host}).",
+          "httpError": "Der Katalog-Server antwortet mit HTTP {status}.",
+          "tooLarge": "Die Antwort des Katalogs ist zu groß.",
+          "unreachable": "Der Katalog-Server ist nicht erreichbar.",
+          "invalidIndex": "Der Index des Katalogs ist ungültig.",
+          "unknownEntry": "Der Katalog hat keinen Eintrag {id}.",
+          "incompatible": "Dieses Profil braucht eine neuere OBS-Version.",
+          "hashMismatch": "Das Profil {id} passt nicht zur Prüfsumme im Index und wurde nicht übernommen.",
+          "invalidCatalogProfile": "Das Profil {id} im Katalog ist ungültig.",
+          "indexMismatch": "Profil und Index des Katalogs nennen verschiedene Versionen.",
+          "entryChanged": "Der Eintrag {id} hat sich im Katalog inzwischen geändert. Öffne die Vorschau neu.",
+          "notTheCatalogProfile": "Das Profil ist nicht das des Katalogeintrags {id}."
+        },
+        "capabilityMissing": "Fähigkeit fehlt",
+        "capabilityMissingTitle": "Das Profil der Instanz hat die Fähigkeit „{capability}“ nicht mehr: die Verknüpfung liefert nichts."
+      },
+      "catalog": {
+        "open": "Aus Katalog",
+        "title": "Profil-Katalog",
+        "refresh": "Neu laden",
+        "settings": "Einstellungen",
+        "enabled": "Katalog verwenden",
+        "url": "Index-URL",
+        "urlHint": "Voreingestellt ist der Katalog der Community. Ein Fork oder ein interner Katalog geht ebenso, nur über https.",
+        "disabled": "Der Katalog ist abgeschaltet. Profile lassen sich weiterhin als Datei importieren.",
+        "search": "Hersteller, Gerät oder Autor suchen",
+        "empty": "Kein passendes Profil im Katalog.",
+        "incompatible": "Neuere OBS-Version nötig",
+        "updateAvailable": "Update verfügbar (installiert: {version})",
+        "installed": "Installiert",
+        "modified": "Lokal geändert",
+        "preview": "Vorschau",
+        "fromCatalog": "Aus dem Katalog",
+        "loadError": "Katalog konnte nicht geladen werden",
+        "settingsLoadError": "Einstellungen konnten nicht geladen werden",
+        "settingsError": "Einstellungen konnten nicht gespeichert werden",
+        "picked": "Aus dem Katalog: {id}. Beim Speichern prüft OBS den Eintrag.",
+        "origin": "Aus dem Katalog: {id} {version}"
+      },
+      "fixtures": {
+        "export": "Testdaten exportieren",
+        "hint": "Die letzten Antworten der Instanz, beschnitten auf die Werte, die das Profil liest. Alles andere, etwa Seriennummer oder IP-Adressen des Geräts, ist entfernt. Lege die Datei als fixtures.json neben das Profil, wenn du es im Katalog einreichst.",
+        "missing": "Noch keine Antwort gespeichert für: {capabilities}",
+        "download": "Herunterladen",
+        "error": "Testdaten konnten nicht exportiert werden"
+      },
+      "profileDraftInvalid": "Das Profil im Formular ist kein gültiges JSON. Korrigiere oder leere es, bevor du speicherst."
     }
   },
   "history": {
@@ -2305,7 +2425,8 @@
       "avg": "∅",
       "date": "Datum",
       "time": "Zeit",
-      "custom": "Benutzerdefiniert"
+      "custom": "Benutzerdefiniert",
+      "unix_s": "Unixzeit (s)"
     },
     "summary": {
       "inputs": "{n} Eingänge",
@@ -3220,7 +3341,7 @@
       }
     },
     "nodeDescriptions": {
-      "datetime": "Gibt aktuelles Datum und Uhrzeit in der konfigurierten Zeitzone und im gewählten Format aus.",
+      "datetime": "Gibt Datum und Uhrzeit in der konfigurierten Zeitzone sowie die Unixzeit in Sekunden aus.",
       "const_value": "Gibt einen festen Wert aus — Zahl, Bool oder Text. Nützlich als Schwellwert oder Referenz.",
       "comment": "Freier Mehrzeilen-Text zur Dokumentation direkt auf dem Graph-Canvas. Rein visuell, hat keinen Effekt auf die Ausführung.",
       "and": "Ausgang ist true wenn ALLE Eingänge true sind. Eingänge (2–30) und Ausgang einzeln negierbar.",

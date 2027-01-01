@@ -418,6 +418,346 @@ Creating and rotating a binding, on the other hand, stays an ordinary configurat
 it requires write permission (role *operator*) on the adapter instance and is only possible
 with a user login, never with an API key.
 
+## HTTP API: connect devices and services through a profile {#adapters-http-api}
+
+The **HTTP_API** adapter type connects an HTTP API without a dedicated adapter. A
+**profile** describes what the API offers: how OBS signs in, which requests exist and where
+the value sits in the answer. Typical examples are electricity prices (Tibber), PV forecasts
+or a device with a REST interface.
+
+An instance consists of a **profile and instance data**. The profile can be shared and never
+holds credentials. The instance data (base URL, token, password) stays on this server.
+
+### Set up an instance
+
+| Field | Meaning |
+|---|---|
+| **Base URL** | Target of every request, e.g. `https://api.tibber.com`. It may contain a path prefix, but no credentials, query or fragment. |
+| **Verify TLS certificate** | Turn off only for devices with a self-signed certificate. |
+| **Profile** | The profile as JSON, pasted or loaded from a file. The server checks it on save. |
+| **Instance data** | The fields the profile asks for. Secret fields appear as password fields. |
+
+Every target passes the same check as the API client: a device on the local network or on
+`localhost` needs an entry in the **URL Target Allowlist** under *Settings → Security*.
+
+### Structure of a profile
+
+```json
+{
+  "schema": 1,
+  "name": "Tibber",
+  "version": "1.0",
+  "author": "Example",
+  "instance_fields": { "token": { "secret": true, "label": "API token" } },
+  "auth": { "type": "bearer", "token": "${instance.token}" },
+  "capabilities": {
+    "price": {
+      "kind": "poll",
+      "label": "Current electricity price",
+      "request": {
+        "method": "POST",
+        "path": "/v1-beta/gql",
+        "body": { "query": "{ viewer { homes { currentSubscription { priceInfo { current { total } } } } } }" }
+      },
+      "value": "data.viewer.homes[0].currentSubscription.priceInfo.current.total",
+      "interval_s": 900,
+      "data_type": "FLOAT",
+      "unit": "CHF/kWh"
+    }
+  }
+}
+```
+
+- **`instance_fields`**: fields of the instance, with `type` (`string`, `integer`, `number`,
+  `boolean`), `secret`, `required`, `default`, `label` and `description`. A secret field has
+  no default.
+- **`auth`**: `none`, `basic` (user and password), `bearer` (token) or `api_key` with
+  `location` `header`, `query` or `path`. A credential must reference a secret instance field.
+  With `path` the path carries the key itself, e.g. `"/${instance.key}/estimate"`.
+- **`binding_fields`**: parameters a binding sets, e.g. a relay number, optionally with
+  `options`.
+- **`capabilities`**: a capability is either `poll` (read) or `command` (write). `request`
+  holds `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`, `headers` and, for
+  `POST`, `PUT` and `PATCH`, a fixed JSON `body`. Header values consist of ASCII characters only,
+  also once the placeholders are filled in.
+- **For `poll` only**:
+  - `value`: path to the value, in the same notation as the *JSON Extractor* block, e.g.
+    `items[0].price`. Empty means the whole answer.
+  - `interval_s`: poll interval, at least 60 s.
+  - `response`: `json` or `text`.
+  - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` or `STRING`.
+  - `unit`: unit of the value.
+  - `current_slot`: instead of `value`, the current entry of a time series, see below.
+- **`objects`**: proposed objects, see
+  [Share and update profiles](#adapters-http-api-sharing).
+
+**Placeholders.** The only dynamic parts are `${instance.<field>}`, `${binding.<field>}`, in a
+command `${value}` (the written value), and in value paths and query values `${date.today}`
+and `${date.tomorrow}` (the date in the time zone from *Settings*, e.g. `2026-12-25`).
+Placeholders are inserted as values and never
+evaluated. A placeholder that is the whole JSON string of a body value keeps its type:
+`{"on": "${value}"}` sends `{"on": true}`.
+
+**What a profile cannot do.** A path starts with `/` and has no host, query, `..` segments or
+`//`. OBS sets the `Host` and `Authorization` headers and the transport headers itself. There
+is no code, no expression and no file loaded from elsewhere.
+
+### Time series: the current entry
+
+Electricity price and PV forecast APIs answer with a time series. The current value is the
+entry whose **slot** holds the current time. For this, a `poll` capability has a
+`current_slot` instead of `value`:
+
+```json
+"current_slot": {
+  "series": "prices",
+  "value": "feed_in[0].value",
+  "slot": { "start": "start_timestamp", "end": "end_timestamp" }
+}
+```
+
+- **`series`**: path to the list or object of entries. Up to four paths in a list are read one
+  after another, e.g. Tibber's `today` and `tomorrow`. If one of them is missing from the answer,
+  the others count; it is an error only when none is there.
+- **`value`**: path within the entry. Empty means the entry itself.
+- **`slot`**, in one of three forms:
+
+| Form | Example | Slot |
+|---|---|---|
+| `start` and `end` | BKW: `{"start": "start_timestamp", "end": "end_timestamp"}` | from start to end |
+| `start` or `end` with `duration` or `duration_field` | Tibber: `{"start": "startsAt", "duration": "PT1H"}`, Solcast: `{"end": "period_end", "duration_field": "period"}` | a fixed duration or one from the entry, from the start or up to the end |
+| `keys` | forecast.solar: `{"keys": true}` with `"series": "result.watts"` | the object's keys are the times, a slot lasts until the next key |
+
+Times may be ISO 8601 with or without offset, or epoch in seconds or milliseconds. A time
+without offset is in the time zone from *Settings*; restart the instance after changing it
+there. A duration is ISO 8601 (`PT15M`, `PT1H`, `P1D`) or a number of seconds. The start
+belongs to the slot, the end does not. The last key of the `keys` form opens no slot. With
+several objects (e.g. `["today", "tomorrow"]`) each counts on its own: its last key reaches the
+first key of the next object only if the gap between them is at most its own last step. A wider
+gap stays a gap.
+
+If `value` points to a list or an object instead of a single value, e.g. `result.watts`, the
+whole time series is delivered as JSON. Use an object of type `UNKNOWN` for it, or `data_type`
+`STRING` for the JSON text.
+
+### Create a binding
+
+On the object under **Bindings**, choose the HTTP API instance and a **capability**. The
+capability decides the direction: `poll` reads, `command` writes. Formula and value mapping on
+the *Transformation* tab work as with other adapters.
+
+### Polling, cache and errors
+
+- Bindings on the same capability with the same parameters share **one** request.
+- When several capabilities send the same request at the same time, e.g. several values of a
+  device's status file, OBS sends it only **once** and reads every value from that answer.
+- An instance sends **one request after the other**, never several at once. Small devices on
+  the local network often refuse a second connection while the first is open.
+- The last answer of every capability is stored and **survives a restart**. After a start, OBS
+  first delivers the stored value and asks again only when the interval has passed. A restart
+  thus spends none of the API's quota.
+- **Errors**:
+  - After an error OBS waits 60 s, then twice as long each time, at most one interval.
+  - On `429`, `Retry-After` applies, at least one interval. The wait also holds when bindings
+    are added or changed.
+  - Redirects are not followed.
+  - An answer may be at most 1 MB.
+- If a new fetch fails, the object keeps its last value. If an answer does not fit the value
+  path or the data type, the value is reported as *bad*. This includes a number that gives no
+  finite decimal number, such as `1e999` for `FLOAT`; the next fetch follows as usual.
+- OBS evaluates **time series** again at every slot boundary, and value paths with `${date.*}`
+  at midnight, both without a new request. A new request still follows only the interval.
+- When the request itself names a date (`${date.*}` in `query`), its answer holds for that date,
+  also when it arrives after midnight, and at every later evaluation, e.g. at a slot boundary or
+  after a restart.
+- If no slot holds the current time, e.g. because the stored answer is out of date or the
+  series has a gap, OBS makes up no value: the object keeps its last value, and the status names
+  the capability with "no current data". With forecast.solar this happens at night before the
+  first entry of a day.
+- The instance status names the affected capabilities. A capability stays there while one of its
+  requests fails, even when the same capability answers with other parameters. Secret values
+  appear neither there nor in the log or the support package.
+
+## HTTP API: share and update profiles {#adapters-http-api-sharing}
+
+Under **Adapters**, **Profile & objects** on an HTTP API instance opens a dialog for three
+tasks: creating objects from the profile, exporting the profile and importing another one.
+
+### Objects in a profile
+
+A profile can propose ready objects under `objects`. Each names a `capability`, a `name` and
+optionally `data_type`, `unit`, `tags`, `params` (the values of the `binding_fields`),
+`value_formula` and `value_map`. Creating them makes one datapoint per object with a binding to
+the capability; the direction follows from the capability.
+
+```json
+{
+  "schema": 1,
+  "name": "Shelly Pro 2",
+  "version": "1.0",
+  "author": "Example",
+  "description": "Two relays with power metering, local RPC API without password",
+  "binding_fields": {
+    "relay": { "type": "integer", "options": [0, 1], "default": 0, "label": "Channel" }
+  },
+  "capabilities": {
+    "power": {
+      "kind": "poll",
+      "label": "Power",
+      "request": { "path": "/rpc/Switch.GetStatus", "query": { "id": "${binding.relay}" } },
+      "value": "apower",
+      "interval_s": 60,
+      "data_type": "FLOAT",
+      "unit": "W"
+    },
+    "switch": {
+      "kind": "command",
+      "label": "Switch",
+      "request": { "method": "POST", "path": "/rpc/Switch.Set", "body": { "id": "${binding.relay}", "on": "${value}" } }
+    }
+  },
+  "objects": {
+    "power_1": { "capability": "power", "name": "Power channel 1", "data_type": "FLOAT", "unit": "W", "params": { "relay": 0 }, "tags": ["energy"] },
+    "power_2": { "capability": "power", "name": "Power channel 2", "data_type": "FLOAT", "unit": "W", "params": { "relay": 1 }, "tags": ["energy"] },
+    "switch_1": { "capability": "switch", "name": "Relay channel 1", "data_type": "BOOLEAN", "params": { "relay": 0 } },
+    "switch_2": { "capability": "switch", "name": "Relay channel 2", "data_type": "BOOLEAN", "params": { "relay": 1 } }
+  }
+}
+```
+
+- On the **first** creation every object is proposed.
+- OBS remembers which objects it created. An existing object stays untouched, even if you
+  renamed or moved it or disabled its binding. A binding you made yourself on the same
+  capability with the same parameters counts as existing too.
+- A **deleted** object only comes back if you choose *Restore deleted objects*. If only its
+  binding was deleted, the existing DataPoint gets it back; logic and Visu that use it keep
+  working.
+- A user with the `operator` role on the instance may create objects without being an admin.
+
+### Export a profile
+
+**Export profile** downloads `<name>-<version>.json`. The file holds the profile only: no base
+URL, no values of the instance fields and no credentials. The export aborts if
+
+- a secret value of the instance is in the profile, e.g. a token in the description or written
+  into a path. Remove the value and put it in through a secret instance field,
+- the instance's base URL is in the profile, or
+- the profile has no `author`.
+
+The message names the place in the profile, never the value.
+
+### Import and update a profile
+
+**Import profile** reads a JSON file and shows a preview before anything changes. Only admins
+may do this, as the profile decides what the instance sends. The preview shows
+
+- name, version and author, and for an update the previous version,
+- every capability with method, path, query fields and interval, marked *New*, *Changed*,
+  *Unchanged* or *Removed*,
+- instance fields the new profile requires that have no value yet, or whose stored value it no
+  longer accepts (e.g. text in a field that is now a number). A field with a default or an
+  optional field may stay empty; it then takes the profile's default or no value,
+- the profile's objects, and
+- bindings the new profile no longer accepts: their capability is removed or has another
+  direction, or a parameter is no longer allowed (e.g. a channel that drops out of the options).
+  Likewise bindings whose target moves because they leave a parameter to its default and the new
+  profile has another default.
+
+A profile is checked as strictly on import as when the instance is saved: a path with a host,
+a hard-coded credential, an interval below 60 s, unknown fields or an oversized profile are
+refused.
+
+An **update** keeps the instance's base URL and existing values; values of fields the new
+profile no longer has are dropped. New objects are offered, not created automatically, also when
+no object was created from the previous profile yet. Bindings the new profile no longer accepts
+stay but deliver nothing. This has to be confirmed before taking the profile over; the preview
+gives the reason for each. If the capability is gone, the binding is then marked **Capability
+missing** on its object. An active
+instance restarts after the profile is taken over.
+
+## HTTP API: profile catalog and test data {#adapters-http-api-catalog}
+
+Users write profiles for users; the OBS team does not maintain them itself. They live in the
+community repository
+[open-bridge-project/openbridgeserver-profiles](https://github.com/open-bridge-project/openbridgeserver-profiles).
+You share a profile of your own in one of three ways:
+
+1. hand on the file, which others take over with **Import profile**;
+2. send it with the **Submit a profile** form in the repository, no Git needed; the team turns
+   it into a pull request;
+3. open a pull request in the repository yourself.
+
+### Take a profile from the catalog
+
+**From catalog** lists the catalog's profiles, searchable by manufacturer, device or author. Only
+admins can use it. The button is in two places:
+
+- **When you create or edit an instance**, next to **Load file**: **Preview** puts the profile
+  into the form. OBS checks the catalog entry again when you save.
+- **In the Profile & objects dialog** of an existing instance: **Preview** shows the same preview
+  as a file import, and nothing changes before you confirm. This is the way to update.
+
+- OBS fetches the catalog itself, not the browser, and only when someone opens it. OBS never
+  asks in the background.
+- A profile is taken over only if its checksum (SHA-256) matches the catalog index. Then every
+  check of the file import applies.
+- A profile whose schema version this OBS does not know is marked **Needs a newer OBS** and
+  cannot be taken over.
+- The instance remembers which catalog entry its profile came from. When the catalog has a
+  newer version, the entry shows **Update available**. Nothing is ever updated on its own; an
+  update goes through the same preview as above. **Changed locally** means the instance's
+  profile was edited after it was taken over.
+
+Under **Settings** an admin switches the catalog off, for example on an installation without
+internet access, or sets another index URL, such as a fork or an internal catalog. The URL must
+start with `https://`. The file import always works, also with the catalog switched off.
+
+### Export test data
+
+So that the check in the repository can see that every object finds its value, a submitted
+profile comes with a `fixtures.json` of recorded device answers. **Export test data** builds it
+from the instance's last answers and shows it before the download.
+
+The answers are **trimmed to the values the profile reads**. Everything else is removed, such
+as the device's serial number, IP addresses or wireless network name. Like the profile export,
+the export stops when a secret value of the instance or the base URL is in it. For capabilities
+whose answer OBS has not stored yet, the preview names them; let the instance poll once and
+export again. The same goes for a stored answer to an earlier form of the request, e.g. after
+you changed the path, query or body in the profile, and for a value path the instance can no
+longer build, e.g. because the optional field in it is empty.
+
+If a value path uses an instance field such as `${instance.meter}`, its value goes into the test
+data under `instance`, so the check reads the answers the way your instance does. Secret fields
+never go in. The file may have at most 2,000,000 bytes and at most 256 answers, one per
+capability and set of parameters; if it gets larger, the export stops and names the size or the
+number of answers.
+
+Each answer carries under `fetched_at` the time its request was made for. If OBS last read it for
+another time, that time is under `evaluated_at`: a request for the 25th, sent a moment before
+midnight and answered after it, gives the slot after midnight, and a stored series gives its next
+slot at a later slot boundary without a new request. The check reads the answer for the same two
+times.
+
+### Layout of the repository
+
+```
+profiles/<manufacturer>/<device>/
+    profile.json      # the exported profile
+    fixtures.json     # the exported test data
+    README.md         # device, tested firmware, notes
+index.json            # generated by CI, never by hand
+```
+
+CI checks every profile with OBS itself:
+
+```bash
+python -m obs.adapters.http_api.check profile.json --fixtures fixtures.json
+```
+
+It checks the profile as the import does and evaluates every object against the test data. The
+exit code is not 0 when anything fails, so you can also check a profile locally before you
+submit it.
+
 ## MESSAGE: Pushover options {#adapters-message-pushover}
 
 When a MESSAGE binding or the **Notification** logic block has at least one Pushover target

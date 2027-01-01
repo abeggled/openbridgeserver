@@ -73,6 +73,11 @@
               :schema="newSchema"
               v-model="newForm.config"
             />
+            <HttpApiConfigForm
+              v-else-if="newForm.adapter_type === 'HTTP_API'"
+              v-model="newForm.config"
+              @invalid="invalidProfiles.new = $event"
+            />
             <template v-else>
               <SchemaForm
                 :schema="newSchema"
@@ -198,6 +203,11 @@
                 :schema="schemas[a.adapter_type]"
                 v-model="drafts[a.id].config"
               />
+              <HttpApiConfigForm
+                v-else-if="a.adapter_type === 'HTTP_API'"
+                v-model="drafts[a.id].config"
+                @invalid="invalidProfiles[a.id] = $event"
+              />
               <template v-else>
                 <SchemaForm
                   :schema="schemas[a.adapter_type]"
@@ -272,6 +282,10 @@
             <button v-if="a.adapter_type === 'HOME_ASSISTANT'" @click="openHaImport(a)" class="btn-secondary btn-sm" :disabled="!a.connected"
               :title="$t('adapters.homeassistant.importTitle')" data-testid="btn-ha-import">
               {{ $t('adapters.importBtn') }}
+            </button>
+            <button v-if="a.adapter_type === 'HTTP_API'" @click="openHttpApiSharing(a)" class="btn-secondary btn-sm"
+              :title="$t('adapters.httpApi.sharing.openTitle')" data-testid="btn-http-api-sharing">
+              {{ $t('adapters.httpApi.sharing.open') }}
             </button>
             <button v-if="a.adapter_type === 'ANWESENHEITSSIMULATION'" @click="openAnwesenheitSelector(a)" class="btn-secondary btn-sm"
               :title="$t('adapters.manageObjectsTitle')">
@@ -357,6 +371,10 @@
 
     <Modal v-model="haImportOpen" :title="haImportInstance ? $t('adapters.homeassistant.modalTitleFull', { name: haImportInstance.name }) : $t('adapters.homeassistant.modalTitle')" max-width="2xl" resizable>
       <HomeAssistantImport v-if="haImportInstance" :key="haImportInstance.id" :instance="haImportInstance" />
+    </Modal>
+
+    <Modal v-model="httpApiSharingOpen" :title="httpApiSharingInstance ? $t('adapters.httpApi.sharing.modalTitle', { name: httpApiSharingInstance.name }) : ''" max-width="2xl" resizable>
+      <HttpApiProfileSharing v-if="httpApiSharingInstance" :key="httpApiSharingInstance.id" :instance="httpApiSharingInstance" :is-admin="auth.isAdmin" @changed="refreshInstances()" />
     </Modal>
 
     <Modal v-model="importOpen" :title="importInstance ? $t('adapters.iobroker.modalTitleFull', { name: importInstance.name }) : $t('adapters.iobroker.modalTitle')" max-width="2xl" resizable>
@@ -455,8 +473,11 @@ import AnwesenheitConfigForm from '@/components/adapters/AnwesenheitConfigForm.v
 import KnxConfigForm        from '@/components/adapters/KnxConfigForm.vue'
 import MessageConfigForm    from '@/components/adapters/MessageConfigForm.vue'
 import ModbusTcpConfigForm  from '@/components/adapters/ModbusTcpConfigForm.vue'
+import HttpApiConfigForm    from '@/components/adapters/HttpApiConfigForm.vue'
 import ModbusUnitCheck      from '@/components/adapters/ModbusUnitCheck.vue'
 import HomeAssistantImport  from '@/components/adapters/HomeAssistantImport.vue'
+import HttpApiProfileSharing from '@/components/adapters/HttpApiProfileSharing.vue'
+import { httpApiErrorText } from '@/utils/httpApiProfile'
 import Modal         from '@/components/ui/Modal.vue'
 import { adapterDotClass as dotClass, adapterBadgeVariant as statusBadgeVariant, adapterStatusLabel as statusLabel, adapterStatusDetailText } from '@/utils/adapterStatus'
 
@@ -519,6 +540,8 @@ const newForm           = reactive({ adapter_type: '', name: '', config: {} })
 const newSchema         = ref(null)
 const schemaLoading     = ref(false)
 const createError       = ref(null)
+// HTTP_API forms whose visible profile draft is no JSON (key: 'new' or the instance id)
+const invalidProfiles   = reactive({})
 
 // Löschen
 const deleteTarget      = ref(null)
@@ -558,6 +581,15 @@ const haImportInstance = ref(null)
 function openHaImport(a) {
   haImportInstance.value = a
   haImportOpen.value = true
+}
+
+// HTTP_API: objects of the profile, export and import/update (#1617)
+const httpApiSharingOpen = ref(false)
+const httpApiSharingInstance = ref(null)
+
+function openHttpApiSharing(a) {
+  httpApiSharingInstance.value = a
+  httpApiSharingOpen.value = true
 }
 
 // ioBroker Import
@@ -699,13 +731,18 @@ async function submitCreate() {
     createError.value = t('adapters.createValidation')
     return
   }
+  if (invalidProfiles.new) {
+    createError.value = t('adapters.httpApi.profileDraftInvalid')
+    return
+  }
   creating.value = 'saving'
   try {
     const inst = await store.createInstance(newForm.adapter_type, newForm.name.trim(), newForm.config)
     drafts[inst.id] = { name: inst.name, config: { ...inst.config }, enabled: inst.enabled }
     creating.value = false
   } catch (e) {
-    createError.value = e.response?.data?.detail ?? t('adapters.createError')
+    // A structured error of the HTTP_API catalog (e.g. entryChanged) in words (review #1629).
+    createError.value = httpApiErrorText(e, t, 'adapters.createError')
     creating.value = true
   }
 }
@@ -735,8 +772,13 @@ function onScanFailure(a, failure) {
 // ---------- Speichern ----------
 
 async function saveInstance(a) {
-  busy[a.id] = 'save'
   delete feedback[a.id]
+  if (invalidProfiles[a.id]) {
+    // Saving now would store the previous profile and report success.
+    feedback[a.id] = { success: false, detail: t('adapters.httpApi.profileDraftInvalid') }
+    return
+  }
+  busy[a.id] = 'save'
   try {
     // Fields in fieldsEditedOutsideDraft() are edited outside this form (e.g. onewire
     // aliases via the binding-form sensor scan) and can have changed on the backend
@@ -762,7 +804,7 @@ async function saveInstance(a) {
     if (a.adapter_type === 'ANWESENHEITSSIMULATION') loadAnwesenheitHealth(a)
     await refreshInstances()
   } catch (e) {
-    feedback[a.id] = { success: false, detail: e.response?.data?.detail ?? t('common.error') }
+    feedback[a.id] = { success: false, detail: httpApiErrorText(e, t, 'common.error') }
   } finally {
     busy[a.id] = null
   }

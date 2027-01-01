@@ -46,6 +46,8 @@ ORIGIN_IOBROKER_STATE = "iobroker_state"
 # The topic the message arrived on; the publishing client is not known to a subscriber.
 ORIGIN_MQTT_TOPIC = "mqtt_topic"
 ORIGIN_WEBHOOK_SLUG = "webhook_slug"
+# HTTP_API (#1615): ``<host>#<capability>`` of the polled profile capability.
+ORIGIN_HTTP_API_CAPABILITY = "http_api_capability"
 ORIGIN_LOGIC_GRAPH = "logic_graph"
 
 

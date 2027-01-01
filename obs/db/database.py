@@ -1577,6 +1577,43 @@ async def _migration_v60_knx_imported_dpts(conn: aiosqlite.Connection) -> None:
     await _create_internal_ga_triggers(conn, (("knx_imported_dpts", "address"),))
 
 
+_MIGRATION_V61_HTTP_API_RESPONSE_CACHE = """
+CREATE TABLE IF NOT EXISTS http_api_response_cache (
+    instance_id TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    cache_key   TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    fetched_at  REAL NOT NULL,
+    body        BLOB NOT NULL,
+    PRIMARY KEY (instance_id, cache_key)
+);
+"""
+
+# Which DataPoint an HTTP_API instance created for which object of its profile (#1617).
+# No foreign key to the DataPoint or the binding: the row outlives them, so an
+# object the user deleted is known as deleted and not created again.
+_MIGRATION_V62_HTTP_API_PROFILE_OBJECTS = """
+CREATE TABLE IF NOT EXISTS http_api_profile_objects (
+    instance_id  TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    object_id    TEXT NOT NULL,
+    datapoint_id TEXT NOT NULL,
+    binding_id   TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (instance_id, object_id)
+);
+"""
+
+
+# The time the poll read a stored HTTP_API answer for, beside the time its request was made for (#1627).
+# A dated request sent before midnight and answered after it is read for the new slot: the test data
+# export needs both times. NULL: read for the time of its request, as rows stored before were (review #1629).
+async def _migration_v63_http_api_cache_evaluated_at(conn: aiosqlite.Connection) -> None:
+    # Only when missing: like every migration it may run again on a database that has it.
+    async with conn.execute("PRAGMA table_info(http_api_response_cache)") as cur:
+        columns = {row[1] for row in await cur.fetchall()}
+    if "evaluated_at" not in columns:
+        await conn.execute("ALTER TABLE http_api_response_cache ADD COLUMN evaluated_at REAL")
+
+
 async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tuple[tuple[str, str], ...]) -> None:
     from obs.adapters.knx.group_address import sql_is_internal_ga
 
@@ -1654,6 +1691,12 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (58, _migration_v58_cron_dialect),
     # V59 only existed on the development branch of #1313 and is skipped like V30/V31.
     (60, _migration_v60_knx_imported_dpts),
+    # HTTP_API adapter (#1615): the last answer per capability survives a restart.
+    (61, _MIGRATION_V61_HTTP_API_RESPONSE_CACHE),
+    # HTTP_API profile sharing (#1617): which objects an instance created from its profile.
+    (62, _MIGRATION_V62_HTTP_API_PROFILE_OBJECTS),
+    # HTTP_API test data (#1627): the time a stored answer was read for.
+    (63, _migration_v63_http_api_cache_evaluated_at),
 ]
 
 

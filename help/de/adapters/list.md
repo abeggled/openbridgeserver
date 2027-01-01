@@ -446,6 +446,359 @@ Das Anlegen und Rotieren einer Verknüpfung bleibt dagegen eine normale Konfigur
 sie verlangt Schreibrechte (Rolle *operator*) auf der Adapter-Instanz und ist nur mit einem
 Benutzer-Login möglich, nicht mit einem API-Key.
 
+## HTTP-API: Geräte und Dienste über ein Profil anbinden {#adapters-http-api}
+
+Der Adapter-Typ **HTTP_API** bindet eine HTTP-API an, ohne dass dafür ein eigener Adapter
+nötig ist. Was die API kann, beschreibt ein **Profil**: wie sich OBS anmeldet, welche Anfragen
+es gibt und wo in der Antwort der Wert steht. Typische Beispiele sind Strompreise (Tibber),
+PV-Prognosen oder ein Gerät mit REST-Schnittstelle.
+
+Eine Instanz besteht aus **Profil und Instanzdaten**. Das Profil lässt sich teilen und enthält
+nie Zugangsdaten. Die Instanzdaten (Basis-URL, Token, Passwort) bleiben auf diesem Server.
+
+### Instanz einrichten
+
+| Feld | Bedeutung |
+|---|---|
+| **Basis-URL** | Ziel aller Anfragen, z. B. `https://api.tibber.com`. Darf einen Pfad-Präfix enthalten, aber keine Zugangsdaten, keine Query und kein Fragment. |
+| **TLS-Zertifikat prüfen** | Nur für Geräte mit selbstsigniertem Zertifikat ausschalten. |
+| **Profil** | Das Profil als JSON, eingefügt oder aus einer Datei geladen. Der Server prüft es beim Speichern. |
+| **Instanzdaten** | Die Felder, die das Profil verlangt. Geheime Felder erscheinen als Passwortfeld. |
+
+Jedes Ziel durchläuft dieselbe Prüfung wie der API-Client: Ein Gerät im lokalen Netz oder auf
+`localhost` braucht einen Eintrag in der **URL Target Allowlist** unter *Einstellungen →
+Sicherheit*.
+
+### Aufbau eines Profils
+
+```json
+{
+  "schema": 1,
+  "name": "Tibber",
+  "version": "1.0",
+  "author": "Beispiel",
+  "instance_fields": { "token": { "secret": true, "label": "API-Token" } },
+  "auth": { "type": "bearer", "token": "${instance.token}" },
+  "capabilities": {
+    "price": {
+      "kind": "poll",
+      "label": "Strompreis aktuell",
+      "request": {
+        "method": "POST",
+        "path": "/v1-beta/gql",
+        "body": { "query": "{ viewer { homes { currentSubscription { priceInfo { current { total } } } } } }" }
+      },
+      "value": "data.viewer.homes[0].currentSubscription.priceInfo.current.total",
+      "interval_s": 900,
+      "data_type": "FLOAT",
+      "unit": "CHF/kWh"
+    }
+  }
+}
+```
+
+- **`instance_fields`**: Felder der Instanz, mit `type` (`string`, `integer`, `number`,
+  `boolean`), `secret`, `required`, `default`, `label` und `description`. Ein geheimes Feld
+  hat keinen Standardwert.
+- **`auth`**: `none`, `basic` (Benutzer und Passwort), `bearer` (Token) oder `api_key` mit
+  `location` `header`, `query` oder `path`. Ein Zugangsdatum muss auf ein geheimes Instanzfeld
+  verweisen. Bei `path` trägt der Pfad den Schlüssel selbst, z. B.
+  `"/${instance.key}/estimate"`.
+- **`binding_fields`**: Parameter, die eine Verknüpfung setzt, z. B. eine Relaisnummer, auf
+  Wunsch mit `options`.
+- **`capabilities`**: Eine Fähigkeit ist entweder `poll` (lesen) oder `command` (schreiben).
+  `request` enthält `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `path`, `query`,
+  `headers` und für `POST`, `PUT` und `PATCH` einen festen JSON-`body`. Header-Werte
+  bestehen nur aus ASCII-Zeichen, auch nach dem Einsetzen der Platzhalter.
+- **Nur bei `poll`**:
+  - `value`: Pfad zum Wert, in derselben Schreibweise wie beim Baustein *JSON Extractor*, z. B.
+    `items[0].price`. Leer bedeutet: die ganze Antwort.
+  - `interval_s`: Abfrageintervall, mindestens 60 s.
+  - `response`: `json` oder `text`.
+  - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` oder `STRING`.
+  - `unit`: Einheit des Werts.
+  - `current_slot`: statt `value` der aktuelle Eintrag einer Zeitreihe, siehe unten.
+- **`objects`**: Vorschläge für Objekte, siehe
+  [Profile teilen und aktualisieren](#adapters-http-api-sharing).
+
+**Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}`, in einem
+Befehl `${value}` (der geschriebene Wert) und in Wertpfaden und Query-Werten
+`${date.today}` und `${date.tomorrow}` (das Datum in der Zeitzone aus *Einstellungen*, z. B.
+`2026-12-25`). Platzhalter werden als Wert eingesetzt und nie
+ausgewertet. Steht ein Platzhalter allein in einem JSON-String des Bodys, behält der Wert
+seinen Typ: `{"on": "${value}"}` sendet `{"on": true}`.
+
+**Was ein Profil nicht darf.** Ein Pfad beginnt mit `/` und hat weder Host noch Query,
+`..`-Segmente oder `//`. Die Header `Host`, `Authorization` und die Transport-Header setzt
+OBS selbst. Code, Ausdrücke oder nachgeladene Dateien gibt es nicht.
+
+### Zeitreihen: der aktuelle Eintrag
+
+Strompreis- und PV-Prognose-APIs antworten mit einer Zeitreihe. Der aktuelle Wert ist der
+Eintrag, in dessen **Slot** die aktuelle Uhrzeit fällt. Dafür steht bei einer `poll`-Fähigkeit
+statt `value` ein `current_slot`:
+
+```json
+"current_slot": {
+  "series": "prices",
+  "value": "feed_in[0].value",
+  "slot": { "start": "start_timestamp", "end": "end_timestamp" }
+}
+```
+
+- **`series`**: Pfad zur Liste oder zum Objekt der Einträge. Bis zu vier Pfade als Liste werden
+  nacheinander gelesen, z. B. Tibbers `today` und `tomorrow`. Fehlt einer davon in der Antwort,
+  zählen die übrigen; ein Fehler ist es erst, wenn keiner da ist.
+- **`value`**: Pfad innerhalb des Eintrags. Leer bedeutet: der Eintrag selbst.
+- **`slot`**, in einer von drei Formen:
+
+| Form | Beispiel | Slot |
+|---|---|---|
+| `start` und `end` | BKW: `{"start": "start_timestamp", "end": "end_timestamp"}` | von Start bis Ende |
+| `start` oder `end` mit `duration` oder `duration_field` | Tibber: `{"start": "startsAt", "duration": "PT1H"}`, Solcast: `{"end": "period_end", "duration_field": "period"}` | feste Dauer oder Dauer aus dem Eintrag, ab dem Start oder bis zum Ende |
+| `keys` | forecast.solar: `{"keys": true}` bei `"series": "result.watts"` | die Schlüssel des Objekts sind die Zeiten, ein Slot reicht bis zum nächsten Schlüssel |
+
+Zeiten dürfen ISO 8601 mit oder ohne Offset sein oder Epoch in Sekunden oder Millisekunden. Eine
+Zeit ohne Offset gilt in der Zeitzone aus *Einstellungen*; nach einer Änderung dort die Instanz
+neu starten. Eine Dauer ist ISO 8601 (`PT15M`, `PT1H`, `P1D`) oder eine Zahl von Sekunden. Der
+Start gehört zum Slot, das Ende nicht. Beim letzten Schlüssel der Form `keys` beginnt kein Slot
+mehr. Bei mehreren Objekten (z. B. `["today", "tomorrow"]`) zählt jedes für sich: Sein letzter
+Schlüssel reicht nur dann bis zum ersten des nächsten Objekts, wenn die Lücke dazwischen höchstens
+so gross ist wie sein eigener letzter Schritt. Eine grössere Lücke bleibt eine Lücke.
+
+Zeigt `value` statt auf einen einzelnen Wert auf eine Liste oder ein Objekt, z. B.
+`result.watts`, wird die ganze Zeitreihe als JSON geliefert. Dafür eignet sich ein Objekt vom
+Typ `UNKNOWN`, oder `data_type` `STRING` für den JSON-Text.
+
+### Verknüpfung anlegen
+
+Am Objekt unter **Verknüpfungen** die HTTP-API-Instanz und eine **Fähigkeit** wählen. Die
+Richtung ergibt sich aus der Fähigkeit: `poll` liest, `command` schreibt. Formel und
+Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adaptern.
+
+### Abfragen, Zwischenspeicher und Fehler
+
+- Verknüpfungen auf dieselbe Fähigkeit mit denselben Parametern teilen sich **eine** Anfrage.
+- Fragen mehrere Fähigkeiten zur selben Zeit dieselbe Anfrage ab, etwa mehrere Werte aus
+  einer Statusdatei eines Geräts, schickt OBS sie nur **einmal** und liest alle Werte aus
+  derselben Antwort.
+- Eine Instanz schickt **eine Anfrage nach der anderen**, nie mehrere gleichzeitig. Kleine
+  Geräte im lokalen Netz lehnen eine zweite Verbindung oft ab, solange die erste offen ist.
+- Die letzte Antwort jeder Fähigkeit wird gespeichert und **übersteht einen Neustart**. Nach
+  dem Start liefert OBS zuerst den gespeicherten Wert und fragt erst nach Ablauf des
+  Intervalls neu ab. So verbraucht ein Neustart kein Kontingent der API.
+- **Fehler**:
+  - Nach einem Fehler wartet OBS 60 s, dann jeweils doppelt so lange, höchstens ein
+    Intervall.
+  - Bei `429` gilt `Retry-After`, mindestens ein Intervall. Die Wartezeit gilt auch dann
+    weiter, wenn Verknüpfungen hinzukommen oder sich ändern.
+  - Weiterleitungen werden nicht verfolgt.
+  - Eine Antwort darf höchstens 1 MB groß sein.
+- Scheitert ein erneuter Abruf, behält das Objekt seinen letzten Wert. Passt eine Antwort
+  nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet. Das gilt auch für eine
+  Zahl, die keine endliche Kommazahl ergibt, etwa `1e999` bei `FLOAT`; der nächste Abruf folgt
+  wie gewohnt.
+- **Zeitreihen** wertet OBS an jeder Slot-Grenze neu aus, und Wertpfade mit `${date.*}` um
+  Mitternacht, beides ohne neue Anfrage. Neu abgefragt wird weiterhin nur nach dem Intervall.
+- Nennt die Anfrage selbst ein Datum (`${date.*}` in `query`), gilt ihre Antwort für dieses
+  Datum, auch wenn sie erst nach Mitternacht eintrifft, und bei jeder späteren Auswertung, etwa
+  an einer Slot-Grenze oder nach einem Neustart.
+- Liegt die aktuelle Zeit in keinem Slot, etwa weil die gespeicherte Antwort veraltet ist oder
+  die Reihe eine Lücke hat, erfindet OBS keinen Wert: Das Objekt behält seinen letzten Wert,
+  und der Status nennt die Fähigkeit mit „no current data“. Bei forecast.solar ist das nachts
+  vor dem ersten Eintrag eines Tages der Fall.
+- Der Status der Instanz nennt die betroffenen Fähigkeiten. Eine Fähigkeit bleibt dort, solange
+  eine ihrer Anfragen scheitert, auch wenn dieselbe Fähigkeit mit anderen Parametern antwortet.
+  Geheime Werte erscheinen weder dort noch im Log oder im Support-Paket.
+
+## HTTP-API: Profile teilen und aktualisieren {#adapters-http-api-sharing}
+
+Unter **Adapter** öffnet **Profil & Objekte** an einer HTTP-API-Instanz einen Dialog mit drei
+Aufgaben: Objekte aus dem Profil anlegen, das Profil exportieren und ein anderes Profil
+importieren.
+
+### Objekte im Profil
+
+Ein Profil kann unter `objects` fertige Objekte vorschlagen. Jedes nennt eine `capability`,
+einen `name` und auf Wunsch `data_type`, `unit`, `tags`, `params` (die Werte der
+`binding_fields`), `value_formula` und `value_map`. Beim Anlegen entsteht pro Objekt ein
+Datenpunkt mit einer Verknüpfung auf die Fähigkeit; die Richtung ergibt sich aus der
+Fähigkeit.
+
+```json
+{
+  "schema": 1,
+  "name": "Shelly Pro 2",
+  "version": "1.0",
+  "author": "Beispiel",
+  "description": "Zwei Relais mit Leistungsmessung, lokale RPC-API ohne Passwort",
+  "binding_fields": {
+    "relay": { "type": "integer", "options": [0, 1], "default": 0, "label": "Kanal" }
+  },
+  "capabilities": {
+    "power": {
+      "kind": "poll",
+      "label": "Leistung",
+      "request": { "path": "/rpc/Switch.GetStatus", "query": { "id": "${binding.relay}" } },
+      "value": "apower",
+      "interval_s": 60,
+      "data_type": "FLOAT",
+      "unit": "W"
+    },
+    "switch": {
+      "kind": "command",
+      "label": "Schalten",
+      "request": { "method": "POST", "path": "/rpc/Switch.Set", "body": { "id": "${binding.relay}", "on": "${value}" } }
+    }
+  },
+  "objects": {
+    "power_1": { "capability": "power", "name": "Leistung Kanal 1", "data_type": "FLOAT", "unit": "W", "params": { "relay": 0 }, "tags": ["energie"] },
+    "power_2": { "capability": "power", "name": "Leistung Kanal 2", "data_type": "FLOAT", "unit": "W", "params": { "relay": 1 }, "tags": ["energie"] },
+    "switch_1": { "capability": "switch", "name": "Relais Kanal 1", "data_type": "BOOLEAN", "params": { "relay": 0 } },
+    "switch_2": { "capability": "switch", "name": "Relais Kanal 2", "data_type": "BOOLEAN", "params": { "relay": 1 } }
+  }
+}
+```
+
+- Beim **ersten** Anlegen sind alle Objekte vorgeschlagen.
+- OBS merkt sich, welche Objekte schon angelegt wurden. Ein vorhandenes Objekt bleibt
+  unberührt, auch wenn du es umbenannt, verschoben oder seine Verknüpfung deaktiviert hast.
+  Als vorhanden gilt auch eine Verknüpfung, die du selbst auf dieselbe Fähigkeit mit denselben
+  Parametern angelegt hast.
+- Ein **gelöschtes** Objekt kommt nur zurück, wenn du *Gelöschte Objekte wiederherstellen*
+  wählst. Wurde nur seine Verknüpfung gelöscht, bekommt der vorhandene Datenpunkt sie zurück;
+  Logik und Visu, die ihn verwenden, laufen weiter.
+- Wer an der Instanz die Rolle `operator` hat, darf Objekte anlegen, auch ohne Admin zu sein.
+
+### Profil exportieren
+
+**Profil exportieren** lädt `<name>-<version>.json` herunter. Die Datei enthält nur das
+Profil: keine Basis-URL, keine Werte der Instanzfelder und keine Zugangsdaten. Der Export
+bricht ab, wenn
+
+- ein geheimer Wert der Instanz im Profil steht, z. B. ein Token in der Beschreibung oder fest
+  in einem Pfad. Dann den Wert entfernen und über ein geheimes Instanzfeld einsetzen,
+- die Basis-URL der Instanz im Profil steht oder
+- das Profil keinen `author` hat.
+
+Die Meldung nennt die Stelle im Profil, nie den Wert.
+
+### Profil importieren und aktualisieren
+
+**Profil importieren** liest eine JSON-Datei und zeigt vor jeder Änderung eine Vorschau. Das
+dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorschau zeigt
+
+- Name, Version und Autor, bei einem Update die bisherige Version,
+- jede Fähigkeit mit Methode, Pfad, Query-Feldern und Intervall, markiert als *Neu*,
+  *Geändert*, *Unverändert* oder *Entfällt*,
+- Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben, oder deren
+  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist).
+  Ein Feld mit Standardwert oder ein optionales Feld darf leer bleiben; es erhält dann den
+  Standardwert des Profils bzw. keinen Wert,
+- die Objekte des Profils und
+- Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
+  Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).
+  Ebenso Verknüpfungen, deren Ziel sich ändert, weil sie einen Parameter dem Standardwert überlassen
+  und das neue Profil einen anderen Standard hat.
+
+Ein Profil wird beim Import genauso streng geprüft wie beim Speichern der Instanz: Ein Pfad
+mit Host, ein fest eingetragenes Zugangsdatum, ein Intervall unter 60 s, unbekannte Felder
+oder ein zu großes Profil werden abgelehnt.
+
+Beim **Update** einer Instanz bleiben Basis-URL und vorhandene Werte erhalten; Werte von
+Feldern, die das neue Profil nicht mehr kennt, werden verworfen. Neue Objekte werden nur
+angeboten, nicht automatisch angelegt, auch wenn aus dem bisherigen Profil noch kein Objekt
+entstanden ist. Verknüpfungen, die das neue Profil nicht mehr annimmt, bleiben bestehen, liefern
+aber nichts mehr. Das muss vor dem Übernehmen bestätigt werden; die Vorschau nennt bei jeder den
+Grund. Fehlt die Fähigkeit, ist die Verknüpfung am Objekt danach mit **Fähigkeit fehlt** markiert. Nach dem Übernehmen startet eine
+aktive Instanz neu.
+
+## HTTP-API: Profil-Katalog und Testdaten {#adapters-http-api-catalog}
+
+Profile schreiben Nutzer für Nutzer; das OBS-Team pflegt sie nicht selbst. Sie liegen im
+Community-Repository
+[open-bridge-project/openbridgeserver-profiles](https://github.com/open-bridge-project/openbridgeserver-profiles).
+Ein eigenes Profil teilst du auf einem von drei Wegen:
+
+1. als Datei weitergeben, die andere über **Profil importieren** übernehmen;
+2. im Repository über das Formular **Profil einreichen** schicken, ohne Git-Kenntnisse; das
+   Team macht daraus einen Pull Request;
+3. selbst einen Pull Request im Repository öffnen.
+
+### Profil aus dem Katalog übernehmen
+
+**Aus Katalog** listet die Profile des Katalogs mit Suche nach Hersteller, Gerät oder Autor. Das
+dürfen nur Admins. Den Button gibt es an zwei Stellen:
+
+- **Beim Anlegen oder Bearbeiten einer Instanz**, neben **Datei laden**: **Vorschau** setzt das
+  Profil ins Formular. Beim Speichern prüft OBS den Katalogeintrag noch einmal.
+- **Im Dialog Profil & Objekte** einer bestehenden Instanz: **Vorschau** zeigt dieselbe Vorschau
+  wie der Dateiimport, übernommen wird erst mit der Bestätigung. Das ist der Weg für Updates.
+
+- OBS lädt den Katalog selbst, nicht der Browser, und nur, wenn jemand ihn öffnet. Im
+  Hintergrund fragt OBS nie nach.
+- Ein Profil wird nur übernommen, wenn seine Prüfsumme (SHA-256) zum Index des Katalogs passt.
+  Danach gelten alle Prüfungen des Dateiimports.
+- Ein Profil, dessen Schema-Version dieses OBS nicht kennt, ist als **Neuere OBS-Version nötig**
+  markiert und lässt sich nicht übernehmen.
+- Die Instanz merkt sich, aus welchem Katalogeintrag ihr Profil stammt. Gibt es dort eine
+  neuere Version, steht beim Eintrag **Update verfügbar**. Aktualisiert wird nie von selbst;
+  ein Update läuft über dieselbe Vorschau wie oben. **Lokal geändert** heißt, dass das Profil
+  der Instanz seit der Übernahme bearbeitet wurde.
+
+Unter **Einstellungen** schaltet ein Admin den Katalog ab, etwa für eine Installation ohne
+Internet, oder stellt eine andere Index-URL ein, z. B. einen Fork oder einen internen Katalog.
+Die URL muss mit `https://` beginnen. Der Dateiimport geht immer, auch mit abgeschaltetem
+Katalog.
+
+### Testdaten exportieren
+
+Damit die Prüfung im Repository sieht, dass jedes Objekt seinen Wert findet, gehört zu einem
+eingereichten Profil eine Datei `fixtures.json` mit aufgezeichneten Antworten des Geräts.
+**Testdaten exportieren** erzeugt sie aus den letzten Antworten der Instanz und zeigt sie vor
+dem Herunterladen an.
+
+Die Antworten sind **beschnitten auf die Werte, die das Profil liest**. Alles andere fällt weg,
+z. B. Seriennummer, IP-Adressen oder der WLAN-Name des Geräts. Wie beim Profil-Export bricht
+der Export ab, wenn ein geheimer Wert der Instanz oder die Basis-URL darin steht. Für
+Fähigkeiten, deren Antwort OBS noch nicht gespeichert hat, nennt die Vorschau den Namen; lass
+die Instanz dann einmal abfragen und exportiere erneut. Das gilt auch für eine gespeicherte
+Antwort auf eine frühere Fassung der Anfrage, etwa nachdem du Pfad, Query oder Body im Profil
+geändert hast, und für einen Wertpfad, den die Instanz nicht mehr bilden kann, etwa weil das
+optionale Feld darin leer ist.
+
+Nutzt ein Wertpfad ein Instanzfeld wie `${instance.meter}`, steht dessen Wert unter `instance` in
+den Testdaten, damit die Prüfung die Antworten genauso liest wie deine Instanz. Geheime Felder
+kommen nie hinein. Die Datei darf höchstens 2 000 000 Bytes groß sein und höchstens 256
+Antworten enthalten, eine je Fähigkeit und Parametersatz; wird sie größer, bricht der Export
+mit der Größe oder der Zahl der Antworten ab.
+
+Jede Antwort trägt unter `fetched_at` den Zeitpunkt, für den ihre Anfrage gestellt wurde. Hat
+OBS sie zuletzt für einen anderen Zeitpunkt gelesen, steht dieser unter `evaluated_at`: Eine
+Anfrage für den 25., kurz vor Mitternacht gestellt und danach beantwortet, liefert den Slot nach
+Mitternacht, und eine gespeicherte Zeitreihe liefert an einem späteren Slot-Wechsel den nächsten
+Slot ohne neue Anfrage. Die Prüfung liest die Antwort für dieselben beiden Zeitpunkte.
+
+### Aufbau des Repositorys
+
+```
+profiles/<hersteller>/<gerät>/
+    profile.json      # das exportierte Profil
+    fixtures.json     # die exportierten Testdaten
+    README.md         # Gerät, getestete Firmware, Hinweise
+index.json            # erzeugt die CI, nie von Hand
+```
+
+Die CI prüft jedes Profil mit OBS selbst:
+
+```bash
+python -m obs.adapters.http_api.check profile.json --fixtures fixtures.json
+```
+
+Das prüft das Profil wie der Import und rechnet jedes Objekt gegen die Testdaten. Der
+Exit-Code ist nicht 0, wenn etwas fehlschlägt; so lässt sich ein Profil auch vor dem
+Einreichen lokal prüfen.
+
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}
 
 Ist in einer MESSAGE-Verknüpfung oder im Logikbaustein **Benachrichtigung** mindestens ein

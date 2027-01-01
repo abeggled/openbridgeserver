@@ -575,12 +575,15 @@ class TestParseCustomHolidayEntry:
 
 class TestBuildHolidaysCustom:
     @pytest.fixture(autouse=True)
-    def fixed_holiday_year(self):
-        # The adapter builds holidays for the current and following year.
-        # These cases use fixed dates in 2026, so keep the clock in that year.
-        with patch("obs.adapters.zeitschaltuhr.adapter.datetime", wraps=datetime) as clock:
-            clock.now.return_value = _now()
-            yield
+    def _clock_in_2026(self, monkeypatch):
+        """_build_holidays covers the current and the next year; the dates below are in 2026."""
+
+        class _Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 6, 15, 12, 0, 0, tzinfo=tz)
+
+        monkeypatch.setattr("obs.adapters.zeitschaltuhr.adapter.datetime", _Clock)
 
     def test_custom_fixed_date_appears_in_holidays(self):
         adapter = _make_adapter(custom_holidays=["12-26:Stephanstag"])

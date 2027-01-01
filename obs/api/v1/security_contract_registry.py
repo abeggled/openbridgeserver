@@ -359,6 +359,34 @@ ROUTE_SECURITY_CONTRACTS: Final[dict[RouteSignature, RouteSecurityContract]] = {
         capability="adapter.create_datapoint+link_binding",
         details=("resource_count", "payload_sha256", "error_count"),
     ),
+    ("POST", "/api/v1/adapters/instances/{instance_id}/http-api/profile-preview"): _policy(
+        "adapter_instance",
+        "adapter.http_api.profile_previewed",
+        result=True,
+        details=("resource_count", "payload_sha256"),
+    ),
+    ("POST", "/api/v1/adapters/instances/{instance_id}/http-api/profile"): _policy(
+        "adapter_instance",
+        "adapter.http_api.profile_applied",
+        result=True,
+        audit_effect=AuditEffect.EXTERNAL_MUTATION,
+        details=("resource_count", "payload_sha256", "error_count"),
+    ),
+    ("POST", "/api/v1/adapters/instances/{instance_id}/http-api/objects-preview"): _policy(
+        "adapter_instance",
+        "adapter.http_api.objects_previewed",
+        result=True,
+        capability="adapter.declared",
+        details=("resource_count", "payload_sha256"),
+    ),
+    ("POST", "/api/v1/adapters/instances/{instance_id}/http-api/objects"): _policy(
+        "adapter_instance",
+        "adapter.http_api.objects_created",
+        result=True,
+        audit_effect=AuditEffect.EXTERNAL_MUTATION,
+        capability="adapter.create_datapoint+link_binding",
+        details=("resource_count", "payload_sha256", "error_count"),
+    ),
     ("POST", "/api/v1/adapters/instances/{instance_id}/iobroker/import-preview"): _policy(
         "adapter_instance",
         "adapter.iobroker.import_previewed",
@@ -395,6 +423,9 @@ ROUTE_SECURITY_CONTRACTS: Final[dict[RouteSignature, RouteSecurityContract]] = {
     ),
     ("POST", "/api/v1/adapters/{adapter_type}/test"): _admin("adapter_type", "adapter.type.tested", result=True),
     ("PATCH", "/api/v1/adapters/{adapter_type}/config"): _admin("adapter_type", "adapter.type.config_updated"),
+    ("PUT", "/api/v1/adapters/http-api/catalog-settings"): _admin(
+        "http_api_catalog", "adapter.http_api.catalog_settings_updated", result=True, details=("after", "before")
+    ),
     # Central settings, support, RingBuffer and backup/config lifecycle.
     ("PUT", "/api/v1/system/settings"): _user("app_settings", "system.settings.updated", details=("after", "before", "changed_fields")),
     ("PUT", "/api/v1/system/history/settings"): _admin(
