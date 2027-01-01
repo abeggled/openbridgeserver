@@ -11,9 +11,12 @@ describe('logicMathRules', () => {
 
   it('reads arrays and JSON strings and always keeps one rule', () => {
     expect(mathRules(undefined)).toEqual([{ id: 'r1', expression: 'in1 + in2' }])
-    for (const raw of [null, [], '[]', 'broken', '{}', [1, null, []]]) {
+    for (const raw of [null, [], '[]', 'broken', '{}', [null]]) {
       expect(mathRules(raw)).toEqual([{ id: 'r1', expression: '' }])
     }
+    expect(mathRules([{ id: 'a', expression: 'in1' }, 'x * 10', []])).toEqual([
+      { id: 'a', expression: 'in1' }, { id: 'r2', expression: '' }, { id: 'r3', expression: '' },
+    ])
     expect(mathRules('[{"id":"a","expression":"in1"}]')).toEqual([{ id: 'a', expression: 'in1' }])
   })
 

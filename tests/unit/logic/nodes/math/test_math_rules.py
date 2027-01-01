@@ -86,7 +86,7 @@ def test_invalid_rule_fails_the_block_without_a_result(rules, message):
     assert out["__error__"].startswith(message)
 
 
-@pytest.mark.parametrize("rules", ["[]", "not json", "[1]"])
+@pytest.mark.parametrize("rules", ["[]", "not json", "{}"])
 def test_empty_or_unreadable_rule_list_is_an_error(rules):
     assert run(rules, numbered(1, 2)) == {"__error__": "No calculation rule configured"}
 

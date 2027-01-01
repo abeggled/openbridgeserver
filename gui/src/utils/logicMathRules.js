@@ -23,7 +23,8 @@ export function mathRulesInputPorts(data, t) {
 
 /**
  * The stored rules as editor rows with unique ids. An unset list is the
- * default rule; an empty or unreadable one is shown as one empty rule.
+ * default rule; an empty or unreadable one is shown as one empty rule, and so
+ * is every entry that is no rule (the backend fails on it).
  *
  * @param {unknown} raw  stored rule list (array or JSON string)
  * @returns {Array<{id: string, expression: string}>}
@@ -34,7 +35,7 @@ export function mathRules(raw) {
   if (typeof raw === 'string') {
     try { list = JSON.parse(raw) } catch { list = [] }
   }
-  const rows = (Array.isArray(list) ? list : []).filter(rule => rule && typeof rule === 'object' && !Array.isArray(rule))
+  const rows = (Array.isArray(list) ? list : []).map(rule => (rule && typeof rule === 'object' && !Array.isArray(rule) ? rule : {}))
   if (!rows.length) return [{ id: 'r1', expression: '' }]
   const seen = new Set()
   return rows.map((rule, i) => {

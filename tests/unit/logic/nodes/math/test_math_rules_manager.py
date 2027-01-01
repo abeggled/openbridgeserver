@@ -74,7 +74,7 @@ def test_failed_producer_on_an_unused_input_does_not_fail_the_block(handle):
 
 
 def test_rule_helpers():
-    assert math_rules.expressions({"rules": [{"expression": 0}, {}, 1]}) == ["0", ""]
+    assert math_rules.expressions({"rules": [{"expression": 0}, {}, 1]}) == ["0", "", ""]
     assert math_rules.expressions({"rules": None}) == []
     assert math_rules.used_inputs({"input_count": 3, "rules": [{"expression": "in1 +"}, {"expression": "x + in3 + in4"}]}) == {"in3"}
     assert [math_rules.input_count({"input_count": c}) for c in (float("nan"), float("inf"), 2.9, 10**400)] == [2, 20, 2, 2]
@@ -608,3 +608,11 @@ def test_an_impulse_may_arrive_as_a_falling_value(expressions, fired, fired_inve
     ]
     outputs = {"a": {"value": 80}, "p": {"rising": True}, "n": {"out": False}, "c": {"value": 0}, "m": {"result": True}}
     assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is (fired_inverted if inverted else fired)
+
+
+@pytest.mark.parametrize("entry", ["x * 10", None, 5, ["x"]])
+def test_an_entry_that_is_no_rule_fails_the_block_instead_of_being_skipped(entry):
+    block = node("m", "math_rules", {"rules": [{"expression": "in1 + 1"}, entry, {"expression": "x + 1"}]})
+    result = make_executor([node("a", "const_value", {"value": "4"}), block], [edge("a", "m", "value", "in1")]).execute()["m"]
+    assert "result" not in result
+    assert result["__error__"].startswith("Rule 2: ")

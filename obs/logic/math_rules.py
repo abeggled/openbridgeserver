@@ -27,7 +27,11 @@ def input_count(data: dict[str, Any]) -> int:
 
 
 def expressions(data: dict[str, Any]) -> list[str]:
-    """The expressions in execution order; an unreadable list is empty."""
+    """The expressions in execution order; an unreadable list is empty.
+
+    An entry that is no rule counts as an empty expression: it fails the block
+    instead of being skipped, which would yield a wrong result.
+    """
     rules = data.get("rules", _DEFAULT_RULES)
     if isinstance(rules, str):
         try:
@@ -36,7 +40,7 @@ def expressions(data: dict[str, Any]) -> list[str]:
             return []
     if not isinstance(rules, list):
         return []
-    found = [rule.get("expression") for rule in rules if isinstance(rule, dict)]
+    found = [rule.get("expression") if isinstance(rule, dict) else None for rule in rules]
     return ["" if expression is None else str(expression).strip() for expression in found]
 
 
