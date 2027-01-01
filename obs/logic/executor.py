@@ -597,9 +597,13 @@ class GraphExecutor:
         def part_passes_on(part: ast.expr) -> bool:
             if not any(isinstance(name, ast.Name) and name.id in carried | changed for name in ast.walk(part)):
                 return False
-            true_now, true_at_rest = (bool(value) for value in values(part))
-            if not true_now or not true_at_rest:
-                return true_now
+            current, at_rest = values(part)
+            if not current or not at_rest:
+                return bool(current)
+            # An arithmetic operation can cancel the impulse even while its
+            # operands carry it. Boolean paths can still pass it beside a level.
+            if isinstance(part, ast.BinOp) and current == at_rest:
+                return False
             if isinstance(part, ast.Name):
                 return part.id in carried
             parts: list[Any] = list(ast.iter_child_nodes(part))

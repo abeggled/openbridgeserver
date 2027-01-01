@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from obs.adapters.message.providers.base import MessageSendResult
+from obs.core.event_bus import DataValueEvent
 from obs.logic import math_rules
 from obs.logic.executor import GraphExecutor
 from obs.logic.graph_analysis import topology_warnings
@@ -49,6 +50,106 @@ async def test_idle_pulse_only_holds_back_a_result_that_depends_on_it(kind, hand
         [("b", 50)],
     )
     assert written == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expression", "both_fire", "expected"),
+    [
+        ("50 + in1 + in2", False, []),
+        ("50 + in1 + in2", True, [52]),
+        ("50 + in1 + 0 * in2", False, [51]),
+        ("(50 + in1) / (1 - in2)", False, []),
+    ],
+)
+async def test_a_firing_pulse_does_not_release_a_write_depending_on_an_idle_pulse(expression, both_fire, expected):
+    target = uuid.uuid4()
+    manager = _make_manager()
+    flow = _flow(
+        [
+            read("a"),
+            read("b"),
+            node("p", "edge_detect"),
+            node("q", "edge_detect"),
+            rules(expression),
+            node("w", "datapoint_write", {"datapoint_id": str(target)}),
+        ],
+        [
+            edge("a", "p", "value"),
+            edge("b", "q", "value"),
+            edge("p", "m", "rising", "in1"),
+            edge("q", "m", "rising", "in2"),
+            edge("m", "w", "result", "value"),
+        ],
+    )
+    manager._graphs["g"] = ("test", True, flow)
+    sources = {"a": {"value": True, "changed": True}}
+    if both_fire:
+        sources["b"] = {"value": True, "changed": True}
+    with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
+        await manager._execute_graph("g", "test", flow, {source: {"value": False, "changed": True} for source in ("a", "b")})
+        result = await manager._execute_graph("g", "test", flow, sources)
+
+    assert result["p"]["rising"] is True
+    assert result["q"]["rising"] is both_fire
+    published = [
+        event.value
+        for call in manager._event_bus.publish.await_args_list
+        if isinstance(event := call.args[0], DataValueEvent) and event.datapoint_id == target
+    ]
+    assert published == expected
+
+
+@pytest.mark.asyncio
+async def test_a_rising_edge_also_determines_the_falling_output_of_the_same_block():
+    written = await run_events(
+        [read("a"), node("p", "edge_detect"), rules("50 + in1 + in2")],
+        [
+            edge("a", "p", "value"),
+            edge("p", "m", "rising", "in1"),
+            edge("p", "m", "falling", "in2"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("a", False), ("a", True)],
+    )
+    assert written == [None, 51]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("expression", "expected"), [("50 + in1 + in2", None), ("50 + in1 + 0 * in2", 51)])
+async def test_a_firing_surplus_consumer_does_not_determine_another_consumers_idle_trigger(expression, expected):
+    consumers = [
+        {"id": "first", "mode": "trigger", "min_surplus_w": 1000, "on_delay_s": 0},
+        {"id": "second", "mode": "trigger", "min_surplus_w": 9000, "on_delay_s": 0},
+    ]
+    written = await run_events(
+        [read("grid"), node("surplus", "hems_surplus", {"consumers": consumers}), rules(expression)],
+        [
+            edge("grid", "surplus", "value", "grid"),
+            edge("surplus", "m", "c_first", "in1"),
+            edge("surplus", "m", "c_second", "in2"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("grid", -5000)],
+    )
+    assert written == [expected]
+
+
+@pytest.mark.asyncio
+async def test_above_the_idle_probe_limit_a_real_pulse_still_releases_the_write():
+    pulses = range(1, 11)
+    nodes = [read("a"), *(node(f"p{i}", "edge_detect") for i in pulses)]
+    expression = "50 + " + " + ".join(f"in{i}" for i in pulses)
+    written = await run_events(
+        [*nodes, rules(expression, input_count=10)],
+        [
+            edge("a", "p1", "value"),
+            *(edge(f"p{i}", "m", "rising", f"in{i}") for i in pulses),
+            edge("m", "w", "result", "value"),
+        ],
+        [("a", False), ("a", True)],
+    )
+    assert written == [None, 51]
 
 
 @pytest.mark.asyncio

@@ -7189,6 +7189,14 @@ class LogicManager:
                 return True
             return (edge.targetHandle or "in") in trigger_port_ids
 
+        math_rules_write_sources = {
+            edge.target: _node_by_id_early[edge.source]
+            for edge in _effective_edges
+            if edge.targetHandle == "value"
+            and _node_type_by_id.get(edge.target) == "datapoint_write"
+            and _node_type_by_id.get(edge.source) == "math_rules"
+        }
+
         def _build_cf_pulse_origins(
             event_fresh: dict[str, set[str]] | None, fresh_seed_origins: dict[str, str]
         ) -> tuple[
@@ -7197,6 +7205,7 @@ class LogicManager:
             dict[str, dict[str, set[str]]],
             dict[str, set[str]],
             dict[str, dict[str, set[str]]],
+            Callable[[str], bool],
         ]:
             message_origins: dict[str, set[str]] = {}
             trigger_origins: dict[str, set[str]] = {}
@@ -7298,17 +7307,20 @@ class LogicManager:
                     states = [{"finished": False, "aborted": False}, {"finished": True, "aborted": False}, {"finished": False, "aborted": True}]
                 else:
                     if 2 ** len(handles) > _MAX_PROBED_COMBINATIONS:
-                        raise ValueError("too many pulses")
+                        return []
                     states = [dict(zip(sorted(handles), values, strict=True)) for values in itertools.product((False, True), repeat=len(handles))]
                 used = [{handle: state.get(handle) for handle in sorted(handles)} for state in states]
                 return list({repr(state): state for state in used}.values())
 
-            def _math_rules_ignore_pulses(target_node: Any) -> bool:
+            def _math_rules_ignore_pulses(target_node: Any, *, idle_only: bool = False) -> bool:
                 """Is the block's result the same whatever the pulses upstream do?
 
                 Every state the pulse origins can have together is played through
                 the stateless blocks in between, so a pulse arrives scaled or
                 inverted as it would in a run, and related pulses stay related.
+                For writes, keep firing handles fixed and vary the idle ones,
+                except that mutually exclusive handles of a firing source all
+                keep their actual values.
                 """
                 incoming: dict[str, list[Any]] = {}
                 for edge in _effective_edges:
@@ -7329,10 +7341,21 @@ class LogicManager:
                                 pending.append(edge.source)
                         elif edge.source in relay_origins:
                             return False  # what a block with state makes of a pulse is unknown
+                if idle_only:
+                    for source_id, handles in origins.items():
+                        if _node_type_by_id[source_id] == "hems_surplus":
+                            # Separate consumers of one surplus control can fire independently.
+                            origins[source_id] = {handle for handle in handles if not _origin_pulsed((source_id, handle))}
+                        elif _origin_pulsed(source_id):
+                            origins[source_id] = set()
+                    origins = {source_id: handles for source_id, handles in origins.items() if handles}
+                    if not origins:
+                        return True
                 states = {source_id: _pulse_states(source_id, handles) for source_id, handles in origins.items()}
-                if math.prod(map(len, states.values())) > _MAX_PROBED_COMBINATIONS:
-                    return False  # bounds the cost of a run; the help names the limit
-                key = ("math_rules", target_node.id)  # every pulse edge of the block asks the same question
+                if not all(states.values()) or math.prod(map(len, states.values())) > _MAX_PROBED_COMBINATIONS:
+                    # Above the bound, keep the documented fallback: a real pulse lets the write through.
+                    return idle_only
+                key = ("math_rules", target_node.id, idle_only)
                 if key in probe_cache:
                     return probe_cache[key]
                 # Only what a pulse reaches can change; the other blocks keep their value of this run.
@@ -7368,10 +7391,15 @@ class LogicManager:
                     return {**kept, **{handle: value for handle, value in state.items() if value is not None}}
 
                 current = outputs.get(target_node.id, {})
-                probe_cache[key] = all(
-                    GraphExecutor._nan_aware_equal(played(target_node.id, dict(zip(states, map(sent, states, combination), strict=True))), current)
-                    for combination in itertools.product(*states.values())
-                )
+                try:
+                    probe_cache[key] = all(
+                        GraphExecutor._nan_aware_equal(
+                            played(target_node.id, dict(zip(states, map(sent, states, combination), strict=True))), current
+                        )
+                        for combination in itertools.product(*states.values())
+                    )
+                except Exception:  # noqa: BLE001 - an alternative pulse can expose invalid relay configuration
+                    probe_cache[key] = False
                 return probe_cache[key]
 
             def _fresh_fan_in_preserves_output(pulse_edge: Any) -> bool:
@@ -7616,7 +7644,22 @@ class LogicManager:
                     flipped_ids = {id(edge) for edge in flipped}
                     deferred_edges = {k: v for k, v in deferred_edges.items() if k not in flipped_ids}
                     queue.extend({e.source for e in flipped})
-            return message_origins, trigger_origins, trigger_handle_origins, downstream_filter_origins, stateful_relay_origins
+
+            def _write_depends_on_idle_pulse(write_id: str) -> bool:
+                # Called before publishing, after async replays can change
+                # which of the recorded origins fired or what the rules see.
+                origins = stateful_relay_origins.get(write_id, {}).get("value", set())
+                idle = {origin for origin in origins if not _origin_pulsed(origin)}
+                return bool(idle) and idle != origins and not _math_rules_ignore_pulses(math_rules_write_sources[write_id], idle_only=True)
+
+            return (
+                message_origins,
+                trigger_origins,
+                trigger_handle_origins,
+                downstream_filter_origins,
+                stateful_relay_origins,
+                _write_depends_on_idle_pulse,
+            )
 
         _initial_event_fresh = (
             _fresh_input_handles(
@@ -7640,6 +7683,7 @@ class LogicManager:
             _cf_changed_trigger_handle_origins,
             _cf_downstream_filter_origins,
             _cf_changed_stateful_relay_origins,
+            _,
         ) = _build_cf_pulse_origins(_initial_event_fresh, {node_id: _event_origin(node_id) for node_id in overrides})
 
         def _suppress_missing_cf_trigger_pulses(node_ids: set[str] | None = None) -> None:
@@ -9637,6 +9681,7 @@ class LogicManager:
             _cf_changed_trigger_handle_origins,
             _cf_downstream_filter_origins,
             _late_cf_changed_stateful_relay_origins,
+            _write_depends_on_idle_pulse,
         ) = _build_cf_pulse_origins(_event_fresh_inputs(), {node_id: _event_origin(node_id) for node_id in set(overrides) | refreshed_ical_nodes})
         _cf_changed_stateful_relay_origins = _late_cf_changed_stateful_relay_origins
         _refresh_missing_cf_override_values()
@@ -10505,6 +10550,9 @@ class LogicManager:
 
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,
         # then publish DataValueEvent so registry, ring-buffer, MQTT and WS all get notified.
+        for write_id in math_rules_write_sources:
+            if _write_depends_on_idle_pulse(write_id):
+                outputs[write_id]["_write_value"] = None
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
         try:
             written = await self._apply_datapoint_write_outputs(

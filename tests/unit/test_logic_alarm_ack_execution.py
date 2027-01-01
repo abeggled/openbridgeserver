@@ -990,6 +990,40 @@ def _cron_flow(**alarm_data) -> FlowData:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expressions", "result", "reopened"),
+    [
+        (["in1 + in2 - in2"], 1, False),
+        (["in1 + in2", "x - in2"], 1, False),
+        (["in1 + in2"], 2, True),
+        (["in1 or in2"], 1, True),
+    ],
+)
+async def test_cancelled_arithmetic_impulse_does_not_reopen_an_acknowledged_alarm(expressions, result, reopened):
+    flow = _flow(
+        [
+            node("cron", "timer_cron"),
+            node("rules", "math_rules", {"rules": [{"expression": expression} for expression in expressions]}),
+        ],
+        [
+            edge("ra", "rules", "value", "in1"),
+            edge("cron", "rules", "trigger", "in2"),
+            edge("rules", "aa", "result", "alarm"),
+        ],
+    )
+    flow.edges.pop(0)  # Replace the direct alarm input with the rules' result.
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+
+    assert (await sheet.event(ALARM_DP, True))["aa"]["unacked"] is True
+    assert (await sheet.event(ACK_DP, True))["aa"]["unacked"] is False
+    output = await sheet.run({"cron": {"trigger": True}})
+
+    assert output["rules"]["result"] == result
+    assert output["aa"]["unacked"] is reopened
+    assert len(sheet.sent) == (2 if reopened else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("clear_mode", ["auto", "latching"])
 async def test_the_next_trigger_pulse_after_an_acknowledgement_reports_again(clear_mode):
     sheet = Sheet({ACK_DP: False}, _cron_flow(clear_mode=clear_mode, end_message="Ende"))
