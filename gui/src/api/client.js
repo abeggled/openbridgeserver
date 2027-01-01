@@ -146,6 +146,11 @@ export const adapterApi = {
   haServices:            (id)       => api.get(`/adapters/instances/${id}/homeassistant/services`),
   haImportPreview:       (id, data) => api.post(`/adapters/instances/${id}/homeassistant/import-preview`, data),
   haImport:              (id, data) => api.post(`/adapters/instances/${id}/homeassistant/import`, data),
+  httpApiExportProfile:  (id)       => api.get(`/adapters/instances/${id}/http-api/profile`),
+  httpApiProfilePreview: (id, data) => api.post(`/adapters/instances/${id}/http-api/profile-preview`, data),
+  httpApiApplyProfile:   (id, data) => api.post(`/adapters/instances/${id}/http-api/profile`, data),
+  httpApiObjectsPreview: (id, data = {}) => api.post(`/adapters/instances/${id}/http-api/objects-preview`, data),
+  httpApiCreateObjects:  (id, data) => api.post(`/adapters/instances/${id}/http-api/objects`, data),
   getZsuHolidays:        (id, year = 0) => api.get(`/adapters/instances/${id}/holidays`, { params: year ? { year } : {} }),
   anwesenheitDatapoints:  (id)          => api.get(`/adapters/instances/${id}/anwesenheit/datapoints`),
   anwesenheitSyncBindings:(id, dpIds)  => api.post(`/adapters/instances/${id}/anwesenheit/sync-bindings`, { datapoint_ids: dpIds }),
@@ -257,6 +262,11 @@ export const visuDevicesApi = {
   update: (devices) => api.put('/system/visu-devices', { devices }),
   // Visu pages for the start-page selector; an admin sees the whole tree.
   pages:  ()        => api.get('/visu/tree'),
+}
+
+export const einkDisplaysApi = {
+  get: () => api.get('/system/eink-displays'),
+  update: (data) => api.put('/system/eink-displays', data),
 }
 
 // ── Visu alarms ────────────────────────────────────────────────────────────

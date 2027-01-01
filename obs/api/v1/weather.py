@@ -224,6 +224,11 @@ async def fetch_weather(
       - OpenWeatherMap One Call API 3.0 (empfohlen)
       - Jeder HTTP-Endpunkt der JSON-Wetterdaten zurückgibt
     """
+    return JSONResponse(content=await fetch_weather_data(url))
+
+
+async def fetch_weather_data(url: str) -> object:
+    """Fetch configured JSON with the same destination checks for all consumers."""
     if not url.startswith(("http://", "https://")):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -288,4 +293,4 @@ async def fetch_weather(
             detail=f"Wetter-API liefert kein gültiges JSON: {exc}",
         ) from exc
 
-    return JSONResponse(content=data)
+    return data

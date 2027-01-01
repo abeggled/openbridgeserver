@@ -165,6 +165,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     import obs.adapters.anwesenheit.adapter
     import obs.adapters.go2rtc.adapter
     import obs.adapters.homeassistant.adapter
+    import obs.adapters.http_api.adapter
     import obs.adapters.iobroker.adapter
     import obs.adapters.knx.adapter
     import obs.adapters.message.adapter
@@ -226,6 +227,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         logger.exception("Failed to write startup event to message archive")
 
     yield  # ← application running
+
+    await app.state.eink_renderer.close()
 
     # Shutdown (reverse order)
     await telemetry_service.stop()
@@ -401,6 +404,12 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(router, prefix="/api/v1")
+
+    from obs.api.trmnl import create_router as create_trmnl_router
+    from obs.eink_render import DisplayRenderer
+
+    app.state.eink_renderer = DisplayRenderer()
+    app.include_router(create_trmnl_router(settings.security.jwt_secret, app.state.eink_renderer))
 
     @app.middleware("http")
     async def _setup_gate(request: Request, call_next):
