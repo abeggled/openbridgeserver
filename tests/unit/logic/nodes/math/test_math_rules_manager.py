@@ -664,3 +664,29 @@ def test_a_missing_result_directly_at_an_alarm_changes_nothing(missing):
     assert run(executor, b=1, k=missing)["unacked"] is True
     assert run(executor, b=1, k=1)["unacked"] is True  # acknowledges none
     assert run(executor, b=4, k=1)["active"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "handle", "written"),
+    [
+        ("edge_detect", "rising", None),
+        ("change_filter", "changed", None),
+        ("timer_delay", "trigger", None),
+        ("countdown", "finished", None),
+        ("timer_cron", "trigger", 0),
+        ("datapoint_read", "changed", 0),
+    ],
+)
+async def test_which_idle_triggers_hold_a_dependent_result_back(kind, handle, written):
+    """As listed in the help."""
+    nodes = [node("p", kind, {"datapoint_id": str(uuid.uuid4())} if kind == "datapoint_read" else {}), read("b"), rules("in1 * in2")]
+    edges = [edge("p", "m", handle, "in1"), edge("b", "m", "value", "in2"), edge("m", "w", "result", "value")]
+    assert await run_events(nodes, edges, [("b", 50)]) == [written]
+
+
+@pytest.mark.parametrize(("expression", "result"), [("gcd(floor(in1), floor(in2))", 2), ("round(in1 / 3, floor(in2))", 1.3333)])
+def test_floor_makes_an_input_a_whole_number(expression, result):
+    nodes = [node("a", "const_value", {"value": "4"}), node("b", "const_value", {"value": "2" if "gcd" in expression else "4"}), rules(expression)]
+    executor = make_executor(nodes, [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2")])
+    assert executor.execute()["m"] == {"result": result}

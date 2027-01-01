@@ -53,9 +53,14 @@ result, and a directly connected **Write Object** does not write. This applies w
 - a rule cannot be calculated, e.g. because of a division by zero;
 - a result or intermediate result is not a finite number.
 
-**Triggers on the inputs:** while a trigger is idle, a **Write Object** only writes results this
+**Whole numbers:** inputs are decimal numbers. Functions that require whole numbers therefore need
+`floor`, e.g. `gcd(floor(in1), floor(in2))` or `round(in1, floor(in2))`.
+
+**Triggers on the inputs:** while a trigger output of **Edge detection**, **Change filter**,
+**Delay**, **Countdown** or **Surplus control** is idle, a **Write Object** only writes results this
 trigger could not change, e.g. for `max(in1, in2)` with a trigger on `in1` and the value 50 on
-`in2`. OBS checks this for up to eight independent triggers, or five **Edge detection** blocks with
+`in2`. The block **Trigger** and the output **Changed** of **Read Object** however count as 0 while
+idle, and the result is written. The check covers up to eight independent triggers, or five **Edge detection** blocks with
 both edges connected. With more triggers it only writes when one of them fires.
 
 **Take care with a further block behind it:** blocks such as **Limiter**, **Scale** or **NOT** carry
@@ -66,7 +71,7 @@ value back.
 
 **Before an alarm with acknowledgement:** connect the calculation rules directly to **Alarm** or
 **Acknowledge** and put the comparison into the last rule, e.g. `x > 50`. A missing result then
-changes nothing about the alarm. With another block in between, e.g. **Compare** or **NOT**, it can
+changes nothing about the alarm. With another block in between, e.g. **Comparison** or **NOT**, it can
 raise, end or acknowledge an alarm.
 
 In debug mode the error message names the number of the rule. Inputs that no rule uses can stay

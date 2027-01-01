@@ -56,9 +56,15 @@ und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, we
 - eine Regel nicht berechnet werden kann, z. B. bei einer Division durch null;
 - ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
 
-**Trigger an den Eingängen:** Solange ein Trigger ruht, schreibt **Objekt schreiben** nur
-Ergebnisse, an denen dieser Trigger nichts ändern könnte, z. B. bei `max(in1, in2)` mit einem
-Trigger an `in1` und dem Wert 50 an `in2`. Das prüft OBS für bis zu acht voneinander unabhängige
+**Ganze Zahlen:** Eingänge sind Kommazahlen. Funktionen, die ganze Zahlen verlangen, brauchen
+deshalb `floor`, z. B. `gcd(floor(in1), floor(in2))` oder `round(in1, floor(in2))`.
+
+**Trigger an den Eingängen:** Solange ein Trigger-Ausgang von **Flankenerkennung**,
+**Änderungsfilter**, **Verzögerung**, **Countdown** oder **Überschussregelung** ruht, schreibt
+**Objekt schreiben** nur Ergebnisse, an denen dieser Trigger nichts ändern könnte, z. B. bei
+`max(in1, in2)` mit einem Trigger an `in1` und dem Wert 50 an `in2`. Der Baustein **Trigger** und
+der Ausgang **Geändert** von **Objekt lesen** zählen im Ruhezustand dagegen als 0, und das Ergebnis
+wird geschrieben. Die Prüfung umfasst bis zu acht voneinander unabhängige
 Trigger oder fünf **Flankenerkennungen**, bei denen beide Flanken verbunden sind. Bei mehr Triggern
 schreibt es erst, wenn einer davon auslöst.
 
