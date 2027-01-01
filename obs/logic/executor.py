@@ -130,7 +130,7 @@ _ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision",
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
-_MAX_ALARM_SELECTOR_COMBINATION_INPUTS = 8
+_MAX_ALARM_SELECTOR_COMBINATION_INPUTS = 9  # at most 512 masks per exhaustive selector search
 _AlarmPulse = tuple[str, str]
 
 

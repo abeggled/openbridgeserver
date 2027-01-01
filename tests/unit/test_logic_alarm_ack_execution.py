@@ -1103,7 +1103,7 @@ async def test_only_an_independent_pulse_reopens_an_alarm_when_the_branch_switch
 @pytest.mark.parametrize(("selector", "alarm"), [("a-selector", "z-alarm"), ("z-selector", "a-alarm")])
 @pytest.mark.parametrize(
     ("both_fire", "extra_count", "branch_uses_alarm", "reopened"),
-    [(False, 0, True, False), (True, 0, True, True), (True, 1, True, True), (True, 7, True, True), (True, 7, False, False)],
+    [(False, 0, True, False), (True, 0, True, True), (True, 1, True, True), (True, 8, True, True), (True, 8, False, False)],
 )
 async def test_redundant_selector_preserves_an_independent_alarm_pulse_regardless_of_ids(
     selector, alarm, both_fire, extra_count, branch_uses_alarm, reopened
@@ -1143,6 +1143,52 @@ async def test_redundant_selector_preserves_an_independent_alarm_pulse_regardles
         patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
     ):
         out, _ = await sheet.manager.execute_graph_debug(GRAPH, fire_triggers=firing)
+
+    assert out["m"]["result"] == before["m"]["result"] == 1
+    assert out["aa"]["unacked"] is reopened
+    assert len(sheet.sent) == (2 if reopened else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector_ids", [("a-1", "a-2"), ("z-1", "z-2")], ids=["selectors-first", "selectors-last"])
+@pytest.mark.parametrize(
+    ("firing", "reopened"),
+    [
+        pytest.param(slice(2), False, id="first-selector-group-only"),
+        pytest.param(slice(2, None), False, id="second-selector-group-only"),
+        pytest.param(slice(None), True, id="both-selector-groups"),
+    ],
+)
+async def test_nine_pulse_sources_can_reopen_an_alarm_through_a_redundant_selector(selector_ids, firing, reopened):
+    trigger_ids = [*selector_ids, *(f"m-{i}" for i in range(7))]
+    selector = "(in2 and in3) or (in4 and in5 and in6 and in7 and in8 and in9 and in10)"
+    # Each group can select the same branch. With the first group held
+    # active, both in4 and in5 must rest together for rounding to reveal
+    # the independent alarm impulse. Mention all nine trigger inputs on
+    # both sides of the replay without letting the others affect the result.
+    neutral = " + ".join(f"in{i}" for i in range(2, 11))
+    expression = f"(round(in1 + 0 * ({neutral})) or round((in4 + in5) / 2 + 0.1)) if ({selector}) else round(in1)"
+    sheet = _sheet_without(
+        [
+            *(node(trigger, "timer_cron") for trigger in trigger_ids),
+            node("m", "math_rules", {"input_count": 10, "rules": [{"expression": expression}]}),
+        ],
+        [
+            edge("ra", "m", "value", "in1"),
+            *(edge(trigger, "m", "trigger", f"in{i}") for i, trigger in enumerate(trigger_ids, 2)),
+            edge("m", "aa", "result", "alarm"),
+        ],
+        {("ra", "aa")},
+    )
+    before = await sheet.event(ALARM_DP, True)
+    ack = await sheet.event(ACK_DP, True)
+    assert ack["aa"]["unacked"] is False and len(sheet.sent) == 1
+
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        out, _ = await sheet.manager.execute_graph_debug(GRAPH, fire_triggers=trigger_ids[firing])
 
     assert out["m"]["result"] == before["m"]["result"] == 1
     assert out["aa"]["unacked"] is reopened
