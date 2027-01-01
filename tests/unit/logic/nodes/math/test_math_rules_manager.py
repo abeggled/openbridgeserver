@@ -451,3 +451,72 @@ def test_an_idle_surplus_trigger_is_off_in_the_alarm_check_as_well(wired):
     ]
     outputs = {"p": {"rising": True}, "inv": {"out": False}, "b": {"value": 1}, "h": {"status": "ok"}, "m": {"result": True}}
     assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is False
+
+
+OBS_ID = str(uuid.uuid4())
+
+
+def obs_value(value):
+    """Current value of the object behind ``###OBS1###``."""
+    return patch("obs.logic.manager.LogicManager._datapoint_value_lookup", lambda _self, _id: value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["prices.today", "prices.###OBS1###"])
+async def test_a_block_no_pulse_reaches_keeps_its_value_and_is_not_evaluated_again(path):
+    variables = [{"slot": 1, "datapoint_id": OBS_ID}]
+    nodes = [
+        read("a"),
+        read("b"),
+        *(node(f"p{i}", "edge_detect") for i in (1, 2, 3)),
+        node("j", "json_extractor", {"json_path": path, "variables": variables}),
+        rules("max(in1, in2, in3, in4)", input_count=4),
+    ]
+    edges = [
+        *(edge("a", f"p{i}", "value") for i in (1, 2, 3)),
+        *(edge(f"p{i}", "m", "rising", f"in{i}") for i in (1, 2, 3)),
+        edge("b", "j", "value", "data"),
+        edge("j", "m", "value", "in4"),
+        edge("m", "w", "result", "value"),
+    ]
+    evaluated = []
+    original = GraphExecutor._eval_node
+
+    def counting(self, block, inputs):
+        evaluated.append(block.type)
+        return original(self, block, inputs)
+
+    with obs_value("today"), patch.object(GraphExecutor, "_eval_node", counting):
+        written = await run_events(nodes, edges, [("b", '{"prices": {"today": 50}}')])
+    assert written == [50]
+    assert evaluated.count("json_extractor") == 1
+    assert evaluated.count("math_rules") > 8  # the pulse combinations were probed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [("5", 50), ("", None)])
+async def test_placeholders_of_a_block_a_pulse_reaches_are_resolved(value, expected):
+    """The pulse arrives as the text "true<value>", which is replaced by 4<value>."""
+    nodes = [
+        read("a"),
+        read("b"),
+        node("p", "edge_detect"),
+        node(
+            "r",
+            "string_replace",
+            {
+                "rules": [{"mode": "regex", "search": "^.*$", "replace": "4###OBS1###"}],
+                "variables": [{"slot": 1, "datapoint_id": OBS_ID}],
+            },
+        ),
+        rules("max(in1, in2)"),
+    ]
+    edges = [
+        edge("a", "p", "value"),
+        edge("p", "r", "rising", "text"),
+        edge("r", "m", "result", "in1"),
+        edge("b", "m", "value", "in2"),
+        edge("m", "w", "result", "value"),
+    ]
+    with obs_value(value or None):
+        assert await run_events(nodes, edges, [("b", 50)]) == [expected]

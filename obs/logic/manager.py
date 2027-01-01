@@ -7335,6 +7335,16 @@ class LogicManager:
                 key = ("math_rules", target_node.id)  # every pulse edge of the block asks the same question
                 if key in probe_cache:
                     return probe_cache[key]
+                # Only what a pulse reaches can change; the other blocks keep their value of this run.
+                reached = {target_node.id}
+                pending = list(origins)
+                while pending:
+                    source_id = pending.pop()
+                    for node_id in between - reached:
+                        if any(edge.source == source_id for edge in incoming.get(node_id, [])):
+                            reached.add(node_id)
+                            pending.append(node_id)
+                probe = GraphExecutor(flow, {}, ical_app_config, run_time=execute_now, datapoint_lookup=self._datapoint_value_lookup)
 
                 def played(node_id: str, known: dict[str, dict[str, Any]]) -> dict[str, Any]:
                     if node_id not in known:
@@ -7342,14 +7352,15 @@ class LogicManager:
                         inputs: dict[str, Any] = {}
                         for edge in incoming.get(node_id, []):
                             source_out = (
-                                played(edge.source, known) if edge.source in between or edge.source in known else outputs.get(edge.source, {})
+                                played(edge.source, known) if edge.source in reached or edge.source in known else outputs.get(edge.source, {})
                             )
                             has_value, value = GraphExecutor._try_get_output_value(source_out, edge.sourceHandle or "out")
                             if has_value:  # like the executor: an absent input may have a fallback
                                 inputs[edge.targetHandle or "in"] = value
                         inputs.update(debug_overrides.get(node_id, {}))
                         block = _node_by_id_early[node_id]
-                        known[node_id] = _fan_in_probe._eval_node(block, GraphExecutor._resolve_effective_inputs(block, inputs))
+                        probe._variable_failed.discard(node_id)
+                        known[node_id] = probe._eval_node(block, GraphExecutor._resolve_effective_inputs(block, inputs, probe))
                     return known[node_id]
 
                 def sent(source_id: str, state: dict[str, Any]) -> dict[str, Any]:
