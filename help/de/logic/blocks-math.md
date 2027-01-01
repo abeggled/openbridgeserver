@@ -57,7 +57,7 @@ und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, we
 - ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
 
 **Achtung bei einem weiteren Baustein dahinter:** Bausteine wie **Begrenzer**, **Skalieren** oder
-**NICHT** rechnen ohne Eingangswert mit 0 bzw. falsch weiter, wie nach jedem anderen Baustein ohne
+**NOT** rechnen ohne Eingangswert mit 0 bzw. falsch weiter, wie nach jedem anderen Baustein ohne
 Ergebnis. Ein **Objekt schreiben** dahinter schreibt dann diesen Wert. Begrenzen und Umrechnen
 lässt sich stattdessen in einer letzten Regel, z. B. `max(0, min(100, x))`. Sonst hält ein
 **Änderungsfilter** direkt vor **Objekt schreiben** den Wert zurück.

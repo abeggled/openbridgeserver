@@ -549,3 +549,35 @@ async def test_a_missing_result_behind_another_block_is_held_back_only_by_a_chan
         [("a", 0), ("a", 4)],
     )
     assert written == [None if filtered else 0, 25]
+
+
+@pytest.mark.parametrize(
+    ("expressions", "fired"),
+    [
+        (["in1 > 50 or (in2 > 0 and in3 > 0)"], False),  # in3 stops the impulse, like a closed AND
+        (["in1 > 50 or (in2 > 0 and in3 == 0)"], True),
+        (["in1 > 50 or in2 > 0"], True),
+        (["max(in1, in2)"], True),
+        (["max(in1, in2 * in3)"], False),
+        (["in1 > 50 or not in2"], False),
+        (["in1 if in1 > 50 else in2"], False),  # the other branch
+        (["in1 if in3 > 0 else in2"], True),
+        (["(1 if in2 else 2) * in1"], True),
+        (["in1 > 50 or 1 / in3 * in2 > 0"], False),  # not reached
+        (["in2 * in3", "in1 > 50 or x > 0"], False),
+        (["in2 * 2", "in1 > 50 or x > 0"], True),
+        (["in2 * 2", "in1 > 50"], False),
+        (["1 / in2", "in1 > 50 or x > 0"], True),  # no result at rest: the impulse makes it true
+        (["in1 > 50"], False),
+    ],
+)
+def test_an_impulse_gets_through_the_rules_only_if_no_part_stops_it(expressions, fired):
+    nodes = [read("a"), node("p", "edge_detect"), read("c"), rules(*expressions, input_count=3), node("aa", "alarm_ack")]
+    edges = [
+        edge("a", "m", "value", "in1"),
+        edge("p", "m", "rising", "in2"),
+        edge("c", "m", "value", "in3"),
+        edge("m", "aa", "result", "alarm"),
+    ]
+    outputs = {"a": {"value": 80}, "p": {"rising": True}, "c": {"value": 0}, "m": {"result": True}}
+    assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is fired

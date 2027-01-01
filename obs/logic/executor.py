@@ -466,7 +466,8 @@ class GraphExecutor:
         gets through to the input, so a true there is a new alarm even beside a
         level. It gets through a block whose output is true when the impulse
         makes that output true, or when one of its inputs carries the impulse
-        already (an OR beside an object that is true). Whether the impulse
+        already (an OR beside an object that is true). In a math_rules block the
+        parts of its rules count like such blocks. Whether the impulse
         makes an output true is found out by evaluating the blocks of
         ``_ALARM_PURE_TYPES`` once more with every impulse at rest, and those of
         ``_ALARM_REPLAY_TYPES`` on their state before the run (a closed Gate
@@ -551,11 +552,67 @@ class GraphExecutor:
                     )
                     wired = {port: origin for port, origin in wired.items() if port == "in" and open_}
                 handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
-                    not self._to_bool(at_rest(source, handle)) or any(hands_on(*origin) for origin in wired.values())
+                    not self._to_bool(at_rest(source, handle)) or passes_on(source, wired)
                 )
             return handing_on[key]
 
+        def passes_on(source: str, wired: dict[str, tuple[str, str]]) -> bool:
+            carrying = {port for port, origin in wired.items() if hands_on(*origin)}
+            if not carrying or nodes[source].type != "math_rules":
+                return bool(carrying)
+            now = {port: outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()}
+            rest = {port: at_rest(*origin) for port, origin in wired.items()}
+            return self._rules_pass_on(nodes[source].data, now, rest, carrying)
+
         return only, hands_on(*alarm_source)
+
+    def _rules_pass_on(self, d: dict[str, Any], now: dict[str, Any], rest: dict[str, Any], carrying: set[str]) -> bool:
+        """Whether an impulse on the *carrying* inputs gets through the rules of a math_rules block.
+
+        *now* and *rest* are the inputs with the impulse and with it at rest. The
+        parts of an expression count like blocks: one hands the impulse on when
+        it is true and either false at rest or made of a part that hands it on.
+        So ``in1 and in2`` stops it while ``in2`` is 0, as a closed AND does.
+        """
+
+        def numbers(inputs: dict[str, Any]) -> dict[str, Any]:
+            # An idle trigger output of a hems_surplus block is absent and off.
+            return {port: self._try_num(False if value is None else value) for port, value in inputs.items()}
+
+        contexts = (numbers(now), numbers(rest))
+        carried = set(carrying)
+
+        def values(part: ast.expr) -> list[Any]:
+            found = []
+            for context in contexts:
+                try:
+                    found.append(self._safe_eval(ast.unparse(part), context))
+                except ExecutionError:
+                    found.append(None)  # a part that is not reached, or has no result at rest
+            return found
+
+        def part_passes_on(part: ast.expr) -> bool:
+            if not any(isinstance(name, ast.Name) and name.id in carried for name in ast.walk(part)):
+                return False
+            if isinstance(part, ast.Name):
+                return True
+            true_now, true_at_rest = (bool(value) for value in values(part))
+            if not true_now or not true_at_rest:
+                return true_now
+            parts: list[Any] = list(ast.iter_child_nodes(part))
+            if isinstance(part, ast.IfExp):
+                parts = [part.test, part.body if values(part.test)[0] else part.orelse]
+            return any(part_passes_on(child) for child in parts if isinstance(child, ast.expr))
+
+        passed = False
+        for expression in math_rules.expressions(d):
+            rule = ast.parse(expression, mode="eval").body
+            passed = part_passes_on(rule)
+            results = values(rule)
+            carried = carrying | ({"x"} if passed else set())
+            for context, result in zip(contexts, results, strict=True):
+                context["x"] = result
+        return passed
 
     def _replay_at_rest(self, node: LogicNode, inputs: dict[str, Any], handle: str) -> Any:
         """*node*'s *handle* on *inputs*, evaluated on a copy of its state before this run."""
