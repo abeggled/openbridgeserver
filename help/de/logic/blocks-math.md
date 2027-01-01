@@ -56,6 +56,12 @@ und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, we
 - eine Regel nicht berechnet werden kann, z. B. bei einer Division durch null;
 - ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
 
+**Achtung bei einem weiteren Baustein dahinter:** Bausteine wie **Begrenzer**, **Skalieren** oder
+**NICHT** rechnen ohne Eingangswert mit 0 bzw. falsch weiter, wie nach jedem anderen Baustein ohne
+Ergebnis. Ein **Objekt schreiben** dahinter schreibt dann diesen Wert. Begrenzen und Umrechnen
+lässt sich stattdessen in einer letzten Regel, z. B. `max(0, min(100, x))`. Sonst hält ein
+**Änderungsfilter** direkt vor **Objekt schreiben** den Wert zurück.
+
 Im Debug-Modus nennt die Fehlermeldung die Nummer der Regel. Eingänge, die keine Regel verwendet,
 dürfen leer bleiben.
 

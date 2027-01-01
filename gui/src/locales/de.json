@@ -2959,7 +2959,7 @@
         "expression": "Ausdruck von Regel {n}",
         "varsFirst": "Variablen: in1 bis in{n}",
         "varsNext": "Variablen: in1 bis in{n}, x (= Ergebnis von Regel {prev})",
-        "resultHint": "Die letzte Regel liefert das Ergebnis. Fehlt ein verwendeter Wert oder schlägt eine Regel fehl, gibt der Baustein nichts aus.",
+        "resultHint": "Die letzte Regel liefert das Ergebnis. Fehlt ein verwendeter Wert oder schlägt eine Regel fehl, gibt der Baustein nichts aus. Ein weiterer Baustein dahinter kann dann mit 0 oder falsch weiterrechnen.",
         "functionsHint": "Operatoren und Funktionen wie beim Baustein Formel: abs round min max sqrt floor ceil und alle math.*-Funktionen.",
         "issues": {
           "empty": "Der Ausdruck fehlt.",

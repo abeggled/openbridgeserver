@@ -533,3 +533,19 @@ def test_a_loop_into_an_unused_input_is_no_cycle(expression, cyclic):
         assert outputs["m"]["__diagnostic__"] == "graph_cycle"
     else:
         assert (outputs["m"], outputs["f"]) == ({"result": 20}, {"result": 21})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filtered", [True, False])
+async def test_a_missing_result_behind_another_block_is_held_back_only_by_a_change_filter(filtered):
+    """Like behind any other block: a Limiter takes the missing value as 0. The help says so."""
+    written = await run_events(
+        [read("a"), rules("100 / in1"), node("n", "clamp", {"min": 0, "max": 100}), node("cf", "change_filter")],
+        [
+            edge("a", "m", "value", "in1"),
+            edge("m", "n", "result", "value"),
+            *([edge("n", "cf", "result"), edge("cf", "w", "out", "value")] if filtered else [edge("n", "w", "result", "value")]),
+        ],
+        [("a", 0), ("a", 4)],
+    )
+    assert written == [None if filtered else 0, 25]

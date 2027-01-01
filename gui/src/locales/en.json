@@ -2959,7 +2959,7 @@
         "expression": "Expression of rule {n}",
         "varsFirst": "Variables: in1 to in{n}",
         "varsNext": "Variables: in1 to in{n}, x (= result of rule {prev})",
-        "resultHint": "The last rule provides the result. If a value in use is missing or a rule fails, the block outputs nothing.",
+        "resultHint": "The last rule provides the result. If a value in use is missing or a rule fails, the block outputs nothing. A further block behind it may then carry on with 0 or false.",
         "functionsHint": "Operators and functions as in the Formula block: abs round min max sqrt floor ceil and all math.* functions.",
         "issues": {
           "empty": "The expression is missing.",

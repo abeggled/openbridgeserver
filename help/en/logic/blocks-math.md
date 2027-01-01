@@ -53,6 +53,12 @@ result, and a directly connected **Write Object** does not write. This applies w
 - a rule cannot be calculated, e.g. because of a division by zero;
 - a result or intermediate result is not a finite number.
 
+**Take care with a further block behind it:** blocks such as **Limiter**, **Scale** or **NOT** carry
+on with 0 or false when they have no input value, as behind any other block without a result. A
+**Write Object** behind them then writes that value. Limit or convert in a last rule instead, e.g.
+`max(0, min(100, x))`. Otherwise a **Change Filter** directly before the **Write Object** holds the
+value back.
+
 In debug mode the error message names the number of the rule. Inputs that no rule uses can stay
 empty.
 
