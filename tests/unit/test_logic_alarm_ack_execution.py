@@ -14,7 +14,7 @@ import copy
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1322,6 +1322,68 @@ async def test_alarm_search_with_nineteen_sources_keeps_the_event_loop_responsiv
 
 
 @pytest.mark.asyncio
+async def test_older_worker_correction_preserves_a_new_alarm_and_its_next_acknowledgement():
+    sheet = _sheet_without(
+        [
+            node("rb", "datapoint_read", {"datapoint_id": str(uuid.uuid4())}),
+            node("cf", "change_filter"),
+            node("m", "math_rules", {"rules": [{"expression": "in1"}]}),
+        ],
+        [
+            edge("ra", "cf", "value", "in"),
+            edge("cf", "m", "changed", "in1"),
+            edge("m", "aa", "result", "alarm"),
+        ],
+        {("ra", "aa")},
+    )
+    assert (await sheet.event(ALARM_DP, 1))["aa"]["unacked"] is True
+    assert (await sheet.event(ACK_DP, True))["aa"]["acked"] is True
+    await sheet.event(ACK_DP, False)
+
+    loop = asyncio.get_running_loop()
+    loop_thread = get_ident()
+    pulse_run = loop.create_future()
+    pulse_queued = Event()
+    scheduled = Event()
+    execute = GraphExecutor.execute
+
+    async def run(overrides):
+        return await sheet.manager._execute_graph(GRAPH, "Alarm", sheet.flow, overrides)
+
+    def queue_pulse():
+        sheet.values[ALARM_DP] = 2
+        pulse_run.set_result(asyncio.create_task(run({"ra": {"value": 2, "changed": True}})))
+        # Give the pulse run a chance to wait for the graph's lock before the
+        # unrelated run finishes its first executor pass.
+        loop.call_soon(pulse_queued.set)
+
+    def overlap(executor, input_overrides=None, **kwargs):
+        if "rb" in (input_overrides or {}) and not scheduled.is_set():
+            scheduled.set()
+            loop.call_soon_threadsafe(queue_pulse)
+            if get_ident() != loop_thread:
+                assert pulse_queued.wait(timeout=2)
+        return execute(executor, input_overrides, **kwargs)
+
+    with (
+        patch.object(GraphExecutor, "execute", overlap),
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        unrelated = asyncio.create_task(run({"rb": {"value": 9, "changed": True}}))
+        pulse = await asyncio.wait_for(pulse_run, timeout=3)
+        idle, alarm = await asyncio.gather(unrelated, pulse)
+
+    assert idle["aa"]["unacked"] is False
+    assert alarm["aa"]["unacked"] is True
+    assert sheet.sent == ["Leckage Keller", "Leckage Keller"]
+    assert sheet.state["unacked"] is True
+    ack = await sheet.event(ACK_DP, True)
+    assert ack["aa"]["acked"] is True
+    assert ack["aa"]["unacked"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("clear_mode", ["auto", "latching"])
 async def test_the_next_trigger_pulse_after_an_acknowledgement_reports_again(clear_mode):
     sheet = Sheet({ACK_DP: False}, _cron_flow(clear_mode=clear_mode, end_message="Ende"))
@@ -1901,10 +1963,18 @@ async def test_repeated_report_pulse_reopens_a_downstream_alarm():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_calendar", [False, True])
-async def test_an_independent_calendar_cannot_block_the_alarm_scheduler(with_calendar):
+@pytest.mark.parametrize("with_worker", [False, True])
+async def test_an_independent_calendar_cannot_block_the_alarm_scheduler(with_calendar, with_worker):
     url = "https://calendar.example/office.ics"
     calendar = {"url": url, "refresh_interval_min": 60}
-    sheet = _sheet_without([node("calendar", "ical", calendar)] if with_calendar else [], [], set())
+    nodes = [node("calendar", "ical", calendar)] if with_calendar else []
+    wires = []
+    removed = set()
+    if with_worker:
+        nodes.append(node("m", "math_rules", {"rules": [{"expression": "in1"}]}))
+        wires.extend([edge("ra", "m", "value", "in1"), edge("m", "aa", "result", "alarm")])
+        removed.add(("ra", "aa"))
+    sheet = _sheet_without(nodes, wires, removed)
     cache = {
         "_ical_last_attempt_url": url,
         "_ical_last_attempt_limit": _ical_payload_limit_bytes(calendar),
@@ -2062,6 +2132,11 @@ def test_a_scoped_state_brings_over_only_what_the_run_changed():
     del scoped.view["removed"]
     scoped.view["kept"]["n"] = 10  # shared with the live entry
     live["kept"] = {"n": 11}  # meanwhile replaced by an overlapping run
+    scoped.refresh()
+    assert scoped.view["kept"] is live["kept"]
     scoped.commit()
     assert live == {"kept": {"n": 11}, "replaced": {"n": 20}, "outside": {"n": 4}, "added": {"n": 5}}
+    live["replaced"] = {"n": 21}
+    scoped.commit()
+    assert live["replaced"] == {"n": 21}
     assert _scoped(live, frozenset()) is None

@@ -27,6 +27,7 @@ import stat
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -907,12 +908,24 @@ class _ScopedState:
         self.view.update(_safe_deepcopy_state({key: value for key, value in live.items() if key in outside}))
         self._initial = {key: value for key, value in self.view.items() if key not in outside}
 
+    def refresh(self) -> None:
+        """Pick up work committed while awaiting the worker lock."""
+        local = {key: value for key, value in self.view.items() if key in self.outside or self._initial.get(key, _NO_STATE) is not value}
+        removed = self._initial.keys() - self.view.keys()
+        self._initial = {key: value for key, value in self.live.items() if key not in self.outside}
+        self.view.clear()
+        self.view.update(self._initial)
+        self.view.update(local)
+        for key in removed:
+            self.view.pop(key, None)
+
     def commit(self) -> None:
         for key, value in self.view.items():
             if key not in self.outside and self._initial.get(key, _NO_STATE) is not value:
                 self.live[key] = value
         for key in self._initial.keys() - self.view.keys():
             self.live.pop(key, None)
+        self._initial = {key: value for key, value in self.view.items() if key not in self.outside}
 
 
 _NO_STATE = object()
@@ -5570,18 +5583,20 @@ class LogicManager:
             placed = open_runs.get(countdown_run)
             open_runs[countdown_run] = _CountdownRun(placed.arrived if placed is not None else _countdown_now(), flow, frozenset(overrides))
         try:
-            result = await self._execute_graph_impl(
-                graph_id,
-                name,
-                flow,
-                overrides,
-                logic_depth,
-                debug_overrides,
-                debug_input_capture,
-                run_tag=run_tag,
-                writes_from=writes_from,
-                countdown_run=countdown_run,
-            )
+            async with AsyncExitStack() as initial_worker_pass:
+                result = await self._execute_graph_impl(
+                    graph_id,
+                    name,
+                    flow,
+                    overrides,
+                    logic_depth,
+                    debug_overrides,
+                    debug_input_capture,
+                    run_tag=run_tag,
+                    writes_from=writes_from,
+                    countdown_run=countdown_run,
+                    initial_worker_pass=initial_worker_pass,
+                )
         except _ObsoleteGraphExecution:
             if obsolete_report is not None:
                 obsolete_report.update(obsolete=True, acted=run_tag in self._hems_acted_runs)
@@ -5710,6 +5725,7 @@ class LogicManager:
         *,
         run_tag: int,
         countdown_run: int,
+        initial_worker_pass: AsyncExitStack,
         writes_from: str | None = None,
     ) -> dict[str, Any]:
         execute_now = datetime.now(UTC)
@@ -5806,6 +5822,7 @@ class LogicManager:
         run_executor_in_worker = (
             has_python_scripts or capture_debug_inputs or bool(alarm_ids and alarm_ids & _downstream_closure(rule_ids, _effective_edges))
         )
+        initial_worker_lock_held = False
         missing_cf_override_values: dict[str, dict[str, Any]] = {}
 
         def _debug_run_overrides(candidate: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -5825,7 +5842,6 @@ class LogicManager:
             *,
             commit_memory: bool = False,
             known_outputs: dict[str, dict[str, Any]] | None = None,
-            executor_lock_held: bool = False,
         ) -> dict[str, dict[str, Any]]:
             execute_args = partial(
                 executor.execute,
@@ -5851,7 +5867,7 @@ class LogicManager:
                             logger.exception("Graph %s: cancelled executor worker failed while draining", graph_id)
                         raise
 
-                if executor_lock_held:
+                if initial_worker_lock_held:
                     result = await _run_worker()
                 else:
                     execution_lock = self._graph_executor_locks.setdefault(graph_id, asyncio.Lock())
@@ -6470,35 +6486,29 @@ class LogicManager:
         )
         _pulse_hysteresis_prior: dict[str, Any] = {}
 
-        # Executor nodes mutate their hysteresis mapping synchronously.  Run
-        # the first pass against an isolated snapshot so a worker made
-        # obsolete by a concurrent save cannot leak state into the replacement
-        # graph.  Commit only after the pass proves its generation is current.
         try:
             if run_executor_in_worker:
+                # Keep the first pass and its pre-action corrections together
+                # so a queued run starts from the corrected state.
                 execution_lock = self._graph_executor_locks.setdefault(graph_id, asyncio.Lock())
-                try:
-                    async with execution_lock:
-                        # Snapshot and commit inside the same critical section so
-                        # overlapping executions observe the preceding pass's
-                        # committed state instead of overwriting it from a stale copy.
-                        base_hyst, execution_hyst = await _run_graph_state_copy_in_worker(_copy_graph_worker_state, hyst)
-                        _pulse_hysteresis_prior = {n.id: execution_hyst.get(n.id, False) for n in flow.nodes if n.type == "hysteresis"}
-                        executor = await _executor(execution_hyst)
-                        if self._ical_cache_generations.get(graph_id) is not ical_generation:
-                            raise _ObsoleteGraphExecution
-                        pre_execute_hyst = _safe_deepcopy_state(hyst) if _needs_pre_execute_snapshot else None
-                        pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
-                        _read_countdowns()
-                        outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
-                        self._note_countdown_views(graph_id, overrides, countdown_views, run_tag)
-                        _merge_worker_state(base_hyst, execution_hyst, hyst)
-                        # The worker snapshot is discarded from here on. Point the
-                        # executor at the live state, or the deferred Memory commit
-                        # below would land in that snapshot and be lost (#1263).
-                        executor.hysteresis_state = hyst
-                finally:
-                    self._prune_graph_executor_lock(graph_id)
+                initial_worker_pass.callback(self._prune_graph_executor_lock, graph_id)
+                await initial_worker_pass.enter_async_context(execution_lock)
+                initial_worker_lock_held = True
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
+                if scoped_hyst is not None:
+                    scoped_hyst.refresh()
+                target_hyst = hyst
+                base_hyst, hyst = await _run_graph_state_copy_in_worker(_copy_graph_worker_state, target_hyst)
+                _pulse_hysteresis_prior = {n.id: hyst.get(n.id, False) for n in flow.nodes if n.type == "hysteresis"}
+                executor = await _executor(hyst)
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
+                pre_execute_hyst = base_hyst if _needs_pre_execute_snapshot else None
+                pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
+                _read_countdowns()
+                outputs = await _execute_pass(executor, aug_overrides)
+                self._note_countdown_views(graph_id, overrides, countdown_views, run_tag)
             else:
                 _pulse_hysteresis_prior = {n.id: hyst.get(n.id, False) for n in flow.nodes if n.type == "hysteresis"}
                 executor = await _executor(hyst)
@@ -7870,6 +7880,16 @@ class LogicManager:
                     hyst[node_id] = stateful_hyst[node_id]
                 else:
                     hyst.pop(node_id, None)
+
+        if initial_worker_lock_held:
+            _merge_worker_state(base_hyst, hyst, target_hyst)
+            hyst = target_hyst
+            if scoped_hyst is not None:
+                scoped_hyst.commit()
+            # Later passes and the deferred Memory commit use the live state.
+            executor.hysteresis_state = hyst
+            await initial_worker_pass.aclose()
+            initial_worker_lock_held = False
 
         # A timer_delay gets an override only on the run that fires it, which
         # is a discrete tick exactly like a cron firing.
