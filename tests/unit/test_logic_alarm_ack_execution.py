@@ -1034,6 +1034,72 @@ async def test_cancelled_arithmetic_impulse_does_not_reopen_an_acknowledged_alar
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expressions", "branch_source", "fire_triggers", "reopened"),
+    [
+        (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["select"], False),
+        (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["alarm"], False),
+        (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["select", "alarm"], True),
+        (["(round(in1 + in2) or in3) if in2 else round(in1 + 1)"], "alarm", ["select"], False),
+        (["(round(in1 + in2) or in3) if in2 else round(in1 + 1)"], "alarm", ["select", "alarm"], True),
+        (["round(in1 + in3) if in2 else round(in1 + 1)"], "select", ["select"], False),
+        (["in2", "(round(in1) or in3) if x else round(in1)"], "alarm", ["select", "alarm"], True),
+        (["in3", "(round(in1) or x) if in2 else round(in1)"], "alarm", ["select", "alarm"], True),
+        (["(round(in1) or not in3) if in2 else round(in1)"], "xor", ["select", "alarm"], True),
+        (["in2 + 0 * in3", "(round(in1) or in3) if x else round(in1)"], "alarm", ["select", "alarm"], True),
+        (["1 / (1 - in2 + in3)", "(round(in1) or in3) if x and in2 else round(in1)"], "alarm", ["select", "alarm"], False),
+    ],
+)
+async def test_only_an_independent_pulse_reopens_an_alarm_when_the_branch_switches(expressions, branch_source, fire_triggers, reopened):
+    extra_nodes, extra_edges = [], []
+    selector = edge("select", "m", "trigger", "in2")
+    branch = edge(branch_source, "m", "trigger", "in3")
+    if branch_source == "xor":
+        # The selector sees the same pulse via two wires. The branch input
+        # also sees that pulse, combined with the independent alarm pulse.
+        extra_nodes = [node("idle", "timer_cron"), node("or", "or", {"input_count": 3}), node("xor", "xor")]
+        extra_edges = [
+            edge("select", "or", "trigger", "in1"),
+            edge("select", "or", "trigger", "in2"),
+            edge("idle", "or", "trigger", "in3"),
+            edge("select", "xor", "trigger", "in1"),
+            edge("alarm", "xor", "trigger", "in2"),
+        ]
+        selector = edge("or", "m", "out", "in2")
+        branch = edge("xor", "m", "out", "in3")
+    flow = _flow(
+        [
+            node("select", "timer_cron"),
+            node("alarm", "timer_cron"),
+            node("m", "math_rules", {"input_count": 3, "rules": [{"expression": e} for e in expressions]}),
+            *extra_nodes,
+        ],
+        [
+            edge("ra", "m", "value", "in1"),
+            selector,
+            branch,
+            edge("m", "aa", "result", "alarm"),
+            *extra_edges,
+        ],
+    )
+    flow.edges.pop(0)
+    sheet = Sheet({ALARM_DP: False, ACK_DP: False}, flow)
+    before = await sheet.event(ALARM_DP, True)
+    ack = await sheet.event(ACK_DP, True)
+    assert ack["aa"]["unacked"] is False and len(sheet.sent) == 1
+
+    with (
+        patch("obs.adapters.registry.get_instance_by_id", return_value=sheet.adapter),
+        patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")),
+    ):
+        out, _ = await sheet.manager.execute_graph_debug(GRAPH, fire_triggers=fire_triggers)
+
+    assert out["m"]["result"] == before["m"]["result"]
+    assert out["aa"]["unacked"] is reopened
+    assert len(sheet.sent) == (2 if reopened else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("clear_mode", ["auto", "latching"])
 async def test_the_next_trigger_pulse_after_an_acknowledgement_reports_again(clear_mode):
     sheet = Sheet({ACK_DP: False}, _cron_flow(clear_mode=clear_mode, end_message="Ende"))

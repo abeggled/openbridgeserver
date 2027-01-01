@@ -21,7 +21,7 @@ from datetime import date as _date
 from datetime import datetime as _datetime
 from datetime import time as _time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from functools import lru_cache
+from functools import cache, lru_cache
 from types import CodeType
 from typing import Any
 from zoneinfo import ZoneInfo as _ZoneInfo
@@ -129,6 +129,7 @@ _ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision",
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
+_AlarmPulse = tuple[str, str]
 
 
 class NotWholeFloat(float):
@@ -504,19 +505,19 @@ class GraphExecutor:
                 return {}
             return edge_map.get(source, {})
 
-        resting: dict[tuple[str, str], Any] = {}
+        resting: dict[tuple[str, str, frozenset[_AlarmPulse]], Any] = {}
 
-        def at_rest(source: str, handle: str) -> Any:
-            """The value of *source*'s *handle* with every impulse upstream at rest."""
-            key = (source, handle)
+        def at_rest(source: str, handle: str, kept: frozenset[_AlarmPulse]) -> Any:
+            """The value with upstream impulses at rest except the ones held active in *kept*."""
+            key = (source, handle, kept)
             if key in resting:
                 return resting[key]
             actual = outputs.get(source, {}).get(handle)
             resting[key] = actual  # a loop back to here changes nothing
             wired = feeding(source)
-            upstream = {port: at_rest(*origin) for port, origin in wired.items()}
+            upstream = {port: at_rest(*origin, kept) for port, origin in wired.items()}
             if is_pulse(source, handle):
-                value = False if self._to_bool(actual) else actual
+                value = False if (source, handle) not in kept and self._to_bool(actual) else actual
             elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
                 value = actual  # no impulse changes what comes in
             elif nodes[source].type in _ALARM_PURE_TYPES:
@@ -535,13 +536,15 @@ class GraphExecutor:
             resting[key] = value
             return value
 
-        handing_on: dict[tuple[str, str], bool] = {}
+        handing_on: dict[tuple[str, str, frozenset[_AlarmPulse]], bool] = {}
 
-        def hands_on(source: str, handle: str) -> bool:
+        def hands_on(source: str, handle: str, kept: frozenset[_AlarmPulse]) -> bool:
             """*source*'s *handle* is true and carries an impulse: the impulse makes
             it true, or it stays true and one of its inputs carries one. A Gate
             passes on only what comes in at its data input, and only while open."""
-            key = (source, handle)
+            if (source, handle) in kept:
+                return False  # this pulse is fixed in the comparison, like a level
+            key = (source, handle, kept)
             if key not in handing_on:
                 handing_on[key] = False  # a loop back to here carries nothing
                 wired = feeding(source)
@@ -552,24 +555,53 @@ class GraphExecutor:
                     )
                     wired = {port: origin for port, origin in wired.items() if port == "in" and open_}
                 handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
-                    not self._to_bool(at_rest(source, handle)) or passes_on(source, wired)
+                    not self._to_bool(at_rest(source, handle, kept)) or passes_on(source, wired, kept)
                 )
             return handing_on[key]
 
-        def passes_on(source: str, wired: dict[str, tuple[str, str]]) -> bool:
-            carrying = {port for port, origin in wired.items() if hands_on(*origin)}
+        def passes_on(source: str, wired: dict[str, tuple[str, str]], kept: frozenset[_AlarmPulse]) -> bool:
             if source not in nodes or nodes[source].type != "math_rules":
-                return bool(carrying)
+                return any(hands_on(*origin, kept) for origin in wired.values())
             now = {port: outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()}
-            rest = {port: at_rest(*origin) for port, origin in wired.items()}
-            return self._rules_pass_on(nodes[source].data, now, rest, carrying)
 
-        return only, hands_on(*alarm_source)
+            @cache
+            def replay(fixed: frozenset[_AlarmPulse]) -> tuple[dict[str, Any], set[str]]:
+                rest = {port: at_rest(*origin, fixed) for port, origin in wired.items()}
+                carrying = {port for port, origin in wired.items() if hands_on(*origin, fixed)}
+                return rest, carrying
 
-    def _rules_pass_on(self, d: dict[str, Any], now: dict[str, Any], rest: dict[str, Any], carrying: set[str]) -> bool:
+            def pulse_sources(ports: set[str]) -> set[_AlarmPulse]:
+                upstream = [wired[port] for port in ports]
+                visited: set[_AlarmPulse] = set()
+                fired: set[_AlarmPulse] = set()
+                while upstream:
+                    origin = upstream.pop()
+                    if origin in visited:
+                        continue
+                    visited.add(origin)
+                    node, handle = origin
+                    if is_pulse(node, handle):
+                        if self._to_bool(outputs.get(node, {}).get(handle)):
+                            fired.add(origin)
+                    else:
+                        upstream.extend(feeding(node).values())
+                return fired
+
+            return self._rules_pass_on(math_rules.expressions(nodes[source].data), now, replay, pulse_sources, kept)
+
+        return only, hands_on(*alarm_source, frozenset())
+
+    def _rules_pass_on(
+        self,
+        expressions: list[str],
+        now: dict[str, Any],
+        replay: Callable[[frozenset[_AlarmPulse]], tuple[dict[str, Any], set[str]]],
+        pulse_sources: Callable[[set[str]], set[_AlarmPulse]],
+        kept: frozenset[_AlarmPulse],
+    ) -> bool:
         """Whether an impulse gets through the rules of a math_rules block.
 
-        *now* and *rest* are the inputs with the impulse and with it at rest;
+        *now* and *replay(kept)* give the inputs with the impulse active and at rest;
         the *carrying* ones are true and hand it on. An impulse can also arrive
         as a falling value, which a part such as ``not in2`` turns around. The
         parts of an expression count like blocks: one hands the impulse on when
@@ -581,9 +613,16 @@ class GraphExecutor:
             # An idle trigger output of a hems_surplus block is absent and off.
             return {port: self._try_num(False if value is None else value) for port, value in inputs.items()}
 
+        rest, carrying = replay(kept)
         contexts = (numbers(now), numbers(rest))
         carried = set(carrying)
-        changed = {port for port, value in contexts[0].items() if value != contexts[1][port]}
+        changed_inputs = {port for port, value in contexts[0].items() if value != contexts[1][port]}
+        changed = changed_inputs
+        previous_inputs: set[str] = set()
+
+        def referenced_inputs(part: ast.expr) -> set[str]:
+            names = {name.id for name in ast.walk(part) if isinstance(name, ast.Name)}
+            return (names - {"x"}) | previous_inputs if "x" in names else names
 
         def values(part: ast.expr) -> list[Any]:
             found = []
@@ -593,6 +632,15 @@ class GraphExecutor:
                 except ExecutionError:
                     found.append(None)  # a part that is not reached, or has no result at rest
             return found
+
+        def selection_with(test: ast.expr, fixed: frozenset[_AlarmPulse]) -> bool | None:
+            context = numbers(replay(fixed)[0])
+            try:
+                for expression in expressions[:index]:
+                    context["x"] = self._safe_eval(expression, context)
+                return bool(self._safe_eval(ast.unparse(test), context))
+            except ExecutionError:
+                return None
 
         def part_passes_on(part: ast.expr) -> bool:
             if not any(isinstance(name, ast.Name) and name.id in carried | changed for name in ast.walk(part)):
@@ -610,18 +658,27 @@ class GraphExecutor:
             parts: list[Any] = list(ast.iter_child_nodes(part))
             if isinstance(part, ast.IfExp):
                 selected, resting = (bool(value) for value in values(part.test))
-                parts = [part.body if selected else part.orelse]
+                active = part.body if selected else part.orelse
+                parts = [active]
                 if selected != resting:
-                    # Compare the two branches actually taken. Replaying the
-                    # active branch at rest can invent an effect of the same
-                    # impulse that selected it.
                     if current == at_rest:
-                        return False
+                        # Selection made no difference. Hold its impulses
+                        # fixed while checking the active branch for a pulse
+                        # of its own, including through previous rules' x.
+                        fixed = kept | pulse_sources(referenced_inputs(part.test) & changed_inputs)
+                        # A referenced pulse may leave the selector unchanged.
+                        # Let it be replayed if the active branch can use it.
+                        shared = (fixed - kept) & pulse_sources(referenced_inputs(active) & now.keys())
+                        for origin in sorted(shared):
+                            trial = fixed - {origin}
+                            if selection_with(part.test, trial) is selected:
+                                fixed = trial
+                        return fixed != kept and self._rules_pass_on([*expressions[:index], ast.unparse(active)], now, replay, pulse_sources, fixed)
                     parts.append(part.test)
             return any(part_passes_on(child) for child in parts if isinstance(child, ast.expr))
 
         passed = False
-        for expression in math_rules.expressions(d):
+        for index, expression in enumerate(expressions):
             rule = ast.parse(expression, mode="eval").body
             passed = part_passes_on(rule)
             results = values(rule)
@@ -629,6 +686,7 @@ class GraphExecutor:
             changed = (changed - {"x"}) | ({"x"} if results[0] != results[1] else set())
             for context, result in zip(contexts, results, strict=True):
                 context["x"] = result
+            previous_inputs = referenced_inputs(rule)
         return passed
 
     def _replay_at_rest(self, node: LogicNode, inputs: dict[str, Any], handle: str) -> Any:
