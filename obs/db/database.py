@@ -1577,6 +1577,18 @@ async def _migration_v60_knx_imported_dpts(conn: aiosqlite.Connection) -> None:
     await _create_internal_ga_triggers(conn, (("knx_imported_dpts", "address"),))
 
 
+_MIGRATION_V61_HTTP_API_RESPONSE_CACHE = """
+CREATE TABLE IF NOT EXISTS http_api_response_cache (
+    instance_id TEXT NOT NULL REFERENCES adapter_instances(id) ON DELETE CASCADE,
+    cache_key   TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    fetched_at  REAL NOT NULL,
+    body        BLOB NOT NULL,
+    PRIMARY KEY (instance_id, cache_key)
+);
+"""
+
+
 async def _create_internal_ga_triggers(conn: aiosqlite.Connection, columns: tuple[tuple[str, str], ...]) -> None:
     from obs.adapters.knx.group_address import sql_is_internal_ga
 
@@ -1654,6 +1666,8 @@ MIGRATIONS: list[tuple[int, str | Callable]] = [
     (58, _migration_v58_cron_dialect),
     # V59 only existed on the development branch of #1313 and is skipped like V30/V31.
     (60, _migration_v60_knx_imported_dpts),
+    # HTTP_API adapter (#1615): the last answer per capability survives a restart.
+    (61, _MIGRATION_V61_HTTP_API_RESPONSE_CACHE),
 ]
 
 

@@ -471,13 +471,41 @@ def _redact_instance_config(adapter_type: str, config: dict[str, Any], *, privil
     if privileged:
         # Admins configure instances in the Admin GUI and keep seeing the real values.
         return config
+    if adapter_type == "HTTP_API":
+        return _redact_http_api_config(config)
     # Delegated readers never see a secret the schema marks with `format: password` (#1392, #1400).
     return redact_sensitive_fields(config, _secret_config_fields(adapter_type))
 
 
+def _redact_http_api_config(config: dict[str, Any]) -> dict[str, Any]:
+    """HTTP_API keeps its credentials among ``values``; the profile marks which are secret (#1615)."""
+    from obs.adapters.http_api.adapter import redact_secret_values
+
+    return redact_secret_values(config, REDACTED)
+
+
 def _restore_redacted_secrets(adapter_type: str, stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Keep the stored secrets wherever a client sends the redacted placeholder back."""
+    if adapter_type == "HTTP_API":
+        return _restore_http_api_secrets(stored, incoming)
     return restore_redacted_fields(stored, incoming, _secret_config_fields(adapter_type))
+
+
+def _restore_http_api_secrets(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Echoed placeholders in ``values`` take the stored secret where both profiles mark the field secret.
+
+    The new profile must still call it secret: otherwise a profile edit could turn a
+    stored credential into a plain value that redaction no longer covers.
+    """
+    from obs.adapters.http_api.adapter import secret_value_fields
+
+    values = incoming.get("values")
+    stored_values = stored.get("values")
+    if not isinstance(values, dict):
+        return dict(incoming)
+    secret = secret_value_fields(stored) & secret_value_fields(incoming)
+    restored = restore_redacted_fields(stored_values if isinstance(stored_values, dict) else {}, values, secret)
+    return {**incoming, "values": restored}
 
 
 def _instance_out(row: Any, instance: Any | None, *, privileged: bool) -> AdapterInstanceOut:
