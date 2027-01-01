@@ -609,7 +609,12 @@ class GraphExecutor:
                 return part.id in carried
             parts: list[Any] = list(ast.iter_child_nodes(part))
             if isinstance(part, ast.IfExp):
-                parts = [part.test, part.body if values(part.test)[0] else part.orelse]
+                selected, resting = (bool(value) for value in values(part.test))
+                parts = [part.body if selected else part.orelse]
+                # The condition can carry the impulse only by selecting a
+                # different value. The selected branch can carry its own pulse.
+                if selected != resting and current != at_rest:
+                    parts.append(part.test)
             return any(part_passes_on(child) for child in parts if isinstance(child, ast.expr))
 
         passed = False

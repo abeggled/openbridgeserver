@@ -7345,6 +7345,7 @@ class LogicManager:
                             if not idle_only:
                                 return False  # what a block with state makes of a pulse is unknown
                             opaque_origins.update(_handle_origins.get(edge.source, ()))
+                has_firing_origin = False
                 if idle_only:
                     # The ordinary relay pass prunes inputs that have no
                     # effect individually. At an AND with two idle inputs,
@@ -7352,8 +7353,9 @@ class LogicManager:
                     # Use the structurally traced origins for this decision.
                     pulse_handles = opaque_origins | {(source_id, handle) for source_id, handles in origins.items() for handle in handles}
                     idle_handles = {origin for origin in pulse_handles if not _origin_pulsed(origin)}
-                    if not idle_handles or idle_handles == pulse_handles:
+                    if not idle_handles:
                         return True
+                    has_firing_origin = idle_handles != pulse_handles
                     if idle_handles & opaque_origins:
                         return False  # an idle pulse through a stateful relay cannot be replayed
                     for source_id, handles in origins.items():
@@ -7368,7 +7370,7 @@ class LogicManager:
                 states = {source_id: _pulse_states(source_id, handles) for source_id, handles in origins.items()}
                 if not all(states.values()) or math.prod(map(len, states.values())) > _MAX_PROBED_COMBINATIONS:
                     # Above the bound, keep the documented fallback: a real pulse lets the write through.
-                    return idle_only
+                    return has_firing_origin
                 key = ("math_rules", target_node.id, idle_only)
                 if key in probe_cache:
                     return probe_cache[key]
@@ -10565,8 +10567,9 @@ class LogicManager:
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,
         # then publish DataValueEvent so registry, ring-buffer, MQTT and WS all get notified.
         for write_id in math_rules_write_sources:
-            if _write_depends_on_idle_pulse(write_id):
-                outputs[write_id]["_write_value"] = None
+            write_output = outputs.get(write_id, {})
+            if write_output.get("_write_value") is not None and _write_depends_on_idle_pulse(write_id):
+                write_output["_write_value"] = None
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
         try:
             written = await self._apply_datapoint_write_outputs(

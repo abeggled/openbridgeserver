@@ -101,6 +101,7 @@ async def test_a_firing_pulse_does_not_release_a_write_depending_on_an_idle_puls
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_is_level", [False, True], ids=["first-pulse", "first-level"])
 @pytest.mark.parametrize(
     ("firing", "formula", "write_override", "expected"),
     [
@@ -111,23 +112,26 @@ async def test_a_firing_pulse_does_not_release_a_write_depending_on_an_idle_puls
         (("a",), "50 + in1 + in2", {"w": {"value": 77}}, [77]),
     ],
 )
-async def test_joint_idle_pulses_through_an_and_hold_the_dependent_write(firing, formula, write_override, expected):
+async def test_joint_idle_pulses_through_an_and_hold_the_dependent_write(first_is_level, firing, formula, write_override, expected):
     target = uuid.uuid4()
     manager = _make_manager()
     sources = ("a", "b", "c")
-    detectors = ("p", "q", "r")
+    edge_sources = (("b", "q"), ("c", "r")) if first_is_level else (("a", "p"), ("b", "q"), ("c", "r"))
+    first_source, first_handle = ("a", "value") if first_is_level else ("p", "rising")
     flow = _flow(
         [
             *(read(source) for source in sources),
-            *(node(detector, "edge_detect") for detector in detectors),
+            *(node(detector, "edge_detect") for _, detector in edge_sources),
             node("and", "and", {"input_count": 3}),
             rules(formula),
             node("w", "datapoint_write", {"datapoint_id": str(target)}),
         ],
         [
-            *(edge(source, detector, "value") for source, detector in zip(sources, detectors, strict=True)),
-            *(edge(detector, "and", "rising", f"in{i}") for i, detector in enumerate(detectors, start=1)),
-            edge("p", "m", "rising", "in1"),
+            *(edge(source, detector, "value") for source, detector in edge_sources),
+            edge(first_source, "and", first_handle, "in1"),
+            edge("q", "and", "rising", "in2"),
+            edge("r", "and", "rising", "in3"),
+            edge(first_source, "m", first_handle, "in1"),
             edge("and", "m", "out", "in2"),
             edge("m", "w", "result", "value"),
         ],
@@ -135,6 +139,7 @@ async def test_joint_idle_pulses_through_an_and_hold_the_dependent_write(firing,
     manager._graphs["g"] = ("test", True, flow)
     with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
         await manager._execute_graph("g", "test", flow, {source: {"value": False, "changed": True} for source in sources})
+        manager._event_bus.publish.reset_mock()
         result = await manager._execute_graph(
             "g", "test", flow, {source: {"value": True, "changed": True} for source in firing}, debug_overrides=write_override
         )
@@ -377,8 +382,9 @@ async def test_the_pulse_combinations_are_probed_once_per_block():
     with patch.object(GraphExecutor, "_eval_math_rules", autospec=True, side_effect=GraphExecutor._eval_math_rules) as evaluate:
         written = await run_with_idle_pulses("edge_detect", "rising", 6, "max(in20, in1, in2, in3, in4, in5, in6)")
     assert written == [50]
-    # 64 combinations in each of the two provenance passes of a run, not once per pulse edge.
-    assert evaluate.call_count < 3 * 64
+    # At most one probe of 64 combinations per provenance pass and one
+    # before publishing, plus the actual evaluations of the rules.
+    assert evaluate.call_count <= 3 * 64 + 2
 
 
 @pytest.mark.parametrize(
