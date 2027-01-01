@@ -1,5 +1,5 @@
 <template>
-  <div class="relative" ref="container">
+  <div class="relative" ref="container" @focusout="onFocusOut">
     <input
       :id="inputId"
       v-model="query"
@@ -151,11 +151,10 @@ async function onFocus() {
       const { data } = await knxprojApi.listGA({ size: 1 })
       hasImport.value = (data.total || 0) > 0
     } catch {}
+    return // text typed meanwhile searches on its own; the focus may be gone by now
   }
-  if (query.value) {
-    open.value = true
-    doSearch(query.value)
-  }
+  open.value = true
+  doSearch(query.value)
 }
 
 function select(ga) {
@@ -193,6 +192,12 @@ function selectActive() {
   if (activeIndex.value >= 0 && suggestions.value[activeIndex.value]) {
     select(suggestions.value[activeIndex.value])
   }
+}
+
+// Tabbing on closes the dropdown, it would cover the field below (#1625). Without a
+// relatedTarget the focus went nowhere, e.g. on mousedown on a suggestion: keep it open.
+function onFocusOut(e) {
+  if (e.relatedTarget && !container.value.contains(e.relatedTarget)) close()
 }
 
 // Klick ausserhalb schliesst Dropdown

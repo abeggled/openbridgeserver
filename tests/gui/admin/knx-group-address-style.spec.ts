@@ -101,9 +101,15 @@ test('zweistufiges KNX-Projekt: Adressen erscheinen und werden angenommen in der
     await expect(shownAddresses).toHaveText(['1/258', '3/257'])
     expect(await savedConfig()).toMatchObject({ group_address: '1/1/2', state_group_address: '3/1/1', dpt_id: dpt })
 
-    // Changed by keyboard
+    // Changed by keyboard; tabbing on closes the suggestions of the command address above
     await openBinding()
     await expect(stateInput).toHaveValue('3/257')
+    await gaInput.click()
+    await expect(page.locator('li', { hasText: 'Licht OG Schalten' })).toBeVisible()
+    await gaInput.press('Tab')
+    await page.keyboard.press('Tab')
+    await expect(stateInput).toBeFocused()
+    await expect(page.locator('li', { hasText: 'Licht OG Schalten' })).toHaveCount(0)
     await stateInput.fill('1/259')
     await submit.click()
     await expect(shownAddresses).toHaveText(['1/258', '1/259'])

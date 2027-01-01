@@ -138,3 +138,53 @@ it('GaCombobox notes when the project style is unavailable', async () => {
   await wrapper.setProps({ styleNotice: false }) // a second field in the same form
   expect(wrapper.find('[data-testid="ga-style-notice"]').exists()).toBe(false)
 })
+
+// #1625: two of these fields are stacked in the KNX binding form; an open dropdown
+// must not cover the next field once the focus has moved there.
+describe('GaCombobox dropdown when the focus leaves', () => {
+  let outside
+
+  beforeEach(() => {
+    outside = document.createElement('input')
+    document.body.appendChild(outside)
+  })
+
+  afterEach(() => { outside.remove() })
+
+  it('closes when the focus moves to another field', async () => {
+    const wrapper = await mountStyled('ThreeLevel')
+    await typeInto(wrapper, 'Licht')
+    expect(wrapper.find('li').exists()).toBe(true)
+    await wrapper.find('input').trigger('focusout', { relatedTarget: outside })
+    expect(wrapper.find('li').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('stays open on its own clear button and when the focus goes nowhere', async () => {
+    const wrapper = await mountStyled('ThreeLevel')
+    await typeInto(wrapper, 'Licht')
+    await wrapper.find('input').trigger('focusout', { relatedTarget: wrapper.find('button').element })
+    await wrapper.find('input').trigger('focusout', { relatedTarget: null })
+    expect(wrapper.find('li').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('does not reopen when a pending search or import check answers afterwards', async () => {
+    const wrapper = await mountStyled('ThreeLevel')
+    await wrapper.find('input').trigger('focus')
+    await wrapper.find('input').setValue('Licht')
+    await wrapper.find('input').trigger('focusout', { relatedTarget: outside })
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    await flushPromises()
+    expect(wrapper.find('li').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('offers suggestions again when a filled field gets the focus', async () => {
+    const wrapper = await mountStyled('ThreeLevel', { modelValue: '1/0/234' })
+    await wrapper.find('input').trigger('focus')
+    await flushPromises()
+    expect(wrapper.find('li').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
