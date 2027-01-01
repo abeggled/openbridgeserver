@@ -558,7 +558,7 @@ class GraphExecutor:
 
         def passes_on(source: str, wired: dict[str, tuple[str, str]]) -> bool:
             carrying = {port for port, origin in wired.items() if hands_on(*origin)}
-            if not carrying or nodes[source].type != "math_rules":
+            if source not in nodes or nodes[source].type != "math_rules":
                 return bool(carrying)
             now = {port: outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()}
             rest = {port: at_rest(*origin) for port, origin in wired.items()}
@@ -567,9 +567,11 @@ class GraphExecutor:
         return only, hands_on(*alarm_source)
 
     def _rules_pass_on(self, d: dict[str, Any], now: dict[str, Any], rest: dict[str, Any], carrying: set[str]) -> bool:
-        """Whether an impulse on the *carrying* inputs gets through the rules of a math_rules block.
+        """Whether an impulse gets through the rules of a math_rules block.
 
-        *now* and *rest* are the inputs with the impulse and with it at rest. The
+        *now* and *rest* are the inputs with the impulse and with it at rest;
+        the *carrying* ones are true and hand it on. An impulse can also arrive
+        as a falling value, which a part such as ``not in2`` turns around. The
         parts of an expression count like blocks: one hands the impulse on when
         it is true and either false at rest or made of a part that hands it on.
         So ``in1 and in2`` stops it while ``in2`` is 0, as a closed AND does.
@@ -581,6 +583,7 @@ class GraphExecutor:
 
         contexts = (numbers(now), numbers(rest))
         carried = set(carrying)
+        changed = {port for port, value in contexts[0].items() if value != contexts[1][port]}
 
         def values(part: ast.expr) -> list[Any]:
             found = []
@@ -592,13 +595,13 @@ class GraphExecutor:
             return found
 
         def part_passes_on(part: ast.expr) -> bool:
-            if not any(isinstance(name, ast.Name) and name.id in carried for name in ast.walk(part)):
+            if not any(isinstance(name, ast.Name) and name.id in carried | changed for name in ast.walk(part)):
                 return False
-            if isinstance(part, ast.Name):
-                return True
             true_now, true_at_rest = (bool(value) for value in values(part))
             if not true_now or not true_at_rest:
                 return true_now
+            if isinstance(part, ast.Name):
+                return part.id in carried
             parts: list[Any] = list(ast.iter_child_nodes(part))
             if isinstance(part, ast.IfExp):
                 parts = [part.test, part.body if values(part.test)[0] else part.orelse]
@@ -610,6 +613,7 @@ class GraphExecutor:
             passed = part_passes_on(rule)
             results = values(rule)
             carried = carrying | ({"x"} if passed else set())
+            changed = (changed - {"x"}) | ({"x"} if results[0] != results[1] else set())
             for context, result in zip(contexts, results, strict=True):
                 context["x"] = result
         return passed

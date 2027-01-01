@@ -581,3 +581,30 @@ def test_an_impulse_gets_through_the_rules_only_if_no_part_stops_it(expressions,
     ]
     outputs = {"a": {"value": 80}, "p": {"rising": True}, "c": {"value": 0}, "m": {"result": True}}
     assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is fired
+
+
+@pytest.mark.parametrize("inverted", [False, True])
+@pytest.mark.parametrize(
+    ("expressions", "fired", "fired_inverted"),
+    [
+        (["in1 > 50 or not in2"], False, True),
+        (["in1 > 50 or not (not in2)"], True, False),
+        (["not in2", "in1 > 50 or not x"], True, False),
+        (["not in2", "in1 > 50 or x"], False, True),
+        (["in2 + 1", "in1 > 50 or x > 5"], False, False),  # the change decides nothing
+        (["in1 > 50 or (not in2 and in3 > 0)"], False, False),
+        (["in1 + in2", "x > 50"], True, False),  # true beside a level, as with an OR
+        (["in2", "in1", "x > 50"], False, False),  # the rule in between drops it
+    ],
+)
+def test_an_impulse_may_arrive_as_a_falling_value(expressions, fired, fired_inverted, inverted):
+    nodes = [read("a"), node("p", "edge_detect"), node("n", "not"), read("c"), rules(*expressions, input_count=3), node("aa", "alarm_ack")]
+    edges = [
+        edge("a", "m", "value", "in1"),
+        edge("p", "n", "rising", "in1"),
+        edge("n", "m", "out", "in2") if inverted else edge("p", "m", "rising", "in2"),
+        edge("c", "m", "value", "in3"),
+        edge("m", "aa", "result", "alarm"),
+    ]
+    outputs = {"a": {"value": 80}, "p": {"rising": True}, "n": {"out": False}, "c": {"value": 0}, "m": {"result": True}}
+    assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is (fired_inverted if inverted else fired)
