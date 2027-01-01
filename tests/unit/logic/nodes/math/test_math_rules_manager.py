@@ -642,174 +642,25 @@ async def test_both_edges_of_several_edge_blocks_are_probed(blocks, expected):
     assert written == [expected]
 
 
-@pytest.mark.parametrize("compared", [True, False])
-@pytest.mark.parametrize(("divisor", "active"), [(0, True), ("text", True), (50, False)])
-def test_a_failed_calculation_does_not_end_an_alarm(compared, divisor, active):
-    """Only a calculated false is an all-clear; 100 / 50 is one."""
+@pytest.mark.parametrize("missing", [0, "text", None])
+def test_a_missing_result_directly_at_an_alarm_changes_nothing(missing):
+    """The help recommends this wiring; 1 / b > 0.5 is the alarm, 2 / b > 1 its acknowledgement."""
+
+    def run(executor, **given):
+        return executor.execute({source: {"value": value} for source, value in given.items()})["aa"]
+
     nodes = [
-        read("a"),
         read("b"),
-        rules("in1 / in2" if compared else "in1 / in2 > 5"),
-        node("c", "compare", {"operator": ">", "operand": 5}),
+        read("k"),
+        rules("1 / in1", "x > 0.5"),
+        node("q", "math_rules", {"rules": [{"expression": "2 / in1"}, {"expression": "x > 1"}]}),
         node("aa", "alarm_ack", {"clear_mode": "auto"}),
     ]
-    edges = [
-        edge("a", "m", "value", "in1"),
-        edge("b", "m", "value", "in2"),
-        *([edge("m", "c", "result", "in1"), edge("c", "aa", "out", "alarm")] if compared else [edge("m", "aa", "result", "alarm")]),
-    ]
+    edges = [edge("b", "m", "value", "in1"), edge("k", "q", "value", "in1"), edge("m", "aa", "result", "alarm"), edge("q", "aa", "result", "ack")]
     executor = make_executor(nodes, edges)
-    assert executor.execute({"a": {"value": 100}, "b": {"value": 1}})["aa"]["active"] is True
-    assert executor.execute({"a": {"value": 100}, "b": {"value": divisor}})["aa"]["active"] is active
-
-
-@pytest.mark.parametrize("port", ["alarm", "ack"])
-@pytest.mark.parametrize(
-    ("blocks", "edges", "source", "unknown"),
-    [
-        ([], [], ("m", "result"), True),
-        ([], [], ("gone", "out"), False),
-        ([], [], None, False),
-        ([node("x", "memory")], [("m", "result", "x", "in")], ("x", "out"), False),  # a value of an earlier run
-        ([node("x", "compare", {"operator": ">", "operand": 5})], [("m", "result", "x", "in1")], ("x", "out"), True),
-        ([node("x", "not")], [("m", "result", "x", "in1")], ("x", "out"), True),
-        ([node("x", "or")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), False),
-        ([node("x", "or")], [("m", "result", "x", "in1"), ("off", "value", "x", "in2")], ("x", "out"), True),
-        ([node("x", "and")], [("m", "result", "x", "in1"), ("off", "value", "x", "in2")], ("x", "out"), False),
-        ([node("x", "and")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), True),
-        ([node("x", "or")], [("on", "value", "x", "in1"), ("off", "value", "x", "in2")], ("x", "out"), False),
-        ([node("x", "or")], [("m", "result", "x", "in1"), ("x", "out", "x", "in2")], ("x", "out"), True),  # a loop
-        ([node("x", "gate")], [("m", "result", "x", "in"), ("on", "value", "x", "enable")], ("x", "out"), True),
-        ([node("x", "gate")], [("m", "result", "x", "in"), ("off", "value", "x", "enable")], ("x", "out"), False),
-        ([node("x", "gate")], [("on", "value", "x", "in"), ("m", "result", "x", "enable")], ("x", "out"), True),
-        ([node("x", "merge")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), False),
-        # The Merge switches to the NOT, or stays with the other input.
-        (
-            [node("n", "not"), node("x", "merge")],
-            [("m", "result", "n", "in1"), ("n", "out", "x", "in2"), ("on", "value", "x", "in1")],
-            ("x", "out"),
-            True,
-        ),
-        (
-            [node("n", "not"), node("x", "merge")],
-            [("m", "result", "n", "in1"), ("n", "out", "x", "in1"), ("on", "value", "x", "in2")],
-            ("x", "out"),
-            False,
-        ),
-        ([node("x", "hysteresis", {"threshold_on": 5, "threshold_off": 3})], [("m", "result", "x", "value")], ("x", "out"), True),
-        ([node("x", "math_formula", {"formula": "a + 1"})], [("m", "result", "x", "in1")], ("x", "result"), True),
-        # Blocks whose output comes from a state of their own.
-        ([node("x", "countdown", {"seconds": 60})], [("m", "result", "x", "start")], ("x", "finished"), False),
-        ([node("x", "alarm_ack")], [("m", "result", "x", "alarm")], ("x", "notify"), False),
-        # An idle surplus trigger is off.
-        (
-            [
-                node("n", "not"),
-                node("h", "hems_surplus", {"consumers": [{"id": "t", "mode": "trigger"}]}),
-                node("x", "math_rules", {"input_count": 3, "rules": [{"expression": "in1 or in2 or in3"}]}),
-            ],
-            [("m", "result", "n", "in1"), ("n", "out", "x", "in1"), ("h", "c_t", "x", "in2"), ("on", "value", "x", "in3")],
-            ("x", "result"),
-            False,
-        ),
-        (
-            [node("x", "or", {"input_count": 8})],
-            [*(("m", "result", "x", f"in{i}") for i in range(1, 8)), ("off", "value", "x", "in8")],
-            ("x", "out"),
-            True,
-        ),
-        # Another rules block: a yes/no input is tried, a number is not.
-        (
-            [node("n", "not"), node("x", "math_rules", {"rules": [{"expression": "in1 or in2"}]})],
-            [("m", "result", "n", "in1"), ("n", "out", "x", "in1"), ("on", "value", "x", "in2")],
-            ("x", "result"),
-            False,
-        ),
-        (
-            [node("n", "not"), node("x", "math_rules", {"rules": [{"expression": "1 / in1"}]})],
-            [("m", "result", "n", "in1"), ("n", "out", "x", "in1")],
-            ("x", "result"),
-            True,
-        ),
-        (
-            [node("n", "clamp", {"min": 0, "max": 9}), node("x", "math_rules", {"rules": [{"expression": "in1 * 0 + 1"}]})],
-            [("m", "result", "n", "value"), ("n", "result", "x", "in1")],
-            ("x", "result"),
-            True,
-        ),
-    ],
-)
-def test_an_alarm_input_is_unknown_only_where_the_missing_result_decides(blocks, edges, source, unknown, port):
-    nodes = [node("on", "const_value", {"value": "true", "data_type": "bool"}), node("off", "const_value", {"value": "false", "data_type": "bool"})]
-    nodes += [rules("1 / in1"), *blocks, node("aa", "alarm_ack")]
-    wires = [edge("off", "m", "value", "in1"), *(edge(src, target, out, into) for src, out, target, into in edges)]
-    if source:
-        wires.append(edge(source[0], "aa", source[1], port))
-    executor = make_executor(nodes, wires)
-    outputs = executor.execute()
-    assert "result" not in outputs["m"]
-    if ("x", "out", "x", "in2") in edges:
-        outputs["x"] = {"out": False}  # a loop is not evaluated
-    assert executor._alarm_input_is_unknown("aa", port, outputs) is unknown
-    assert executor._alarm_input_is_unknown("aa", port, {**outputs, "m": {"result": 1}}) is False
-
-
-def rules_through(kind, port, expression="in1 / in2 > 5", **config):
-    nodes = [read("a"), read("b"), read("s"), rules(expression), node("x", kind), node("aa", "alarm_ack", {"clear_mode": "auto", **config})]
-    edges = [edge("a", "m", "value", "in1"), edge("b", "m", "value", "in2"), edge("m", "x", "result", "in1"), edge("x", "aa", "out", port)]
-    return nodes, edges
-
-
-def values(**given):
-    return {source: {"value": value} for source, value in given.items()}
-
-
-def test_a_missing_result_behind_a_not_raises_no_alarm():
-    executor = make_executor(*rules_through("not", "alarm"))
-    assert executor.execute(values(a=100, b=0))["aa"]["active"] is False
-    assert executor.execute(values(a=100, b=50))["aa"]["active"] is True
-
-
-def test_a_missing_result_does_not_prepare_an_acknowledgement():
-    nodes, edges = rules_through("or", "ack", "in1 / in2 > 0")
-    executor = make_executor(nodes, [*edges, edge("s", "aa", "value", "alarm")])
-    assert executor.execute(values(a=1, b=1, s=True))["aa"]["unacked"] is True
-    assert executor.execute(values(a=1, b=0, s=True))["aa"]["unacked"] is True
-    assert executor.execute(values(a=1, b=1, s=True))["aa"]["unacked"] is True
-    executor.execute(values(a=0, b=1, s=True))  # released
-    assert executor.execute(values(a=1, b=1, s=True))["aa"]["unacked"] is False
-
-
-def test_a_sensor_that_is_clear_ends_the_alarm_beside_a_missing_result():
-    nodes, edges = rules_through("and", "alarm")
-    executor = make_executor(nodes, [*edges, edge("s", "x", "value", "in2")])
-    assert executor.execute(values(a=100, b=1, s=True))["aa"]["active"] is True
-    assert executor.execute(values(a=100, b=0, s=True))["aa"]["active"] is True
-    assert executor.execute(values(a=100, b=0, s=False))["aa"]["active"] is False
-
-
-def test_a_true_beside_a_failed_calculation_still_raises_an_alarm():
-    nodes = [read("a"), read("b"), rules("in1 / 0"), node("or", "or"), node("aa", "alarm_ack", {"clear_mode": "auto"})]
-    edges = [edge("a", "m", "value", "in1"), edge("m", "or", "result", "in1"), edge("b", "or", "value", "in2"), edge("or", "aa", "out", "alarm")]
-    assert make_executor(nodes, edges).execute({"a": {"value": 1}, "b": {"value": True}})["aa"]["active"] is True
-
-
-@pytest.mark.parametrize(
-    ("overrides", "active"),
-    [({}, False), ({"aa": {"alarm": True}}, True), ({"x": {"in1": False}}, True), ({"x": {"in1": True}}, False)],
-)
-def test_a_value_set_by_hand_counts_beside_a_missing_result(overrides, active):
-    executor = make_executor(*rules_through("not", "alarm"))
-    assert executor.execute(values(a=1, b=0) | overrides)["aa"]["active"] is active
-
-
-@pytest.mark.asyncio
-async def test_a_debug_value_raises_the_alarm_in_a_sheet_run():
-    manager = _make_manager()
-    nodes, edges = rules_through("not", "alarm")
-    flow = _flow(nodes, edges)
-    manager._graphs["g"] = ("test", True, flow)
-    manager._node_state["g"] = {}
-    with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
-        out = await manager._execute_graph("g", "test", flow, {"a": {"value": 1, "changed": True}}, debug_overrides={"aa": {"alarm": True}})
-    assert out["aa"]["active"] is True
+    assert run(executor, b=missing, k=1)["active"] is False  # raises none
+    assert run(executor, b=1, k=1)["unacked"] is True
+    assert run(executor, b=missing, k=1)["active"] is True  # ends none
+    assert run(executor, b=1, k=missing)["unacked"] is True
+    assert run(executor, b=1, k=1)["unacked"] is True  # acknowledges none
+    assert run(executor, b=4, k=1)["active"] is False

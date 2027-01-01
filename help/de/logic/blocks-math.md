@@ -66,10 +66,12 @@ schreibt es erst, wenn einer davon auslöst.
 **NOT** rechnen ohne Eingangswert mit 0 bzw. falsch weiter, wie nach jedem anderen Baustein ohne
 Ergebnis. Ein **Objekt schreiben** dahinter schreibt dann diesen Wert. Begrenzen und Umrechnen
 lässt sich stattdessen in einer letzten Regel, z. B. `max(0, min(100, x))`. Sonst hält ein
-**Änderungsfilter** direkt vor **Objekt schreiben** den Wert zurück. Am Baustein
-**Alarm mit Quittierung** löst ein fehlendes Ergebnis weder einen Alarm aus, noch beendet oder
-quittiert es einen. Das gilt nicht über Bausteine, die einen Wert speichern oder verzögern, z. B.
-**Speicher** oder **Verzögerung**.
+**Änderungsfilter** direkt vor **Objekt schreiben** den Wert zurück.
+
+**Vor einem Alarm mit Quittierung:** Verbinde die Rechenregeln direkt mit **Alarm** oder
+**Quittierung** und schreibe den Vergleich in die letzte Regel, z. B. `x > 50`. Ein fehlendes
+Ergebnis ändert dann nichts am Alarm. Liegt ein anderer Baustein dazwischen, z. B. **Vergleich**
+oder **NOT**, kann es einen Alarm auslösen, beenden oder quittieren.
 
 Im Debug-Modus nennt die Fehlermeldung die Nummer der Regel. Eingänge, die keine Regel verwendet,
 dürfen leer bleiben.
