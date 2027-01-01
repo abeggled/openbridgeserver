@@ -477,6 +477,7 @@ import HttpApiConfigForm    from '@/components/adapters/HttpApiConfigForm.vue'
 import ModbusUnitCheck      from '@/components/adapters/ModbusUnitCheck.vue'
 import HomeAssistantImport  from '@/components/adapters/HomeAssistantImport.vue'
 import HttpApiProfileSharing from '@/components/adapters/HttpApiProfileSharing.vue'
+import { httpApiErrorText } from '@/utils/httpApiProfile'
 import Modal         from '@/components/ui/Modal.vue'
 import { adapterDotClass as dotClass, adapterBadgeVariant as statusBadgeVariant, adapterStatusLabel as statusLabel, adapterStatusDetailText } from '@/utils/adapterStatus'
 
@@ -740,7 +741,8 @@ async function submitCreate() {
     drafts[inst.id] = { name: inst.name, config: { ...inst.config }, enabled: inst.enabled }
     creating.value = false
   } catch (e) {
-    createError.value = e.response?.data?.detail ?? t('adapters.createError')
+    // A structured error of the HTTP_API catalog (e.g. entryChanged) in words (review #1629).
+    createError.value = httpApiErrorText(e, t, 'adapters.createError')
     creating.value = true
   }
 }
@@ -802,7 +804,7 @@ async function saveInstance(a) {
     if (a.adapter_type === 'ANWESENHEITSSIMULATION') loadAnwesenheitHealth(a)
     await refreshInstances()
   } catch (e) {
-    feedback[a.id] = { success: false, detail: e.response?.data?.detail ?? t('common.error') }
+    feedback[a.id] = { success: false, detail: httpApiErrorText(e, t, 'common.error') }
   } finally {
     busy[a.id] = null
   }

@@ -516,3 +516,18 @@ def test_a_dated_answer_read_after_midnight_keeps_both_times():
     del answer["evaluated_at"]
     checked, problems = check_fixtures(parse_profile(raw), result.fixtures)
     assert checked == [] and "covers the current time" in problems[0]
+
+
+def test_an_answer_without_a_date_in_its_request_is_read_for_the_date_it_was_read_on():
+    """Review #1629: read again after midnight, ${date.today} of the value path names the new day, like the poll."""
+    raw = profile()
+    raw["capabilities"]["power"]["value"] = "days.${date.today}"
+    raw["objects"] = {"power": {"capability": "power", "name": "Leistung", "data_type": "FLOAT"}}
+    cfg = config(profile=raw)
+    fetched = datetime.fromisoformat("2026-12-25T23:00:00+01:00").timestamp()
+    read = datetime.fromisoformat("2026-12-26T00:00:00+01:00").timestamp()
+    body = json.dumps({"days": {"2026-12-25": 25, "2026-12-26": 26}}).encode()
+    result = export_fixtures(cfg, [], {key("power"): CachedResponse(fingerprint("power", cfg=cfg), fetched, body, read)}, TZ)
+    (answer,) = result.fixtures["answers"]
+    assert answer["body"] == {"days": {"2026-12-26": 26}}
+    assert check_fixtures(parse_profile(raw), result.fixtures) == (["answers[0] power = 26.0"], [])

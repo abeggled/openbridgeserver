@@ -698,8 +698,9 @@ class HttpApiAdapter(AdapterBase):
 
     async def _deliver(self, group: PollGroup, now: float | None = None) -> None:
         assert group.body is not None
+        at = _now() if now is None else now
         try:
-            value = self._evaluate(group, group.body, _now() if now is None else now, group.body_date)
+            value = self._evaluate(group, group.body, at, group.body_date)
         except FetchError as exc:
             await self._set_error(group.key, exc)
             if exc.code == "httpApiNoCurrentData":
@@ -709,6 +710,8 @@ class HttpApiAdapter(AdapterBase):
             return
         await self._set_error(group.key, group.fetch_error)
         group.value = value
+        # The test data export reads the stored answer for this time, e.g. after a slot boundary (review #1629).
+        await self._cache.mark_read(group.key, at)
         await self._publish_bindings(group, value, "good")
 
     async def _publish_bindings(self, group: PollGroup, value: Any, quality: str) -> None:

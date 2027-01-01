@@ -180,7 +180,8 @@ def compatible(entry: CatalogEntry) -> bool:
 # ---------------------------------------------------------------------------
 
 _index_cache: dict[str, tuple[float, CatalogIndex]] = {}
-_profile_cache: dict[tuple[str, str], dict[str, Any]] = {}
+#: (name, version, raw profile) per file: a hash names the file, not the entry the index lists it under.
+_profile_cache: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] = {}
 _fetch_lock = asyncio.Lock()
 
 
@@ -241,8 +242,17 @@ async def load_profile(url: str, entry: CatalogEntry) -> dict[str, Any]:
     if not compatible(entry):
         raise CatalogError("incompatible", f"Profile schema {entry.profile_schema} is unknown to this OBS", {"schema": entry.profile_schema})
     key = (url, entry.sha256)
-    if key in _profile_cache:
-        return _profile_cache[key]
+    if key not in _profile_cache:
+        _profile_cache[key] = await _fetch_profile(url, entry)
+    name, version, raw = _profile_cache[key]
+    # Checked on every call: a refreshed index may list the same file as another version (review #1629).
+    if version != entry.version or name != entry.name:
+        raise CatalogError("indexMismatch", f"{entry.id}: the profile is {name} {version}, the index names {entry.name} {entry.version}")
+    return raw
+
+
+async def _fetch_profile(url: str, entry: CatalogEntry) -> tuple[str, str, dict[str, Any]]:
+    """Name, version and content of the profile file of *entry*, its hash and the import checks passed."""
     body = await _get(urljoin(url, entry.path), MAX_PROFILE_BYTES)
     if hashlib.sha256(body).hexdigest() != entry.sha256:
         raise CatalogError("hashMismatch", f"{entry.path} does not have the SHA-256 the index names", {"id": entry.id})
@@ -251,12 +261,7 @@ async def load_profile(url: str, entry: CatalogEntry) -> dict[str, Any]:
         profile = parse_profile(raw)
     except (ValueError, RecursionError, ProfileError, ValidationError) as exc:
         raise CatalogError("invalidCatalogProfile", f"{entry.id}: {exc}", {"id": entry.id}) from None
-    if profile.version != entry.version or profile.name != entry.name:
-        raise CatalogError(
-            "indexMismatch", f"{entry.id}: the profile is {profile.name} {profile.version}, the index names {entry.name} {entry.version}"
-        )
-    _profile_cache[key] = raw
-    return raw
+    return profile.name, profile.version, raw
 
 
 def listing(url: str, index: CatalogIndex, origin: ProfileOrigin | None, current_digest: str | None) -> CatalogListing:

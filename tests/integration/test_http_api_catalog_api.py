@@ -253,6 +253,23 @@ async def test_an_origin_must_match_the_catalog(client, auth_headers, remote, pr
     assert (await _config(instance_id))["profile"]["version"] == "0.9"
 
 
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+async def test_a_refreshed_index_naming_another_version_of_the_same_file_is_refused(client, auth_headers, remote, warm):
+    """Review #1629: with the file already loaded, the cache skipped the check of name and version."""
+    route = "/api/v1/adapters/http-api/catalog-entry"
+    params = {"id": "acme/heater"}
+    if warm:
+        old = await client.get(route, params=params, headers=auth_headers)
+        assert old.status_code == 200, old.text
+    remote[INDEX_URL] = json.dumps(_index(version="2.0")).encode()
+    refresh = await client.get("/api/v1/adapters/http-api/catalog", params={"refresh": "true"}, headers=auth_headers)
+    assert refresh.status_code == 200, refresh.text
+    assert refresh.json()["entries"][0]["version"] == "2.0"
+    result = await client.get(route, params=params, headers=auth_headers)
+    assert result.status_code == 502, result.text
+    assert result.json()["detail"]["code"] == "indexMismatch"
+
+
 async def test_a_delegated_user_cannot_use_the_catalog(client, auth_headers, remote):
     instance_id = await _instance(client, auth_headers)
     user = await _user(client, auth_headers)
@@ -615,6 +632,68 @@ async def test_the_export_keeps_request_date_and_slot_time_of_a_dated_answer(cli
     (answer,) = resp.json()["fixtures"]["answers"]
     assert (answer["fetched_at"], answer["evaluated_at"]) == ("2026-12-25T23:59:59+01:00", "2026-12-26T00:00:01+01:00")
     assert _check_file(tmp_path, profile, resp.json()["text"]) == 0
+
+
+async def test_the_export_reads_a_stored_series_for_the_slot_boundary_that_gave_its_value(client, auth_headers, monkeypatch, tmp_path):
+    """Review #1629: the slot begins a minute after the fetch; the poll delivers it at the boundary without a request."""
+    import asyncio
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+    from zoneinfo import ZoneInfo
+
+    from obs.adapters.http_api import adapter as runtime
+    from obs.core.event_bus import DataValueEvent
+    from tests.adapters.conftest import make_binding
+
+    profile = copy.deepcopy(PROFILE)
+    power = profile["capabilities"]["power"]
+    del power["value"]
+    power["interval_s"] = 3600
+    power["current_slot"] = {"series": "slots", "value": "v", "slot": {"start": "s", "end": "e"}}
+    instance_id = await _instance(client, auth_headers, profile)
+    fetched = datetime.fromisoformat("2026-12-25T10:00:00+00:00").timestamp()
+    starts_at = fetched + 60
+    now = fetched
+    values, requests = [], []
+    ready = asyncio.Event()
+
+    def upstream(request):
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"slots": [{"s": starts_at, "e": starts_at + 1800, "v": 26}]})
+
+    async def sleep(delay):
+        nonlocal now
+        if values and values[-1] == (26.0, "good"):
+            ready.set()
+            await asyncio.Future()
+        now += delay
+
+    async def publish(event):
+        if isinstance(event, DataValueEvent):
+            values.append((event.value, event.quality))
+
+    bus = AsyncMock()
+    bus.publish.side_effect = publish
+    transport = httpx.MockTransport(upstream)
+    monkeypatch.setattr(runtime, "_client_factory", lambda **kw: httpx.AsyncClient(transport=transport, **kw))
+    monkeypatch.setattr(runtime, "build_pinned_url_targets", lambda url, **kw: ([url], {}, {}))
+    monkeypatch.setattr(runtime, "_now", lambda: now)
+    monkeypatch.setattr(runtime, "_sleep", sleep)
+    monkeypatch.setattr(runtime, "server_timezone", AsyncMock(return_value=ZoneInfo("UTC")))
+    adapter = runtime.HttpApiAdapter(bus, await _config(instance_id), instance_id=instance_id)
+    await adapter.connect()
+    try:
+        await adapter.reload_bindings([make_binding({"capability": "power"})])
+        await asyncio.wait_for(ready.wait(), 3)
+        assert (now, len(requests), values[-1]) == (starts_at, 1, (26.0, "good"))
+
+        resp = await client.get(f"{BASE}/{instance_id}/http-api/fixtures", headers=auth_headers)
+        assert resp.status_code == 200, resp.text
+        (answer,) = resp.json()["fixtures"]["answers"]
+        assert (answer["fetched_at"], answer["evaluated_at"]) == ("2026-12-25T10:00:00+00:00", "2026-12-25T10:01:00+00:00")
+        assert _check_file(tmp_path, profile, resp.json()["text"]) == 0
+    finally:
+        await adapter.disconnect()
 
 
 async def test_the_export_refuses_more_answers_than_the_check_takes(client, auth_headers):

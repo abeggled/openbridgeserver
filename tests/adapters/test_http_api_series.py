@@ -770,8 +770,10 @@ async def test_a_dated_answer_keeps_its_date_at_a_later_slot_boundary(mock_bus, 
     assert [request.url.params["day"] for request in api.requests] == ["2026-12-25"]
     assert published(mock_bus) == [(25, "good"), (26, "good")]
     assert clock.delays == [600.0, pytest.approx(900.0)]
-    # Answered at once: read for the time of its request, so the cache holds that one time.
-    assert (await adapter._cache.load(group.key)).evaluated_at is None
+    # Read again at the slot boundary without a request: the cache holds that time for the test data
+    # export, beside the date of the request (review #1629).
+    stored = await adapter._cache.load(group.key)
+    assert (stored.fetched_at, stored.evaluated_at) == (at("2026-12-25T23:50:00+01:00"), pytest.approx(MIDNIGHT))
 
 
 async def test_a_dated_answer_from_the_cache_keeps_its_date_after_a_restart(mock_bus, clock, api):

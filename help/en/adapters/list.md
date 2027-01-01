@@ -732,10 +732,11 @@ never go in. The file may have at most 2,000,000 bytes and at most 256 answers, 
 capability and set of parameters; if it gets larger, the export stops and names the size or the
 number of answers.
 
-Each answer carries under `fetched_at` the time its request was made for. If OBS read it for
+Each answer carries under `fetched_at` the time its request was made for. If OBS last read it for
 another time, that time is under `evaluated_at`: a request for the 25th, sent a moment before
-midnight and answered after it, gives the slot after midnight. The check reads the answer for the
-same two times.
+midnight and answered after it, gives the slot after midnight, and a stored series gives its next
+slot at a later slot boundary without a new request. The check reads the answer for the same two
+times.
 
 ### Layout of the repository
 

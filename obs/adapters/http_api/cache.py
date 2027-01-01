@@ -10,7 +10,7 @@ answer still answers it, so a changed key or path is fetched anew.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -22,8 +22,8 @@ class CachedResponse:
     #: The time the request was made for: its ``${date.*}`` renders from it.
     fetched_at: float
     body: bytes
-    #: The time the poll read the answer for, when it differs: a dated request sent before midnight and
-    #: answered after it gives the slot after midnight (review #1629). None: the same as ``fetched_at``.
+    #: The last time the poll read the answer for and got a value, when it differs: a dated request sent
+    #: before midnight and answered after it, or a later slot boundary (review #1629). None: ``fetched_at``.
     evaluated_at: float | None = None
 
     @classmethod
@@ -89,3 +89,25 @@ class ResponseCache:
         except Exception:
             # The answer was delivered already; only the next restart pays for this.
             logger.exception("HTTP_API: response of %s could not be cached", key)
+
+    async def mark_read(self, key: str, evaluated_at: float) -> None:
+        """Note that the poll read the stored answer of *key* for *evaluated_at* and got a value.
+
+        At a slot boundary the stored answer gives the next slot without a request. The test data
+        export reads it for the last time that gave a value (review #1629).
+        """
+        cached = self._memory.get(key)
+        if cached is None or (cached.fetched_at if cached.evaluated_at is None else cached.evaluated_at) == evaluated_at:
+            return
+        self._memory[key] = replace(cached, evaluated_at=evaluated_at)
+        db = self._db()
+        if db is None or self._instance_id is None:
+            return
+        try:
+            async with db.transaction():
+                await db.execute(
+                    "UPDATE http_api_response_cache SET evaluated_at=? WHERE instance_id=? AND cache_key=? AND fingerprint=?",
+                    (evaluated_at, self._instance_id, key, cached.fingerprint),
+                )
+        except Exception:
+            logger.exception("HTTP_API: read time of %s could not be cached", key)

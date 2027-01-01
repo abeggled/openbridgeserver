@@ -21,7 +21,9 @@ the base URL still sits in the result.
 
 ``fetched_at`` is the time the request was made for, its ``${date.*}`` included. An answer the poll read
 for another time carries it as ``evaluated_at``: a request for the 25th, sent a moment before midnight
-and answered after it, gives the slot after midnight (review #1629).
+and answered after it, gives the slot after midnight; a stored series gives its next slot at a later slot
+boundary without a request. The check reads the date of a dated request from ``fetched_at``, else from
+``evaluated_at``, and the slot for ``evaluated_at`` (review #1629).
 """
 
 from __future__ import annotations
@@ -214,7 +216,9 @@ def export_fixtures(
         if entry is None:
             missing.append(group.capability_id)
             continue
-        context = Context(parsed.resolved_values, group.params, today=local_date(entry.fetched_at, tz))
+        context = Context(
+            parsed.resolved_values, group.params, today=local_date(_date_time(group.capability, entry.fetched_at, entry.evaluated_at), tz)
+        )
         # An answer to another request (the profile changed its path, query or body since) is no test data
         # for this one: the same fingerprint check as the poll's (review #1629).
         try:
@@ -292,6 +296,14 @@ def export_fixtures(
 # ---------------------------------------------------------------------------
 
 
+def _date_time(capability: Capability, fetched_at: float, evaluated_at: float | None) -> float:
+    """The time ``${date.*}`` stands for, as the poll reads the answer: the date of a dated request,
+    else the time the answer was read for (review #1629)."""
+    if capability.request_uses_date() or evaluated_at is None:
+        return fetched_at
+    return evaluated_at
+
+
 def _body_bytes(capability: Capability, body: Any) -> bytes:
     if capability.response == "text":
         return (body if isinstance(body, str) else json.dumps(body)).encode()
@@ -326,7 +338,7 @@ def check_fixtures(profile: HttpApiProfile, raw: Any) -> tuple[list[str], list[s
             params = check_values(profile.binding_fields, dict(answer.params), "params")
             fetched_at = answer.fetched_at.timestamp()
             now = fetched_at if answer.evaluated_at is None else answer.evaluated_at.timestamp()
-            context = Context(defaults, params, today=local_date(fetched_at, tz))
+            context = Context(defaults, params, today=local_date(_date_time(capability, fetched_at, now), tz))
             value = evaluate_answer(capability, _body_bytes(capability, answer.body), context, tz, now)
         except FetchError as exc:
             problems.append(f"{where}: {exc.detail}")

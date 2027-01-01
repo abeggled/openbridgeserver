@@ -774,9 +774,10 @@ Antworten enthalten, eine je Fähigkeit und Parametersatz; wird sie größer, br
 mit der Größe oder der Zahl der Antworten ab.
 
 Jede Antwort trägt unter `fetched_at` den Zeitpunkt, für den ihre Anfrage gestellt wurde. Hat
-OBS sie für einen anderen Zeitpunkt gelesen, steht dieser unter `evaluated_at`: Eine Anfrage
-für den 25., kurz vor Mitternacht gestellt und danach beantwortet, liefert den Slot nach
-Mitternacht. Die Prüfung liest die Antwort für dieselben beiden Zeitpunkte.
+OBS sie zuletzt für einen anderen Zeitpunkt gelesen, steht dieser unter `evaluated_at`: Eine
+Anfrage für den 25., kurz vor Mitternacht gestellt und danach beantwortet, liefert den Slot nach
+Mitternacht, und eine gespeicherte Zeitreihe liefert an einem späteren Slot-Wechsel den nächsten
+Slot ohne neue Anfrage. Die Prüfung liest die Antwort für dieselben beiden Zeitpunkte.
 
 ### Aufbau des Repositorys
 
