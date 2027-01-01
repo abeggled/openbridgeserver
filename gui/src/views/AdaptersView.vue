@@ -73,6 +73,11 @@
               :schema="newSchema"
               v-model="newForm.config"
             />
+            <HttpApiConfigForm
+              v-else-if="newForm.adapter_type === 'HTTP_API'"
+              v-model="newForm.config"
+              @invalid="invalidProfiles.new = $event"
+            />
             <template v-else>
               <SchemaForm
                 :schema="newSchema"
@@ -197,6 +202,11 @@
                 v-else-if="a.adapter_type === 'MODBUS_TCP'"
                 :schema="schemas[a.adapter_type]"
                 v-model="drafts[a.id].config"
+              />
+              <HttpApiConfigForm
+                v-else-if="a.adapter_type === 'HTTP_API'"
+                v-model="drafts[a.id].config"
+                @invalid="invalidProfiles[a.id] = $event"
               />
               <template v-else>
                 <SchemaForm
@@ -455,6 +465,7 @@ import AnwesenheitConfigForm from '@/components/adapters/AnwesenheitConfigForm.v
 import KnxConfigForm        from '@/components/adapters/KnxConfigForm.vue'
 import MessageConfigForm    from '@/components/adapters/MessageConfigForm.vue'
 import ModbusTcpConfigForm  from '@/components/adapters/ModbusTcpConfigForm.vue'
+import HttpApiConfigForm    from '@/components/adapters/HttpApiConfigForm.vue'
 import ModbusUnitCheck      from '@/components/adapters/ModbusUnitCheck.vue'
 import HomeAssistantImport  from '@/components/adapters/HomeAssistantImport.vue'
 import Modal         from '@/components/ui/Modal.vue'
@@ -519,6 +530,8 @@ const newForm           = reactive({ adapter_type: '', name: '', config: {} })
 const newSchema         = ref(null)
 const schemaLoading     = ref(false)
 const createError       = ref(null)
+// HTTP_API forms whose visible profile draft is no JSON (key: 'new' or the instance id)
+const invalidProfiles   = reactive({})
 
 // Löschen
 const deleteTarget      = ref(null)
@@ -699,6 +712,10 @@ async function submitCreate() {
     createError.value = t('adapters.createValidation')
     return
   }
+  if (invalidProfiles.new) {
+    createError.value = t('adapters.httpApi.profileDraftInvalid')
+    return
+  }
   creating.value = 'saving'
   try {
     const inst = await store.createInstance(newForm.adapter_type, newForm.name.trim(), newForm.config)
@@ -735,8 +752,13 @@ function onScanFailure(a, failure) {
 // ---------- Speichern ----------
 
 async function saveInstance(a) {
-  busy[a.id] = 'save'
   delete feedback[a.id]
+  if (invalidProfiles[a.id]) {
+    // Saving now would store the previous profile and report success.
+    feedback[a.id] = { success: false, detail: t('adapters.httpApi.profileDraftInvalid') }
+    return
+  }
+  busy[a.id] = 'save'
   try {
     // Fields in fieldsEditedOutsideDraft() are edited outside this form (e.g. onewire
     // aliases via the binding-form sensor scan) and can have changed on the backend

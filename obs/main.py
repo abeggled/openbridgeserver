@@ -165,6 +165,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     import obs.adapters.anwesenheit.adapter
     import obs.adapters.go2rtc.adapter
     import obs.adapters.homeassistant.adapter
+    import obs.adapters.http_api.adapter
     import obs.adapters.iobroker.adapter
     import obs.adapters.knx.adapter
     import obs.adapters.message.adapter
