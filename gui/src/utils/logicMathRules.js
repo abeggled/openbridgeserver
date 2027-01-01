@@ -45,6 +45,24 @@ export function mathRules(raw) {
   })
 }
 
+// Names outside text literals and comments. The lookbehind skips attributes
+// (math.pi) and exponents (1e5).
+const withoutText = expression => expression.replace(/'[^']*'|"[^"]*"|#.*/g, ' ')
+const namesIn = code => [...code.matchAll(/(?<![\p{L}\p{N}_.])[\p{L}_][\p{L}\p{N}_]*/gu)]
+
+/**
+ * The edges without those into a math_rules input no rule uses: the backend
+ * ignores them (`edges_in_use` in obs/logic/math_rules.py).
+ */
+export function mathRulesEdgesInUse(nodes, edges) {
+  const used = new Map(nodes.filter(node => node.type === 'math_rules').map(node => {
+    const names = new Set(mathRules(node.data?.rules).flatMap(rule => namesIn(withoutText(rule.expression)).map(match => match[0])))
+    const count = mathRulesInputCount(node.data?.input_count)
+    return [node.id, new Set(Array.from({ length: count }, (_, i) => `in${i + 1}`).filter(port => names.has(port)))]
+  }))
+  return edges.filter(edge => !used.has(edge.target) || used.get(edge.target).has(edge.targetHandle))
+}
+
 /**
  * Invalid references of one rule, as locale keys below
  * `logic.nodeConfig.math_rules.issues`. Syntax and unknown functions are left
@@ -56,13 +74,11 @@ export function mathRules(raw) {
  * @returns {Array<{key: string, params: object}>}
  */
 export function mathRuleIssues(expression, index, count) {
-  // Text literals and comments hold no variables.
-  const code = expression.replace(/'[^']*'|"[^"]*"|#.*/g, ' ')
+  const code = withoutText(expression)
   if (!code.trim()) return [{ key: 'empty', params: {} }]
   const issues = []
   const seen = new Set()
-  // The lookbehind skips attributes (math.pi) and exponents (1e5).
-  for (const match of code.matchAll(/(?<![\p{L}\p{N}_.])[\p{L}_][\p{L}\p{N}_]*/gu)) {
+  for (const match of namesIn(code)) {
     const name = match[0]
     if (seen.has(name)) continue
     seen.add(name)

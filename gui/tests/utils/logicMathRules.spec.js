@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { mathRuleIssues, mathRules, mathRulesInputCount, mathRulesInputPorts } from '@/utils/logicMathRules'
+import { mathRuleIssues, mathRules, mathRulesEdgesInUse, mathRulesInputCount, mathRulesInputPorts } from '@/utils/logicMathRules'
 
 const keys = (...args) => mathRuleIssues(...args).map(i => i.key)
 
@@ -27,6 +27,16 @@ describe('logicMathRules', () => {
     expect(mathRuleIssues('round(in1 * math.pi + 1e5, 2) if in10 > 0 and not in2 else sqrt (pi)', 0, 10)).toEqual([])
     expect(mathRuleIssues("x + in1 # in99", 1, 2)).toEqual([])
     expect(mathRuleIssues("in1 if 'foo' == \"bar\" else 0", 0, 2)).toEqual([])
+  })
+
+  it('drops only the edges into inputs no rule uses', () => {
+    const rules = [{ expression: "in1 * 2 # in2" }, { expression: "x if 'in2' else in4" }]
+    const nodes = [{ id: 'm', type: 'math_rules', data: { input_count: 3, rules } }, { id: 'n' }, { id: 'd', type: 'math_rules' }]
+    const edge = (target, targetHandle) => ({ target, targetHandle })
+    const kept = [edge('m', 'in1'), edge('n', 'in2'), edge('gone', 'in9'), edge('d', 'in2')]
+    // in4 is used, but left over from a higher input count.
+    const dropped = [edge('m', 'in2'), edge('m', 'in3'), edge('m', 'in4'), edge('m', undefined), edge('d', 'in3')]
+    expect(mathRulesEdgesInUse(nodes, [...dropped, ...kept])).toEqual(kept)
   })
 
   it('reports invalid references once each', () => {

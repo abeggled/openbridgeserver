@@ -351,7 +351,7 @@ import CommentNode      from '@/components/logic/nodes/CommentNode.vue'
 import { binaryStatsInputCount } from '@/utils/binaryStatsInputCount'
 import { provideCanvasEditable } from '@/components/logic/nodes/canvasEditable'
 import { hemsInputPorts } from '@/utils/logicHemsOutputs'
-import { mathRulesInputPorts } from '@/utils/logicMathRules'
+import { mathRulesEdgesInUse, mathRulesInputPorts } from '@/utils/logicMathRules'
 
 // ── Store ──────────────────────────────────────────────────────────────────
 const { t, locale } = useI18n()
@@ -604,7 +604,7 @@ function analyzeFlowWarnings(flowNodes, flowEdges) {
   const inDegree = new Map(flowNodes.map(n => [n.id, 0]))
   const adj = new Map(flowNodes.map(n => [n.id, []]))
 
-  for (const edge of flowEdges) {
+  for (const edge of mathRulesEdgesInUse(flowNodes, flowEdges)) {
     if (!adj.has(edge.source) || !inDegree.has(edge.target)) continue
     if (TICK_BOUNDARY_NODE_TYPES.has(nodeMap.get(edge.target)?.type)) continue
     adj.get(edge.source).push(edge.target)

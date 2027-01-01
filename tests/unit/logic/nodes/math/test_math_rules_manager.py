@@ -11,6 +11,7 @@ import pytest
 from obs.adapters.message.providers.base import MessageSendResult
 from obs.logic import math_rules
 from obs.logic.executor import GraphExecutor
+from obs.logic.graph_analysis import topology_warnings
 from tests.unit.conftest import edge, make_executor, node
 from tests.unit.test_host_check import _flow, _make_manager
 
@@ -520,3 +521,15 @@ async def test_placeholders_of_a_block_a_pulse_reaches_are_resolved(value, expec
     ]
     with obs_value(value or None):
         assert await run_events(nodes, edges, [("b", 50)]) == [expected]
+
+
+@pytest.mark.parametrize(("expression", "cyclic"), [("in1 * 2", False), ("in1 * in2", True)])
+def test_a_loop_into_an_unused_input_is_no_cycle(expression, cyclic):
+    nodes = [node("a", "const_value", {"value": "10"}), rules(expression), node("f", "math_formula", {"formula": "a + 1"})]
+    edges = [edge("a", "m", "value", "in1"), edge("m", "f", "result", "in1"), edge("f", "m", "result", "in2")]
+    outputs = make_executor(nodes, edges).execute()
+    assert [warning["node_id"] for warning in topology_warnings(_flow(nodes, edges))] == (["m", "f"] if cyclic else [])
+    if cyclic:
+        assert outputs["m"]["__diagnostic__"] == "graph_cycle"
+    else:
+        assert (outputs["m"], outputs["f"]) == ({"result": 20}, {"result": 21})

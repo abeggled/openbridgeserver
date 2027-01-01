@@ -2662,7 +2662,10 @@ class LogicManager:
         """
         # The last edge into a handle is the effective one (GraphExecutor._build_edge_map).
         effective: dict[tuple[str, str], Any] = {}
-        # All connections: which inputs a math_rules block uses is a setting.
+        # All connections, also those into a math_rules input no rule uses: which
+        # inputs are used is a setting, so editing a rule must keep the wiring.
+        # Connecting or removing such an edge therefore counts as new wiring,
+        # like any other connection upstream.
         for edge in flow.edges:
             effective[(edge.target, edge.targetHandle or "in")] = edge
         incoming: dict[str, list[Any]] = {}
