@@ -25,6 +25,20 @@ CREATION_ROUTE_MATRIX = (
     ),
     (
         adapters.router,
+        "/instances/{instance_id}/http-api/objects",
+        "POST",
+        get_current_principal,
+        "/api/v1/adapters/instances/{instance_id}/http-api/objects",
+    ),
+    (
+        adapters.router,
+        "/instances/{instance_id}/http-api/profile",
+        "POST",
+        get_current_principal,
+        "/api/v1/adapters/instances/{instance_id}/http-api/profile",
+    ),
+    (
+        adapters.router,
         "/instances/{instance_id}/anwesenheit/sync-bindings",
         "POST",
         get_current_principal,
