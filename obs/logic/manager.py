@@ -7285,16 +7285,15 @@ class LogicManager:
                 """What a pulse origin can send on *handles*: nothing, or one of its pulses."""
                 source = _node_by_id_early[source_id]
                 if source.type == "edge_detect":
-                    # One edge at a time; "out" carries the configured value of that edge.
-                    sent = [
-                        _fan_in_probe._coerce_typed_value(source, (source.data or {}).get(key, default), "bool")
-                        for key, default in (("value_rising", "true"), ("value_falling", "false"))
-                    ]
-                    states = [
-                        {"rising": False, "falling": False, "out": None},
-                        {"rising": True, "falling": False, "out": sent[0]},
-                        {"rising": False, "falling": True, "out": sent[1]},
-                    ]
+                    # One edge at a time, by the direction's action: "off" sends nothing,
+                    # "trigger" no value on "out", anything else the configured value.
+                    states = [{"rising": False, "falling": False, "out": None}]
+                    config = source.data or {}
+                    for direction, default in (("rising", "true"), ("falling", "false")):
+                        action = str(config.get(f"on_{direction}", "value"))
+                        if action != "off":
+                            sent = _fan_in_probe._coerce_typed_value(source, config.get(f"value_{direction}", default), "bool")
+                            states.append({**states[0], direction: True, "out": None if action == "trigger" else sent})
                 elif source.type == "countdown":
                     states = [{"finished": False, "aborted": False}, {"finished": True, "aborted": False}, {"finished": False, "aborted": True}]
                 else:
@@ -7340,26 +7339,26 @@ class LogicManager:
                 def played(node_id: str, known: dict[str, dict[str, Any]]) -> dict[str, Any]:
                     if node_id not in known:
                         known[node_id] = outputs.get(node_id, {})  # ends a loop
-                        inputs = {
-                            edge.targetHandle or "in": GraphExecutor._get_output_value(
-                                played(edge.source, known) if edge.source in between or edge.source in known else outputs.get(edge.source, {}),
-                                edge.sourceHandle or "out",
+                        inputs: dict[str, Any] = {}
+                        for edge in incoming.get(node_id, []):
+                            source_out = (
+                                played(edge.source, known) if edge.source in between or edge.source in known else outputs.get(edge.source, {})
                             )
-                            for edge in incoming.get(node_id, [])
-                        }
+                            has_value, value = GraphExecutor._try_get_output_value(source_out, edge.sourceHandle or "out")
+                            if has_value:  # like the executor: an absent input may have a fallback
+                                inputs[edge.targetHandle or "in"] = value
                         inputs.update(debug_overrides.get(node_id, {}))
                         block = _node_by_id_early[node_id]
                         known[node_id] = _fan_in_probe._eval_node(block, GraphExecutor._resolve_effective_inputs(block, inputs))
                     return known[node_id]
 
+                def sent(source_id: str, state: dict[str, Any]) -> dict[str, Any]:
+                    kept = {handle: value for handle, value in outputs.get(source_id, {}).items() if handle not in state}
+                    return {**kept, **{handle: value for handle, value in state.items() if value is not None}}
+
                 current = outputs.get(target_node.id, {})
                 probe_cache[key] = all(
-                    GraphExecutor._nan_aware_equal(
-                        played(
-                            target_node.id, {source: {**outputs.get(source, {}), **state} for source, state in zip(states, combination, strict=True)}
-                        ),
-                        current,
-                    )
+                    GraphExecutor._nan_aware_equal(played(target_node.id, dict(zip(states, map(sent, states, combination), strict=True))), current)
                     for combination in itertools.product(*states.values())
                 )
                 return probe_cache[key]

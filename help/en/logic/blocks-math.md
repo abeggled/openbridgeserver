@@ -46,8 +46,10 @@ result, and a directly connected **Write Object** does not write. This applies w
 
 - an input used in a rule is not connected, has no value yet or does not deliver a number (unlike in
   the **Formula** block, it does not count as 0). This includes an input in the branch of a
-  condition that is not needed at the moment, and the **Output** of **Edge detection**, which has no
-  value between two edges (its two trigger outputs count as 0 then);
+  condition that is not needed at the moment;
+- an output in use sends a value only at the moment of its event and is idle: the **Output** of
+  **Edge detection**, and **Report** and **Acknowledged** of **Alarm with acknowledgement**. The
+  trigger outputs of Edge detection and Surplus control count as 0 while they are idle;
 - a rule cannot be calculated, e.g. because of a division by zero;
 - a result or intermediate result is not a finite number.
 

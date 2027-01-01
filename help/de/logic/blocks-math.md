@@ -48,9 +48,11 @@ und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, we
 
 - ein in einer Regel verwendeter Eingang nicht verbunden ist, noch keinen Wert hat oder keine Zahl
   liefert (anders als beim Baustein **Formel** zählt er nicht als 0). Das gilt auch für einen
-  Eingang in dem Zweig einer Bedingung, der gerade nicht gebraucht wird, und für den **Ausgang** der
-  **Flankenerkennung**, der zwischen zwei Flanken keinen Wert hat (ihre beiden Trigger-Ausgänge
-  zählen dann als 0);
+  Eingang in dem Zweig einer Bedingung, der gerade nicht gebraucht wird;
+- ein verwendeter Ausgang nur im Moment seines Ereignisses einen Wert sendet und gerade ruht: der
+  **Ausgang** der **Flankenerkennung** sowie **Melden** und **Quittiert** von **Alarm mit
+  Quittierung**. Die Trigger-Ausgänge der Flankenerkennung und der Überschussregelung zählen
+  dagegen als 0, solange sie ruhen;
 - eine Regel nicht berechnet werden kann, z. B. bei einer Division durch null;
 - ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
 

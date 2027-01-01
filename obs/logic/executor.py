@@ -519,6 +519,10 @@ class GraphExecutor:
             elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
                 value = actual  # no impulse changes what comes in
             elif nodes[source].type in _ALARM_PURE_TYPES:
+                if nodes[source].type == "math_rules":
+                    for port, origin in wired.items():
+                        if self._is_idle_hems_trigger(*origin, outputs.get(origin[0], {})):
+                            upstream[port] = False
                 try:
                     value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
                 except ExecutionError:
@@ -608,9 +612,6 @@ class GraphExecutor:
         # a failed producer (see the unresolved filter below).
         hems_levels = {node.id: hems_surplus.level_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
         hems_ids = set(hems_levels)
-        # Trigger outputs that are absent between firings, for the math_rules inputs they feed.
-        silent_triggers = {node.id: hems_surplus.trigger_output_handles(node.data) for node in self.flow.nodes if node.type == "hems_surplus"}
-        silent_triggers.update({node.id: {"notify", "acked"} for node in self.flow.nodes if node.type == "alarm_ack"})
         hems_only_on_change = {node.id for node in self.flow.nodes if node.type == "hems_surplus" and hems_surplus.only_on_change(node.data)}
         for node_id, handles in self.retained_boundary_handles.items():
             retained_boundary_handles.setdefault(node_id, set()).update(handles)
@@ -678,8 +679,8 @@ class GraphExecutor:
                             has_value, value = True, retained[src_handle]
                     elif src_handle not in src_out.get("_emitted", ()):
                         has_value = False  # "send every cycle": once per cycle, not on every run of the sheet
-                if not has_value and node.type == "math_rules" and src_handle in silent_triggers.get(src_id, ()) and "__error__" not in src_out:
-                    has_value, value = True, False  # a trigger output is sent only when it fires; between firings it is off
+                if not has_value and node.type == "math_rules" and self._is_idle_hems_trigger(src_id, src_handle, src_out):
+                    has_value, value = True, False
                 if has_value:
                     inputs[handle] = value
                 else:
@@ -856,6 +857,16 @@ class GraphExecutor:
             state = self.hysteresis_state.get(node.id) or {}
             shown = {"reachable": state.get("hc_last_reachable", False), "latency_ms": state.get("hc_last_latency_ms")}
         return {**result, **shown, "_trigger": False}
+
+    def _is_idle_hems_trigger(self, source_id: str, handle: str, source_out: dict[str, Any]) -> bool:
+        """An absent trigger output of a hems_surplus block: it is sent only when it fires and is off in between."""
+        source = next((node for node in self.flow.nodes if node.id == source_id and node.type == "hems_surplus"), None)
+        return (
+            source is not None
+            and handle not in source_out
+            and "__error__" not in source_out
+            and handle in hems_surplus.trigger_output_handles(source.data)
+        )
 
     @staticmethod
     def _resolve_effective_inputs(node: LogicNode, inputs: dict[str, Any], executor: GraphExecutor | None = None) -> dict[str, Any]:

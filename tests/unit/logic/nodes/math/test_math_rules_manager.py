@@ -360,13 +360,6 @@ def test_a_failed_surplus_control_is_no_idle_trigger():
         assert executor.execute()["m"] == {"__error__": "Rule 1: in1 has no numeric value"}
 
 
-@pytest.mark.parametrize("handle", ["notify", "acked"])
-def test_an_idle_alarm_report_counts_as_off(handle):
-    nodes = [node("a", "const_value", {"value": "false", "data_type": "bool"}), node("aa", "alarm_ack"), rules("in1 + 1")]
-    executor = make_executor(nodes, [edge("a", "aa", "value", "alarm"), edge("aa", "m", handle, "in1")])
-    assert executor.execute()["m"] == {"result": 1}
-
-
 @pytest.mark.parametrize(
     ("kind", "handle"),
     [("timer_cron", "trigger"), ("timer_delay", "trigger"), ("timer_pulse", "out"), ("countdown", "finished"), ("edge_detect", "rising")],
@@ -376,6 +369,85 @@ def test_other_idle_triggers_send_off(kind, handle):
     assert executor.execute()["m"] == {"result": 1}
 
 
-def test_the_absent_text_of_an_alarm_is_no_number():
-    executor = make_executor([node("aa", "alarm_ack"), rules("in1 + 1")], [edge("aa", "m", "text", "in1")])
+@pytest.mark.parametrize("handle", ["notify", "acked", "text"])
+def test_an_idle_alarm_report_has_no_value(handle):
+    executor = make_executor([node("aa", "alarm_ack"), rules("in1 + 1")], [edge("aa", "m", handle, "in1")])
     assert executor.execute()["m"] == {"__error__": "Rule 1: in1 has no numeric value"}
+
+
+@pytest.mark.asyncio
+async def test_a_report_writes_only_when_it_is_sent():
+    written = await run_events(
+        [read("a"), node("aa", "alarm_ack"), rules("in1 * 7")],
+        [edge("a", "aa", "value", "alarm"), edge("aa", "m", "notify", "in1"), edge("m", "w", "result", "value")],
+        [("a", False), ("a", True), ("a", True)],
+    )
+    assert written == [None, 7, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "handle", "expression", "expected"),
+    [
+        ({"on_falling": "off"}, "falling", "max(in1, in3) + in2", 50),  # falling is never reported
+        ({"on_falling": "trigger"}, "falling", "max(in1, in3) + in2", None),
+    ],
+)
+async def test_an_edge_that_is_switched_off_is_not_probed(config, handle, expression, expected):
+    written = await run_events(
+        [read("a"), read("b"), node("p", "edge_detect", config), rules(expression, input_count=3)],
+        [
+            edge("a", "p", "value"),
+            edge("p", "m", "rising", "in1"),
+            edge("p", "m", handle, "in2"),
+            edge("b", "m", "value", "in3"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 50)],
+    )
+    assert written == [expected]
+
+
+@pytest.mark.asyncio
+async def test_an_absent_value_uses_the_fallback_of_the_block_in_between():
+    """Between edges the comparison uses its configured operand, so it is true in every state."""
+    written = await run_events(
+        [
+            read("b"),
+            read("a"),
+            node("p", "edge_detect", {"value_rising": "3", "value_falling": "4", "data_type": "number"}),
+            node("c", "compare", {"operator": ">", "operand": 5}),
+            rules("max(in1, in2 * 50)"),
+        ],
+        [
+            edge("a", "p", "value"),
+            edge("b", "c", "value", "in1"),
+            edge("p", "c", "out", "in2"),
+            edge("p", "m", "rising", "in1"),
+            edge("c", "m", "out", "in2"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("b", 10)],
+    )
+    assert written == [50]
+
+
+@pytest.mark.parametrize("wired", [True, False])
+def test_an_idle_surplus_trigger_is_off_in_the_alarm_check_as_well(wired):
+    nodes = [
+        node("p", "edge_detect"),
+        node("inv", "not"),
+        read("b"),
+        node("h", "hems_surplus", {"consumers": [{"id": "t", "mode": "trigger"}]}),
+        rules("in1 > 0 or in2 > 0 or in3 > 0" if wired else "in1 > 0 or in2 > 0", input_count=3),
+        node("aa", "alarm_ack"),
+    ]
+    edges = [
+        edge("p", "inv", "rising", "in1"),
+        edge("inv", "m", "out", "in1"),
+        edge("b", "m", "value", "in2"),
+        edge("h", "m", "c_t", "in3"),
+        edge("m", "aa", "result", "alarm"),
+    ]
+    outputs = {"p": {"rising": True}, "inv": {"out": False}, "b": {"value": 1}, "h": {"status": "ok"}, "m": {"result": True}}
+    assert make_executor(nodes, edges)._alarm_pulse_input("aa", outputs)[1] is False
