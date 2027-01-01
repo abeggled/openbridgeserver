@@ -19,6 +19,11 @@ Guardrails of the RFC:
 * Secrets of the instance never reach a log line or a status text.
 * The last answer of every poll is cached across restarts, so a restart does not
   spend the target's rate limit.
+
+Time series (#1616): a poll with ``current_slot`` reads the entry whose slot
+holds the current time. The stored answer is evaluated again at every slot
+boundary and, for value paths with ``${date.*}``, at local midnight; a new
+request still follows only ``interval_s`` and the limits above.
 """
 
 from __future__ import annotations
@@ -28,17 +33,20 @@ import hashlib
 import json
 import logging
 import math
+import sqlite3
 import time
 from dataclasses import dataclass, field
+from datetime import date, tzinfo
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
-from obs.adapters.base import AdapterBase
+from obs.adapters.base import AdapterBase, AdapterDelegationCapability
 from obs.adapters.http_api.cache import CachedResponse, ResponseCache
 from obs.adapters.http_api.profile import (
     IDENTIFIER_PATTERN,
@@ -50,7 +58,16 @@ from obs.adapters.http_api.profile import (
     check_values,
     parse_profile,
 )
-from obs.adapters.http_api.render import Context, RenderedRequest, mask, render_request, render_value_path, secret_values
+from obs.adapters.http_api.render import Context, RenderedRequest, mask, render_request, render_text, secret_values
+from obs.adapters.http_api.series import (
+    SeriesError,
+    Slot,
+    current_slot,
+    local_date,
+    next_boundary,
+    next_midnight,
+    read_slots,
+)
 from obs.adapters.registry import register
 from obs.core.event_bus import ORIGIN_HTTP_API_CAPABILITY, DataValueEvent, EventOrigin, endpoint_address
 from obs.core.json_path import extract_json_path
@@ -65,6 +82,8 @@ BACKOFF_BASE_S = 60.0
 #: 60 s · 2**16 is far beyond the longest poll interval, so the backoff ends at the interval anyway.
 BACKOFF_MAX_EXPONENT = 16
 MAX_RETRY_AFTER_S = 86400.0
+#: The time zone OBS assumes when none is configured, as the time switch and cron do.
+DEFAULT_TIMEZONE = "Europe/Zurich"
 # A poll whose request was answered this recently takes that answer instead of sending it again.
 SHARED_ANSWER_WINDOW_S = 5.0
 
@@ -220,6 +239,19 @@ class FetchError(Exception):
         self.retry_after = retry_after
 
 
+async def server_timezone() -> tzinfo:
+    """The time zone configured under Settings (``app_settings.timezone``)."""
+    from obs.db.database import get_db
+
+    try:
+        row = await get_db().fetchone("SELECT value FROM app_settings WHERE key='timezone'")
+        return ZoneInfo(row["value"] if row else DEFAULT_TIMEZONE)
+    # No database yet (RuntimeError), an unreadable row, an unknown zone name (ZoneInfoNotFoundError is a KeyError).
+    except (RuntimeError, sqlite3.Error, KeyError, ValueError, TypeError) as exc:
+        logger.warning("HTTP_API: time zone not readable (%s), using %s", exc, DEFAULT_TIMEZONE)
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
 def _retry_after(header: str | None) -> float | None:
     if not header:
         return None
@@ -254,6 +286,15 @@ class PollGroup:
     params: dict[str, Any]
     bindings: list[Any] = field(default_factory=list)
     value: Any = None
+    #: The last answer, evaluated again at slot boundaries and midnight (#1616).
+    body: bytes | None = None
+    #: The date the request of ``body`` named, None when it named none. Every evaluation of that
+    #: answer reads it for this date, also at a later slot boundary or midnight (review #1619).
+    body_date: float | None = None
+    slots: list[Slot] = field(default_factory=list)
+    #: The failure of the last fetch, until a fetch succeeds. An answer evaluated from the stored body
+    #: keeps it as the status: a good value from the cache says nothing about the API (review #1619).
+    fetch_error: FetchError | None = None
 
     @property
     def key(self) -> str:
@@ -263,6 +304,9 @@ class PollGroup:
 @register
 class HttpApiAdapter(AdapterBase):
     adapter_type = ADAPTER_TYPE
+    # Delegated users may create the objects of a profile and link bindings (#1617);
+    # changing the profile itself stays an admin's instance configuration.
+    delegation_capabilities = frozenset({AdapterDelegationCapability.CREATE_DATAPOINT, AdapterDelegationCapability.LINK_BINDING})
     config_schema: type[BaseModel] = HttpApiAdapterConfig
     binding_config_schema: type[BaseModel] = HttpApiBindingConfig
 
@@ -285,6 +329,7 @@ class HttpApiAdapter(AdapterBase):
         self._holds: dict[str, tuple[float, FetchError]] = {}
         self._binding_issues: list[str] = []
         self._running = False
+        self._tz: tzinfo = ZoneInfo(DEFAULT_TIMEZONE)
         # One request at a time per instance; polls with the same request share one answer.
         self._request_lock = asyncio.Lock()
         self._in_flight: dict[str, asyncio.Task[bytes]] = {}
@@ -299,6 +344,7 @@ class HttpApiAdapter(AdapterBase):
             logger.error("HTTP_API %s: invalid profile or configuration: %s", self._instance_name, self._mask(self._config_error))
             await self._publish_status(False, self._mask(self._config_error), "error", code="httpApiInvalidConfig")
             return
+        self._tz = await server_timezone()
         self._running = True
         await self._refresh_status()
 
@@ -384,10 +430,16 @@ class HttpApiAdapter(AdapterBase):
     # HTTP
     # ------------------------------------------------------------------
 
-    def _render(self, capability: Capability, params: dict[str, Any], **value: Any) -> RenderedRequest:
+    def _today(self, now: float | None = None) -> date:
+        return local_date(_now() if now is None else now, self._tz)
+
+    def _context(self, params: dict[str, Any], now: float | None = None, **value: Any) -> Context:
         assert self._cfg is not None
-        context = Context(self._cfg.resolved_values, params, **value)
-        return render_request(self._cfg.base_url, self._cfg.parsed_profile, capability, context)
+        return Context(self._cfg.resolved_values, params, today=self._today(now), **value)
+
+    def _render(self, capability: Capability, params: dict[str, Any], now: float | None = None, **value: Any) -> RenderedRequest:
+        assert self._cfg is not None
+        return render_request(self._cfg.base_url, self._cfg.parsed_profile, capability, self._context(params, now, **value))
 
     async def _send(self, rendered: RenderedRequest, *, repeatable: bool) -> bytes:
         """Send *rendered* to the pinned target and return the body of a 2xx answer.
@@ -480,34 +532,62 @@ class HttpApiAdapter(AdapterBase):
         interval = float(max(group.capability.interval_s or MIN_POLL_INTERVAL_S, MIN_POLL_INTERVAL_S))
         try:
             rendered = self._render(group.capability, group.params)
-            if group.capability.response != "text":
-                # The value path depends on the same values as the request: e.g. ${instance.channel} of an
-                # optional field left empty fails here once, not on every answer (review #1618).
-                assert self._cfg is not None
-                render_value_path(group.capability, Context(self._cfg.resolved_values, group.params))
+            # The value and series paths depend on the same values as the request: e.g. ${instance.channel}
+            # of an optional field left empty fails here once, not on every answer (review #1618).
+            # ${date.*} always renders, so today's date stands for every later one.
+            context = self._context(group.params)
+            for text in group.capability.value_paths():
+                if text:
+                    render_text(text, context)
         except ProfileError as exc:
             await self._set_error(group.key, FetchError("httpApiInvalidRequest", self._mask(str(exc)), {"error": self._mask(str(exc))}))
             await self._publish_bindings(group, None, "bad")
             return
-        fingerprint = rendered.fingerprint()
-        delay = 0.0
+        next_fetch = _now()
         cached = await self._cache.load(group.key)
-        if cached is not None and cached.fingerprint == fingerprint:
-            await self._deliver(group, cached.body)
-            delay = min(max(0.0, interval - (_now() - cached.fetched_at)), interval)
-        hold = self._holds.get(fingerprint)
+        if cached is not None and cached.fingerprint == rendered.fingerprint():
+            group.body = cached.body
+            group.body_date = cached.fetched_at if group.capability.request_uses_date() else None
+            await self._deliver(group)
+            next_fetch += min(max(0.0, interval - (next_fetch - cached.fetched_at)), interval)
+        hold = self._holds.get(rendered.fingerprint())
         if hold is not None and hold[0] > _now():
             await self._set_error(group.key, hold[1])
-            delay = max(delay, hold[0] - _now())
+            next_fetch = max(next_fetch, hold[0])
         failures = 0
+        # The time the last value was evaluated for. A sleep may end a moment before it: the next
+        # boundary counts from there, or the slot just delivered would come again (review #1619).
+        evaluated_for = _now()
         while True:
-            if delay > 0:
-                await _sleep(delay)
+            now = _now()
+            boundary = self._next_reevaluation(group, max(now, evaluated_for))
+            wake = next_fetch if boundary is None else min(boundary, next_fetch)
+            refetch = wake >= next_fetch
+            if wake > now:
+                await _sleep(wake - now)
+            if not refetch:
+                # The stored answer, at a slot boundary or midnight. Evaluated for the boundary itself:
+                # a sleep that ends a moment early must not deliver the slot that just ended again.
+                evaluated_for = max(_now(), wake)
+                await self._deliver(group, evaluated_for)
+                continue
+            # The templates rendered once already; only ${date.*} can move, and that never fails.
+            # Rendered for the time the fetch was due: a sleep that ends a moment before midnight must
+            # not ask for the day that just ended again (review #1619).
+            due = max(_now(), wake)
+            rendered = self._render(group.capability, group.params, due)
+            fingerprint = rendered.fingerprint()
             try:
                 body = await self._fetch(rendered, fingerprint)
             except FetchError as exc:
                 failures += 1
                 logger.warning("HTTP_API %s: %s failed: %s", self._instance_name, group.capability_id, exc.detail)
+                group.fetch_error = exc
+                # A slot boundary that was due with the fetch, or passed while it ran: the stored answer
+                # still knows the new slot (review #1619).
+                if boundary is not None and boundary <= max(wake, _now()):
+                    evaluated_for = max(_now(), boundary)
+                    await self._deliver(group, evaluated_for)
                 await self._set_error(group.key, exc)
                 if exc.retry_after is not None or exc.code == "httpApiRateLimited":
                     delay = max(interval, exc.retry_after or 0.0)
@@ -515,14 +595,35 @@ class HttpApiAdapter(AdapterBase):
                 else:
                     # Capped before the power: 2 ** 1024 no longer fits a float.
                     delay = min(interval, BACKOFF_BASE_S * 2 ** min(failures - 1, BACKOFF_MAX_EXPONENT))
+                next_fetch = _now() + delay
                 continue
             failures = 0
+            group.fetch_error = None
             self._holds.pop(fingerprint, None)
-            await self._cache.store(group.key, CachedResponse(fingerprint, _now(), body))
-            await self._deliver(group, body)
-            delay = interval
+            evaluated_for = max(_now(), due)
+            # An answer to a request that named a date is read for that date, also when it arrives after
+            # midnight and at every later evaluation (review #1619). Without a date in the request, the
+            # answer is read for the time it is evaluated.
+            group.body = body
+            group.body_date = due if group.capability.request_uses_date() else None
+            # Stored for the date its values were read for. A request with ${date.*} renders from it as it
+            # was sent; one without renders the same at any time. So the test data export reads the answer
+            # as the poll did (review #1629).
+            await self._cache.store(group.key, CachedResponse(fingerprint, evaluated_for if group.body_date is None else group.body_date, body))
+            await self._deliver(group, evaluated_for)
+            next_fetch = _now() + interval
 
-    def _evaluate(self, group: PollGroup, body: bytes) -> Any:
+    def _next_reevaluation(self, group: PollGroup, now: float) -> float | None:
+        """When the stored answer can give another value without a request: a slot boundary or midnight."""
+        if group.body is None:
+            return None
+        times = [next_midnight(now, self._tz)] if group.capability.uses_date() else []
+        boundary = next_boundary(group.slots, now)
+        if boundary is not None:
+            times.append(boundary)
+        return min(times, default=None)
+
+    def _evaluate(self, group: PollGroup, body: bytes, now: float, date_at: float | None = None) -> Any:
         capability = group.capability
         if capability.response == "text":
             try:
@@ -533,8 +634,11 @@ class HttpApiAdapter(AdapterBase):
             data = json.loads(body)
         except (ValueError, RecursionError):
             raise FetchError("httpApiInvalidJson", "The answer is no JSON") from None
-        assert self._cfg is not None
-        path = render_value_path(capability, Context(self._cfg.resolved_values, group.params))
+        context = self._context(group.params, now if date_at is None else date_at)
+        if capability.current_slot is not None:
+            data, path = self._current_entry(group, data, context, now)
+        else:
+            path = render_text(capability.value, context)
         try:
             raw = extract_json_path(data, path)
         except (KeyError, IndexError, TypeError, ValueError):
@@ -544,15 +648,36 @@ class HttpApiAdapter(AdapterBase):
         except (TypeError, ValueError) as exc:
             raise FetchError("httpApiValueType", str(exc), {"path": path, "type": capability.data_type}) from None
 
-    async def _deliver(self, group: PollGroup, body: bytes) -> None:
+    def _current_entry(self, group: PollGroup, data: Any, context: Context, now: float) -> tuple[Any, str]:
+        """The entry whose slot holds now, and the rendered value path within it."""
+        selector = group.capability.current_slot
+        assert selector is not None
+        spec = selector.slot
+        rendered_spec = spec.model_copy(
+            update={name: render_text(path, context) for name in ("start", "end", "duration_field") if (path := getattr(spec, name))}
+        )
         try:
-            value = self._evaluate(group, body)
+            group.slots = read_slots(data, [render_text(path, context) for path in selector.series_paths()], rendered_spec, self._tz)
+        except SeriesError as exc:
+            group.slots = []
+            raise FetchError("httpApiSeriesInvalid", str(exc), {"error": str(exc)}) from None
+        slot = current_slot(group.slots, now)
+        if slot is None:
+            raise FetchError("httpApiNoCurrentData", "No entry of the series covers the current time: no current data")
+        return slot.entry, render_text(selector.value, context)
+
+    async def _deliver(self, group: PollGroup, now: float | None = None) -> None:
+        assert group.body is not None
+        try:
+            value = self._evaluate(group, group.body, _now() if now is None else now, group.body_date)
         except FetchError as exc:
             await self._set_error(group.key, exc)
+            if exc.code == "httpApiNoCurrentData":
+                return  # nothing is made up: the DataPoint keeps its last value
             group.value = None
             await self._publish_bindings(group, None, "bad")
             return
-        await self._set_error(group.key, None)
+        await self._set_error(group.key, group.fetch_error)
         group.value = value
         await self._publish_bindings(group, value, "good")
 

@@ -517,15 +517,58 @@ Sicherheit*.
   - `response`: `json` oder `text`.
   - `data_type`: `auto`, `BOOLEAN`, `INTEGER`, `FLOAT` oder `STRING`.
   - `unit`: Einheit des Werts.
+  - `current_slot`: statt `value` der aktuelle Eintrag einer Zeitreihe, siehe unten.
+- **`objects`**: Vorschläge für Objekte, siehe
+  [Profile teilen und aktualisieren](#adapters-http-api-sharing).
 
-**Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}` und, in einem
-Befehl, `${value}` (der geschriebene Wert). Platzhalter werden als Wert eingesetzt und nie
+**Platzhalter.** Dynamisch sind nur `${instance.<feld>}`, `${binding.<feld>}`, in einem
+Befehl `${value}` (der geschriebene Wert) und in Wertpfaden und Query-Werten
+`${date.today}` und `${date.tomorrow}` (das Datum in der Zeitzone aus *Einstellungen*, z. B.
+`2026-12-25`). Platzhalter werden als Wert eingesetzt und nie
 ausgewertet. Steht ein Platzhalter allein in einem JSON-String des Bodys, behält der Wert
 seinen Typ: `{"on": "${value}"}` sendet `{"on": true}`.
 
 **Was ein Profil nicht darf.** Ein Pfad beginnt mit `/` und hat weder Host noch Query,
 `..`-Segmente oder `//`. Die Header `Host`, `Authorization` und die Transport-Header setzt
 OBS selbst. Code, Ausdrücke oder nachgeladene Dateien gibt es nicht.
+
+### Zeitreihen: der aktuelle Eintrag
+
+Strompreis- und PV-Prognose-APIs antworten mit einer Zeitreihe. Der aktuelle Wert ist der
+Eintrag, in dessen **Slot** die aktuelle Uhrzeit fällt. Dafür steht bei einer `poll`-Fähigkeit
+statt `value` ein `current_slot`:
+
+```json
+"current_slot": {
+  "series": "prices",
+  "value": "feed_in[0].value",
+  "slot": { "start": "start_timestamp", "end": "end_timestamp" }
+}
+```
+
+- **`series`**: Pfad zur Liste oder zum Objekt der Einträge. Bis zu vier Pfade als Liste werden
+  nacheinander gelesen, z. B. Tibbers `today` und `tomorrow`. Fehlt einer davon in der Antwort,
+  zählen die übrigen; ein Fehler ist es erst, wenn keiner da ist.
+- **`value`**: Pfad innerhalb des Eintrags. Leer bedeutet: der Eintrag selbst.
+- **`slot`**, in einer von drei Formen:
+
+| Form | Beispiel | Slot |
+|---|---|---|
+| `start` und `end` | BKW: `{"start": "start_timestamp", "end": "end_timestamp"}` | von Start bis Ende |
+| `start` oder `end` mit `duration` oder `duration_field` | Tibber: `{"start": "startsAt", "duration": "PT1H"}`, Solcast: `{"end": "period_end", "duration_field": "period"}` | feste Dauer oder Dauer aus dem Eintrag, ab dem Start oder bis zum Ende |
+| `keys` | forecast.solar: `{"keys": true}` bei `"series": "result.watts"` | die Schlüssel des Objekts sind die Zeiten, ein Slot reicht bis zum nächsten Schlüssel |
+
+Zeiten dürfen ISO 8601 mit oder ohne Offset sein oder Epoch in Sekunden oder Millisekunden. Eine
+Zeit ohne Offset gilt in der Zeitzone aus *Einstellungen*; nach einer Änderung dort die Instanz
+neu starten. Eine Dauer ist ISO 8601 (`PT15M`, `PT1H`, `P1D`) oder eine Zahl von Sekunden. Der
+Start gehört zum Slot, das Ende nicht. Beim letzten Schlüssel der Form `keys` beginnt kein Slot
+mehr. Bei mehreren Objekten (z. B. `["today", "tomorrow"]`) zählt jedes für sich: Sein letzter
+Schlüssel reicht nur dann bis zum ersten des nächsten Objekts, wenn die Lücke dazwischen höchstens
+so gross ist wie sein eigener letzter Schritt. Eine grössere Lücke bleibt eine Lücke.
+
+Zeigt `value` statt auf einen einzelnen Wert auf eine Liste oder ein Objekt, z. B.
+`result.watts`, wird die ganze Zeitreihe als JSON geliefert. Dafür eignet sich ein Objekt vom
+Typ `UNKNOWN`, oder `data_type` `STRING` für den JSON-Text.
 
 ### Verknüpfung anlegen
 
@@ -555,9 +598,120 @@ Wertzuordnung auf der Registerkarte *Transformation* wirken wie bei anderen Adap
   nicht zum Wertpfad oder Datentyp, wird der Wert als *bad* gemeldet. Das gilt auch für eine
   Zahl, die keine endliche Kommazahl ergibt, etwa `1e999` bei `FLOAT`; der nächste Abruf folgt
   wie gewohnt.
+- **Zeitreihen** wertet OBS an jeder Slot-Grenze neu aus, und Wertpfade mit `${date.*}` um
+  Mitternacht, beides ohne neue Anfrage. Neu abgefragt wird weiterhin nur nach dem Intervall.
+- Nennt die Anfrage selbst ein Datum (`${date.*}` in `query`), gilt ihre Antwort für dieses
+  Datum, auch wenn sie erst nach Mitternacht eintrifft, und bei jeder späteren Auswertung, etwa
+  an einer Slot-Grenze oder nach einem Neustart.
+- Liegt die aktuelle Zeit in keinem Slot, etwa weil die gespeicherte Antwort veraltet ist oder
+  die Reihe eine Lücke hat, erfindet OBS keinen Wert: Das Objekt behält seinen letzten Wert,
+  und der Status nennt die Fähigkeit mit „no current data“. Bei forecast.solar ist das nachts
+  vor dem ersten Eintrag eines Tages der Fall.
 - Der Status der Instanz nennt die betroffenen Fähigkeiten. Eine Fähigkeit bleibt dort, solange
   eine ihrer Anfragen scheitert, auch wenn dieselbe Fähigkeit mit anderen Parametern antwortet.
   Geheime Werte erscheinen weder dort noch im Log oder im Support-Paket.
+
+## HTTP-API: Profile teilen und aktualisieren {#adapters-http-api-sharing}
+
+Unter **Adapter** öffnet **Profil & Objekte** an einer HTTP-API-Instanz einen Dialog mit drei
+Aufgaben: Objekte aus dem Profil anlegen, das Profil exportieren und ein anderes Profil
+importieren.
+
+### Objekte im Profil
+
+Ein Profil kann unter `objects` fertige Objekte vorschlagen. Jedes nennt eine `capability`,
+einen `name` und auf Wunsch `data_type`, `unit`, `tags`, `params` (die Werte der
+`binding_fields`), `value_formula` und `value_map`. Beim Anlegen entsteht pro Objekt ein
+Datenpunkt mit einer Verknüpfung auf die Fähigkeit; die Richtung ergibt sich aus der
+Fähigkeit.
+
+```json
+{
+  "schema": 1,
+  "name": "Shelly Pro 2",
+  "version": "1.0",
+  "author": "Beispiel",
+  "description": "Zwei Relais mit Leistungsmessung, lokale RPC-API ohne Passwort",
+  "binding_fields": {
+    "relay": { "type": "integer", "options": [0, 1], "default": 0, "label": "Kanal" }
+  },
+  "capabilities": {
+    "power": {
+      "kind": "poll",
+      "label": "Leistung",
+      "request": { "path": "/rpc/Switch.GetStatus", "query": { "id": "${binding.relay}" } },
+      "value": "apower",
+      "interval_s": 60,
+      "data_type": "FLOAT",
+      "unit": "W"
+    },
+    "switch": {
+      "kind": "command",
+      "label": "Schalten",
+      "request": { "method": "POST", "path": "/rpc/Switch.Set", "body": { "id": "${binding.relay}", "on": "${value}" } }
+    }
+  },
+  "objects": {
+    "power_1": { "capability": "power", "name": "Leistung Kanal 1", "data_type": "FLOAT", "unit": "W", "params": { "relay": 0 }, "tags": ["energie"] },
+    "power_2": { "capability": "power", "name": "Leistung Kanal 2", "data_type": "FLOAT", "unit": "W", "params": { "relay": 1 }, "tags": ["energie"] },
+    "switch_1": { "capability": "switch", "name": "Relais Kanal 1", "data_type": "BOOLEAN", "params": { "relay": 0 } },
+    "switch_2": { "capability": "switch", "name": "Relais Kanal 2", "data_type": "BOOLEAN", "params": { "relay": 1 } }
+  }
+}
+```
+
+- Beim **ersten** Anlegen sind alle Objekte vorgeschlagen.
+- OBS merkt sich, welche Objekte schon angelegt wurden. Ein vorhandenes Objekt bleibt
+  unberührt, auch wenn du es umbenannt, verschoben oder seine Verknüpfung deaktiviert hast.
+  Als vorhanden gilt auch eine Verknüpfung, die du selbst auf dieselbe Fähigkeit mit denselben
+  Parametern angelegt hast.
+- Ein **gelöschtes** Objekt kommt nur zurück, wenn du *Gelöschte Objekte wiederherstellen*
+  wählst. Wurde nur seine Verknüpfung gelöscht, bekommt der vorhandene Datenpunkt sie zurück;
+  Logik und Visu, die ihn verwenden, laufen weiter.
+- Wer an der Instanz die Rolle `operator` hat, darf Objekte anlegen, auch ohne Admin zu sein.
+
+### Profil exportieren
+
+**Profil exportieren** lädt `<name>-<version>.json` herunter. Die Datei enthält nur das
+Profil: keine Basis-URL, keine Werte der Instanzfelder und keine Zugangsdaten. Der Export
+bricht ab, wenn
+
+- ein geheimer Wert der Instanz im Profil steht, z. B. ein Token in der Beschreibung oder fest
+  in einem Pfad. Dann den Wert entfernen und über ein geheimes Instanzfeld einsetzen,
+- die Basis-URL der Instanz im Profil steht oder
+- das Profil keinen `author` hat.
+
+Die Meldung nennt die Stelle im Profil, nie den Wert.
+
+### Profil importieren und aktualisieren
+
+**Profil importieren** liest eine JSON-Datei und zeigt vor jeder Änderung eine Vorschau. Das
+dürfen nur Admins, denn das Profil bestimmt, was die Instanz sendet. Die Vorschau zeigt
+
+- Name, Version und Autor, bei einem Update die bisherige Version,
+- jede Fähigkeit mit Methode, Pfad, Query-Feldern und Intervall, markiert als *Neu*,
+  *Geändert*, *Unverändert* oder *Entfällt*,
+- Instanzfelder, die das neue Profil verlangt und die noch keinen Wert haben, oder deren
+  gespeicherten Wert es nicht mehr annimmt (z. B. Text in einem Feld, das jetzt eine Zahl ist).
+  Ein Feld mit Standardwert oder ein optionales Feld darf leer bleiben; es erhält dann den
+  Standardwert des Profils bzw. keinen Wert,
+- die Objekte des Profils und
+- Verknüpfungen, die das neue Profil nicht mehr annimmt: ihre Fähigkeit entfällt, hat eine andere
+  Richtung, oder ein Parameter ist nicht mehr erlaubt (z. B. ein Kanal, der aus den Optionen fällt).
+  Ebenso Verknüpfungen, deren Ziel sich ändert, weil sie einen Parameter dem Standardwert überlassen
+  und das neue Profil einen anderen Standard hat.
+
+Ein Profil wird beim Import genauso streng geprüft wie beim Speichern der Instanz: Ein Pfad
+mit Host, ein fest eingetragenes Zugangsdatum, ein Intervall unter 60 s, unbekannte Felder
+oder ein zu großes Profil werden abgelehnt.
+
+Beim **Update** einer Instanz bleiben Basis-URL und vorhandene Werte erhalten; Werte von
+Feldern, die das neue Profil nicht mehr kennt, werden verworfen. Neue Objekte werden nur
+angeboten, nicht automatisch angelegt, auch wenn aus dem bisherigen Profil noch kein Objekt
+entstanden ist. Verknüpfungen, die das neue Profil nicht mehr annimmt, bleiben bestehen, liefern
+aber nichts mehr. Das muss vor dem Übernehmen bestätigt werden; die Vorschau nennt bei jeder den
+Grund. Fehlt die Fähigkeit, ist die Verknüpfung am Objekt danach mit **Fähigkeit fehlt** markiert. Nach dem Übernehmen startet eine
+aktive Instanz neu.
 
 ## MESSAGE: Pushover-Optionen {#adapters-message-pushover}
 

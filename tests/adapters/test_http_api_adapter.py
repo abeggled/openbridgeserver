@@ -96,13 +96,17 @@ class Stop(Exception):
 
 @pytest.fixture
 def sleeps(monkeypatch):
+    """Records every sleep and moves a fake clock on by it; the loop stops after *limit* sleeps."""
     recorded: list[float] = []
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
 
     def make(limit):
         async def fake_sleep(delay):
             recorded.append(delay)
             if len(recorded) >= limit:
                 raise Stop
+            clock[0] += delay
 
         monkeypatch.setattr(http_api, "_sleep", fake_sleep)
         return recorded
@@ -362,11 +366,20 @@ async def test_a_text_answer_is_the_value(mock_bus, server, sleeps):
     assert values(mock_bus)[0].value == "Firmware 1.2"
 
 
-async def test_a_text_answer_that_is_no_number_marks_the_value_bad_and_polling_goes_on(mock_bus, server, sleeps, monkeypatch):
+async def test_a_text_answer_that_is_no_number_marks_the_value_bad_and_polling_goes_on(mock_bus, server, monkeypatch):
     server(httpx.Response(200, content=b"temporarily unavailable"), httpx.Response(200, content=b"42"))
-    sleeps(2)
-    clock = iter(range(0, 10**9, 3600))  # each poll an hour later: no shared answer in between
-    monkeypatch.setattr(http_api, "_now", lambda: float(next(clock)))
+    clock = [1000.0]
+    slept = []
+
+    async def sleep(delay):
+        # Time passes only here, so the second poll gets no shared answer of the first
+        if slept:  # the second poll is done
+            raise Stop
+        slept.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(http_api, "_now", lambda: clock[0])
+    monkeypatch.setattr(http_api, "_sleep", sleep)
     cfg = config()
     cfg["profile"]["capabilities"] = {
         "count": {"kind": "poll", "request": {"path": "/count"}, "response": "text", "data_type": "INTEGER", "interval_s": 60}
@@ -1096,7 +1109,7 @@ async def test_a_reload_keeps_the_wait_of_retry_after(mock_bus, server, parked):
     adapter = await started(mock_bus, channel_config())
     try:
         await adapter.reload_bindings([channel(0)])
-        assert await asyncio.wait_for(parked.get(), 3) == 1800.0
+        assert await asyncio.wait_for(parked.get(), 3) == pytest.approx(1800.0)
         # A second binding for the same request restarts the poll: it keeps waiting, and says why.
         await adapter.reload_bindings([channel(0), channel(0)])
         assert await asyncio.wait_for(parked.get(), 3) == pytest.approx(1800.0, abs=5)
@@ -1112,11 +1125,11 @@ async def test_a_reload_after_retry_after_ran_out_asks_again(mock_bus, server, p
     adapter = await started(mock_bus, channel_config())
     try:
         await adapter.reload_bindings([channel(0)])
-        assert await asyncio.wait_for(parked.get(), 3) == 1800.0
+        assert await asyncio.wait_for(parked.get(), 3) == pytest.approx(1800.0)
         later = http_api._now() + 1801
         monkeypatch.setattr(http_api, "_now", lambda: later)
         await adapter.reload_bindings([channel(0)])
-        assert await asyncio.wait_for(parked.get(), 3) == 60.0
+        assert await asyncio.wait_for(parked.get(), 3) == pytest.approx(60.0)
         assert len(api.requests) == 2
         assert [event.value for event in values(mock_bus)] == [7]
         assert adapter._holds == {}

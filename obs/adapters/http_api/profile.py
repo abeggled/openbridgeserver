@@ -5,13 +5,18 @@ exist and where the value sits in the answer. It is meant to be shared, so it
 is foreign content and holds no code and no secrets:
 
 * Placeholders are the only dynamic part: ``${instance.<field>}``,
-  ``${binding.<field>}`` and, in a command, ``${value}``. They are inserted as
-  values, never evaluated as expressions.
+  ``${binding.<field>}``, in a command ``${value}``, and in value paths and
+  query values ``${date.today}``/``${date.tomorrow}`` (#1616). They are
+  inserted as values, never evaluated as expressions.
 * The target host comes from the instance (``base_url``). A profile only has
   paths; a scheme, a host, ``..`` segments or a query in a path are rejected.
 * Credentials are instance fields marked ``secret``. A credential template in
   ``auth`` must reference one, so a literal password cannot hide there, and a
   secret field has no default.
+
+* ``objects`` proposes ready DataPoints per capability (#1617): name, type,
+  unit, tags, a value formula or map, and fixed binding parameters. Whoever
+  does not need one deletes or disables it.
 
 Everything is validated with ``extra="forbid"`` when an instance is saved and
 again when the adapter loads it.
@@ -25,6 +30,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from obs.adapters.http_api.series import SeriesError, parse_duration
+
 PROFILE_SCHEMA_VERSION = 1
 
 #: Fixed lower bound of every poll interval, whatever a profile asks for.
@@ -34,11 +41,14 @@ MAX_POLL_INTERVAL_S = 7 * 86400
 MAX_PROFILE_BYTES = 256 * 1024
 MAX_BODY_BYTES = 16 * 1024
 MAX_TEMPLATE_LENGTH = 2048
+MAX_OBJECTS = 128
+#: DataPoint types an object may propose (``obs.models.types``).
+ObjectDataType = Literal["BOOLEAN", "INTEGER", "FLOAT", "STRING", "DATE", "TIME", "DATETIME", "UNKNOWN"]
 
 IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"
 _IDENTIFIER = re.compile(IDENTIFIER_PATTERN)
 PLACEHOLDER = re.compile(r"\$\{([^{}]*)\}")
-_REFERENCE = re.compile(r"^(?:(instance|binding)\.([a-z][a-z0-9_]{0,31})|value)$")
+_REFERENCE = re.compile(r"^(?:(instance|binding)\.([a-z][a-z0-9_]{0,31})|value|date\.(?:today|tomorrow))$")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
 _QUERY_NAME = re.compile(r"^[^\s&=#%]{1,64}$")
 _VERSION = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
@@ -79,7 +89,7 @@ def placeholders(text: str) -> list[str]:
         raise ProfileError(f"Unclosed placeholder in {text!r}")
     for ref in refs:
         if not _REFERENCE.match(ref):
-            raise ProfileError(f"Unknown placeholder ${{{ref}}}: only instance.<field>, binding.<field> and value exist")
+            raise ProfileError(f"Unknown placeholder ${{{ref}}}: only instance.<field>, binding.<field>, value, date.today and date.tomorrow exist")
     return refs
 
 
@@ -251,9 +261,82 @@ class Request(BaseModel):
             raise ProfileError(f"The body exceeds {MAX_BODY_BYTES} bytes")
         return self
 
-    def templates(self) -> list[str]:
-        """Every string a placeholder may sit in."""
-        return [self.path, *self.query.values(), *self.headers.values(), *_strings_in(self.body)]
+    def fixed_templates(self) -> list[str]:
+        """The strings a placeholder may sit in, except the query values: path, headers and body.
+
+        Unlike these, a query value may take ``${date.*}`` (#1616).
+        """
+        return [self.path, *self.headers.values(), *_strings_in(self.body)]
+
+
+def _check_duration(value: str) -> str:
+    try:
+        parse_duration(value)
+    except SeriesError as exc:
+        raise ProfileError(str(exc)) from None
+    return value
+
+
+class SlotSpec(BaseModel):
+    """Where an entry's slot sits: ``start``+``end``, ``start`` or ``end`` plus a duration, or ``keys``."""
+
+    model_config = _STRICT
+
+    start: Template | None = None
+    end: Template | None = None
+    #: A fixed ISO 8601 duration, e.g. ``PT15M``.
+    duration: str | None = Field(default=None, max_length=32)
+    #: Path to the duration within the entry: ISO 8601 or seconds.
+    duration_field: Template | None = None
+    keys: bool = False
+
+    @field_validator("duration")
+    @classmethod
+    def _duration(cls, value: str | None) -> str | None:
+        return None if value is None else _check_duration(value)
+
+    @model_validator(mode="after")
+    def _one_form(self) -> SlotSpec:
+        durations = (self.duration is not None) + (self.duration_field is not None)
+        if self.keys:
+            if self.start or self.end or durations:
+                raise ProfileError("slot.keys takes no start, end or duration: the keys are the times")
+            return self
+        if durations > 1:
+            raise ProfileError("slot has duration or duration_field, not both")
+        if not (self.start or self.end):
+            raise ProfileError("slot needs start, end or keys")
+        if bool(self.start) + bool(self.end) + durations != 2:
+            raise ProfileError("slot is start+end, start+duration or end+duration")
+        return self
+
+    def paths(self) -> list[str]:
+        return [path for path in (self.start, self.end, self.duration_field) if path]
+
+
+class CurrentSlot(BaseModel):
+    """The entry of a series whose slot holds the current time (#1616)."""
+
+    model_config = _STRICT
+
+    #: Path(s) to the series, a list or an object; several are read one after another (Tibber today/tomorrow).
+    series: Template | list[Template] = Field(min_length=1)
+    #: Path within the entry; empty takes the entry itself.
+    value: Template = ""
+    slot: SlotSpec
+
+    @field_validator("series")
+    @classmethod
+    def _series(cls, series: str | list[str]) -> str | list[str]:
+        if isinstance(series, list) and len(series) > 4:
+            raise ProfileError("series has at most 4 paths")
+        return series
+
+    def series_paths(self) -> list[str]:
+        return [self.series] if isinstance(self.series, str) else list(self.series)
+
+    def paths(self) -> list[str]:
+        return [*self.series_paths(), self.value, *self.slot.paths()]
 
 
 class Capability(BaseModel):
@@ -271,19 +354,60 @@ class Capability(BaseModel):
     interval_s: int | None = Field(default=None, ge=MIN_POLL_INTERVAL_S, le=MAX_POLL_INTERVAL_S)
     data_type: Literal["auto", "BOOLEAN", "INTEGER", "FLOAT", "STRING"] = "auto"
     unit: str | None = Field(default=None, max_length=32)
+    #: Instead of ``value``: the entry of a series that holds the current time (#1616).
+    current_slot: CurrentSlot | None = None
 
     @model_validator(mode="after")
     def _kind_rules(self) -> Capability:
-        poll_only = {"value", "response", "interval_s", "data_type", "unit"} & self.model_fields_set
+        poll_only = {"value", "response", "interval_s", "data_type", "unit", "current_slot"} & self.model_fields_set
         if self.kind == "command":
             if poll_only:
                 raise ProfileError(f"A command has no {', '.join(sorted(poll_only))}")
             return self
         if self.interval_s is None:
             raise ProfileError(f"A poll needs interval_s (at least {MIN_POLL_INTERVAL_S} s)")
-        if self.response == "text" and self.value:
-            raise ProfileError("A text response is the value itself: leave 'value' empty")
+        if self.response == "text" and (self.value or self.current_slot):
+            raise ProfileError("A text response is the value itself: leave 'value' and 'current_slot' empty")
+        if self.current_slot and self.value:
+            raise ProfileError("A poll reads either 'value' or 'current_slot'")
         return self
+
+    def value_paths(self) -> list[str]:
+        """The paths into the answer; they may take ``${date.*}``."""
+        return [self.value, *(self.current_slot.paths() if self.current_slot else [])]
+
+    def uses_date(self) -> bool:
+        """Whether the value paths move on at midnight."""
+        return any(ref.startswith("date.") for text in self.value_paths() for ref in placeholders(text))
+
+    def request_uses_date(self) -> bool:
+        """Whether the request names a date: its answer then belongs to that date."""
+        return any(ref.startswith("date.") for text in self.request.query.values() for ref in placeholders(text))
+
+
+class ProfileObject(BaseModel):
+    """A DataPoint the profile proposes, bound to one of its capabilities (#1617)."""
+
+    model_config = _STRICT
+
+    capability: str
+    name: str = Field(min_length=1, max_length=255)
+    data_type: ObjectDataType = "UNKNOWN"
+    unit: str | None = Field(default=None, max_length=32)
+    tags: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=list, max_length=20)
+    value_formula: str | None = Field(default=None, max_length=500)
+    value_map: dict[Annotated[str, Field(max_length=100)], Annotated[str, Field(max_length=255)]] | None = Field(default=None, max_length=64)
+    #: Fixed values for the profile's ``binding_fields``, e.g. relay 1 and relay 2 as two objects.
+    params: dict[str, Scalar] = Field(default_factory=dict, max_length=16)
+
+    @field_validator("value_formula")
+    @classmethod
+    def _formula(cls, formula: str | None) -> str | None:
+        from obs.core.formula import validate_formula
+
+        if formula is not None and (error := validate_formula(formula)):
+            raise ProfileError(f"value_formula: {error}")
+        return formula
 
 
 class HttpApiProfile(BaseModel):
@@ -298,6 +422,7 @@ class HttpApiProfile(BaseModel):
     auth: Auth = Field(default_factory=AuthNone)
     binding_fields: dict[str, BindingField] = Field(default_factory=dict, max_length=16)
     capabilities: dict[str, Capability] = Field(min_length=1, max_length=64)
+    objects: dict[str, ProfileObject] = Field(default_factory=dict, max_length=MAX_OBJECTS)
 
     @field_validator("version")
     @classmethod
@@ -306,7 +431,7 @@ class HttpApiProfile(BaseModel):
             raise ProfileError("version has 1 to 32 letters, digits, '.', '_' or '-'")
         return version
 
-    @field_validator("instance_fields", "binding_fields", "capabilities")
+    @field_validator("instance_fields", "binding_fields", "capabilities", "objects")
     @classmethod
     def _identifiers(cls, entries: dict[str, Any]) -> dict[str, Any]:
         for name in entries:
@@ -318,19 +443,29 @@ class HttpApiProfile(BaseModel):
     def _references(self) -> HttpApiProfile:
         secrets = self.secret_fields()
         for name, capability in self.capabilities.items():
-            refs = [ref for text in capability.request.templates() for ref in placeholders(text)]
-            refs += placeholders(capability.value)
+            fixed = [ref for text in capability.request.fixed_templates() for ref in placeholders(text)]
+            if any(ref.startswith("date.") for ref in fixed):
+                raise ProfileError(f"{name}: ${{date.*}} is only allowed in query values and value paths")
+            value_refs = [ref for text in capability.value_paths() for ref in placeholders(text)]
+            refs = fixed + [ref for text in capability.request.query.values() for ref in placeholders(text)] + value_refs
             if "value" in refs and capability.kind != "command":
                 raise ProfileError(f"{name}: only a command sends ${{value}}")
-            for ref in placeholders(capability.value):
+            for ref in value_refs:
                 if ref.startswith("instance.") and ref.removeprefix("instance.") in secrets:
                     raise ProfileError(f"{name}: a secret has no place in the value path")
             self._check_refs(name, refs)
         auth_templates = [text for text in self._auth_templates().values() if text is not None]
-        self._check_refs("auth", [ref for text in auth_templates for ref in placeholders(text)])
+        auth_refs = [ref for text in auth_templates for ref in placeholders(text)]
+        if any(ref.startswith("date.") for ref in auth_refs):
+            raise ProfileError("auth: ${date.*} cannot sign in")
+        self._check_refs("auth", auth_refs)
         for key, text in self._auth_templates(credentials_only=True).items():
             if text is not None and not any(ref.removeprefix("instance.") in secrets for ref in placeholders(text) if ref.startswith("instance.")):
                 raise ProfileError(f"auth.{key} must reference a secret instance field: a profile holds no credentials")
+        for name, obj in self.objects.items():
+            if obj.capability not in self.capabilities:
+                raise ProfileError(f"objects.{name}: the profile has no capability {obj.capability!r}")
+            check_values(self.binding_fields, obj.params, f"objects.{name}.params")
         if isinstance(self.auth, AuthApiKey) and self.auth.location == "path":
             in_paths = {ref.removeprefix("instance.") for c in self.capabilities.values() for ref in placeholders(c.request.path)}
             if not in_paths & secrets:
