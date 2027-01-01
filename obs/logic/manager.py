@@ -5797,7 +5797,15 @@ class LogicManager:
         execution_ical_sources: dict[str, Any] = {}
         execution_ical_prepared = False
         has_python_scripts = any(node.type == "python_script" for node in flow.nodes)
-        run_executor_in_worker = has_python_scripts or capture_debug_inputs
+        # The last wire into each used input is the one the executor sees.
+        _effective_edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in math_rules.edges_in_use(flow)}.values())
+        alarm_ids = {node.id for node in flow.nodes if node.type == "alarm_ack"}
+        rule_ids = {node.id for node in flow.nodes if node.type == "math_rules"}
+        # Exact selector replay can run through many pulse combinations. Use
+        # the same state isolation and cancellation handling as script graphs.
+        run_executor_in_worker = (
+            has_python_scripts or capture_debug_inputs or bool(alarm_ids and alarm_ids & _downstream_closure(rule_ids, _effective_edges))
+        )
         missing_cf_override_values: dict[str, dict[str, Any]] = {}
 
         def _debug_run_overrides(candidate: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -5840,7 +5848,7 @@ class LogicManager:
                         try:
                             await worker
                         except Exception:
-                            logger.exception("Graph %s: cancelled Python-script worker failed while draining", graph_id)
+                            logger.exception("Graph %s: cancelled executor worker failed while draining", graph_id)
                         raise
 
                 if executor_lock_held:
@@ -6411,10 +6419,6 @@ class LogicManager:
         # to roll a change_filter back to its state from before this pass —
         # both the async-replay machinery further down and the change_filter
         # correction immediately below can require it.
-        _effective_edge_by_target: dict[tuple[str, str], Any] = {}
-        for _e in math_rules.edges_in_use(flow):
-            _effective_edge_by_target[(_e.target, _e.targetHandle or "in")] = _e
-        _effective_edges = list(_effective_edge_by_target.values())
         _change_filter_ids = {n.id for n in flow.nodes if n.type == "change_filter"}
         _rollback_source_ids = unseeded_read_ids | (random_value_ids if needs_random_value_snapshot else set())
         _potential_no_result_mapping_ids = {

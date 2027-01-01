@@ -655,20 +655,24 @@ class GraphExecutor:
             except ExecutionError:
                 return None
 
-        def boolean_selector_masks(
+        def monotone_selector_masks(
             test: ast.expr, selected: bool, required: frozenset[_AlarmPulse], fixed: frozenset[_AlarmPulse]
         ) -> set[frozenset[_AlarmPulse]] | None:
-            # For Boolean selectors whose inputs each depend on at most one
-            # shared pulse, combine the sufficient groups directly. This
-            # avoids replaying all subsets just to satisfy a wide AND.
+            # Combine sufficient groups directly when each input depends on
+            # at most one shared pulse. For nonnegative operands, min has the
+            # truth value of AND and addition has the truth value of OR.
             parts = list(ast.walk(test))
-            if any(not isinstance(part, (ast.Name, ast.Load, ast.BoolOp, ast.And, ast.Or)) for part in parts):
+            if any(not isinstance(part, (ast.Name, ast.Load, ast.BoolOp, ast.And, ast.Or, ast.Call, ast.BinOp, ast.Add)) for part in parts):
                 return None
-            ports = {part.id for part in parts if isinstance(part, ast.Name)}
+            ports = {part.id for part in parts if isinstance(part, ast.Name)} - {"min"}
             if not ports <= now.keys():
                 return None
             baseline = numbers(selector_inputs(required))
             pinned = numbers(selector_inputs(fixed))
+            if any(isinstance(part, (ast.BinOp, ast.Call)) for part in parts) and any(
+                value is None or not value >= 0 for values in (baseline, pinned) for value in (values[port] for port in ports)
+            ):
+                return None
             shared = fixed - required
             leaves: dict[str, set[frozenset[_AlarmPulse]]] = {}
             for port in ports:
@@ -684,12 +688,26 @@ class GraphExecutor:
                 else:
                     leaves[port] = set()
 
-            def combine(part: ast.expr) -> set[frozenset[_AlarmPulse]]:
-                if isinstance(part, ast.Name):
-                    return leaves[part.id]
-                assert isinstance(part, ast.BoolOp)
-                groups = [combine(child) for child in part.values]
-                if isinstance(part.op, ast.And) is selected:
+            def combine(part: ast.expr) -> set[frozenset[_AlarmPulse]] | None:
+                match part:
+                    case ast.Name(id=name):
+                        return leaves.get(name)
+                    case ast.BoolOp(op=op, values=children):
+                        conjunction = isinstance(op, ast.And)
+                    case ast.Call(func=ast.Name(id="min"), args=[_, _, *_] as children, keywords=[]):
+                        conjunction = True
+                    case ast.BinOp(left=left, op=ast.Add(), right=right):
+                        conjunction = False
+                        children = [left, right]
+                    case _:
+                        return None
+                groups = []
+                for child in children:
+                    group = combine(child)
+                    if group is None:
+                        return None
+                    groups.append(group)
+                if conjunction is selected:
                     return {frozenset().union(*choices) for choices in product(*groups)}
                 return set().union(*groups)
 
@@ -703,7 +721,7 @@ class GraphExecutor:
             # have several minimal sets, each exposing different branch pulses.
             # Previous rules can fail on a Boolean mask that selects the
             # branch. An additional pulse can make those rules evaluable.
-            masks = None if index else boolean_selector_masks(test, selected, required, fixed)
+            masks = None if index else monotone_selector_masks(test, selected, required, fixed)
             if masks is None:
                 trials = (frozenset(group) for size in range(len(shared) + 1) for group in combinations(shared, size))
             else:

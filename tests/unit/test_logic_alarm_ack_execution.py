@@ -14,6 +14,7 @@ import copy
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1041,6 +1042,7 @@ async def test_cancelled_arithmetic_impulse_does_not_reopen_an_acknowledged_alar
         (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["alarm"], False),
         (["(round(in1) or in3) if in2 else round(in1)"], "alarm", ["select", "alarm"], True),
         (["(round(in1) or in3) if in2 and pi else round(in1)"], "alarm", ["select", "alarm"], True),
+        (["(round(in1) or in3) if in2 and (in2 or min(in2)) else round(in1)"], "alarm", ["select", "alarm"], True),
         (["(round(in1 + in2) or in3) if in2 else round(in1 + 1)"], "alarm", ["select"], False),
         (["(round(in1 + in2) or in3) if in2 else round(in1 + 1)"], "alarm", ["select", "alarm"], True),
         (["round(in1 + in3) if in2 else round(in1 + 1)"], "select", ["select"], False),
@@ -1249,6 +1251,72 @@ async def test_redundant_selector_replays_combined_and_falling_inputs(relay, bot
     firing = ("select", "alarm") if both_fire else ("select",)
     out = await sheet.run({trigger: {"trigger": True} for trigger in firing})
     assert out["m"]["result"] == before["m"]["result"] == 1
+    assert out["aa"]["unacked"] is both_fire
+    assert len(sheet.sent) == (2 if both_fire else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector_prefix", ["a", "z"], ids=["selectors-first", "selectors-last"])
+@pytest.mark.parametrize(
+    ("selector_kind", "both_fire"),
+    [("single", False), ("redundant", False), ("redundant", True), ("generic", True), ("negative", True)],
+)
+async def test_alarm_search_with_nineteen_sources_keeps_the_event_loop_responsive(selector_prefix, selector_kind, both_fire):
+    split = 2 if selector_kind in {"generic", "negative"} else 12
+    level = -1 if selector_kind == "negative" else 1
+    inputs = [f"in{i}" for i in range(2, 21)]
+    trigger_ids = [*(f"{selector_prefix}-{i}" for i in range(split)), *(f"m-{i}" for i in range(19 - split))]
+    neutral = " + ".join(inputs)
+    if selector_kind == "single":
+        condition = f"min({', '.join(inputs)})"
+        active = f"round(in1 + 0 * ({neutral}))"
+        firing = trigger_ids
+    else:
+        left, right = ", ".join(inputs[:split]), ", ".join(inputs[split:])
+        condition = f"(min({left}) + min({right}))"
+        if selector_kind == "generic":
+            condition += " > 0"
+        elif selector_kind == "negative":
+            # min(-1, 0) stays truthy. Treating it as an AND would miss the
+            # independent impulse when either selector group opens the branch.
+            condition += " and min(in1, in2)"
+        first_alarm, second_alarm = inputs[split : split + 2]
+        active = f"(round(in1 + 0 * ({neutral})) or round(({first_alarm} + {second_alarm}) / 2 + 0.1))"
+        firing = trigger_ids if both_fire else trigger_ids[:split]
+    expr = f"{active} if {condition} else round(in1)"
+    sheet = _sheet_without(
+        [
+            *(node(trigger, "timer_cron") for trigger in trigger_ids),
+            node("m", "math_rules", {"input_count": 20, "rules": [{"expression": expr}]}),
+        ],
+        [
+            edge("ra", "m", "value", "in1"),
+            *(edge(trigger, "m", "trigger", port) for trigger, port in zip(trigger_ids, inputs, strict=True)),
+            edge("m", "aa", "result", "alarm"),
+        ],
+        {("ra", "aa")},
+    )
+    assert (await sheet.event(ALARM_DP, level))["aa"]["unacked"] is True
+    assert (await sheet.event(ACK_DP, True))["aa"]["unacked"] is False
+
+    loop = asyncio.get_running_loop()
+    responsive = []
+    replay = GraphExecutor._rules_pass_on
+
+    def check_loop(executor, *args, **kwargs):
+        if not responsive:
+            # Require an unrelated callback to run while the search is still
+            # in flight. This also covers formulas that need general replay.
+            callback_ran = Event()
+            loop.call_soon_threadsafe(callback_ran.set)
+            responsive.append(callback_ran.wait(timeout=1))
+        return replay(executor, *args, **kwargs)
+
+    with patch.object(GraphExecutor, "_rules_pass_on", check_loop):
+        out = await asyncio.wait_for(sheet.run({trigger: {"trigger": True} for trigger in firing}), timeout=5)
+
+    assert responsive == [True]
+    assert out["m"]["result"] == level
     assert out["aa"]["unacked"] is both_fire
     assert len(sheet.sent) == (2 if both_fire else 1)
 
