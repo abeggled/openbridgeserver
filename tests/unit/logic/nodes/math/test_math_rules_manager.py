@@ -683,7 +683,35 @@ def test_a_failed_calculation_does_not_end_an_alarm(compared, divisor, active):
         ([node("x", "gate")], [("m", "result", "x", "in"), ("off", "value", "x", "enable")], ("x", "out"), False),
         ([node("x", "gate")], [("on", "value", "x", "in"), ("m", "result", "x", "enable")], ("x", "out"), True),
         ([node("x", "merge")], [("m", "result", "x", "in1"), ("on", "value", "x", "in2")], ("x", "out"), False),
-        ([node("x", "merge")], [("m", "result", "x", "in1")], ("x", "out"), True),
+        # The Merge switches to the NOT, or stays with the other input.
+        (
+            [node("n", "not"), node("x", "merge")],
+            [("m", "result", "n", "in1"), ("n", "out", "x", "in2"), ("on", "value", "x", "in1")],
+            ("x", "out"),
+            True,
+        ),
+        (
+            [node("n", "not"), node("x", "merge")],
+            [("m", "result", "n", "in1"), ("n", "out", "x", "in1"), ("on", "value", "x", "in2")],
+            ("x", "out"),
+            False,
+        ),
+        ([node("x", "hysteresis", {"threshold_on": 5, "threshold_off": 3})], [("m", "result", "x", "value")], ("x", "out"), True),
+        ([node("x", "math_formula", {"formula": "a + 1"})], [("m", "result", "x", "in1")], ("x", "result"), True),
+        # Blocks whose output comes from a state of their own.
+        ([node("x", "countdown", {"seconds": 60})], [("m", "result", "x", "start")], ("x", "finished"), False),
+        ([node("x", "alarm_ack")], [("m", "result", "x", "alarm")], ("x", "notify"), False),
+        # An idle surplus trigger is off.
+        (
+            [
+                node("n", "not"),
+                node("h", "hems_surplus", {"consumers": [{"id": "t", "mode": "trigger"}]}),
+                node("x", "math_rules", {"input_count": 3, "rules": [{"expression": "in1 or in2 or in3"}]}),
+            ],
+            [("m", "result", "n", "in1"), ("n", "out", "x", "in1"), ("h", "c_t", "x", "in2"), ("on", "value", "x", "in3")],
+            ("x", "result"),
+            False,
+        ),
         (
             [node("x", "or", {"input_count": 8})],
             [*(("m", "result", "x", f"in{i}") for i in range(1, 8)), ("off", "value", "x", "in8")],
@@ -764,3 +792,24 @@ def test_a_true_beside_a_failed_calculation_still_raises_an_alarm():
     nodes = [read("a"), read("b"), rules("in1 / 0"), node("or", "or"), node("aa", "alarm_ack", {"clear_mode": "auto"})]
     edges = [edge("a", "m", "value", "in1"), edge("m", "or", "result", "in1"), edge("b", "or", "value", "in2"), edge("or", "aa", "out", "alarm")]
     assert make_executor(nodes, edges).execute({"a": {"value": 1}, "b": {"value": True}})["aa"]["active"] is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "active"),
+    [({}, False), ({"aa": {"alarm": True}}, True), ({"x": {"in1": False}}, True), ({"x": {"in1": True}}, False)],
+)
+def test_a_value_set_by_hand_counts_beside_a_missing_result(overrides, active):
+    executor = make_executor(*rules_through("not", "alarm"))
+    assert executor.execute(values(a=1, b=0) | overrides)["aa"]["active"] is active
+
+
+@pytest.mark.asyncio
+async def test_a_debug_value_raises_the_alarm_in_a_sheet_run():
+    manager = _make_manager()
+    nodes, edges = rules_through("not", "alarm")
+    flow = _flow(nodes, edges)
+    manager._graphs["g"] = ("test", True, flow)
+    manager._node_state["g"] = {}
+    with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
+        out = await manager._execute_graph("g", "test", flow, {"a": {"value": 1, "changed": True}}, debug_overrides={"aa": {"alarm": True}})
+    assert out["aa"]["active"] is True

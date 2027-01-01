@@ -68,7 +68,8 @@ Ergebnis. Ein **Objekt schreiben** dahinter schreibt dann diesen Wert. Begrenzen
 lässt sich stattdessen in einer letzten Regel, z. B. `max(0, min(100, x))`. Sonst hält ein
 **Änderungsfilter** direkt vor **Objekt schreiben** den Wert zurück. Am Baustein
 **Alarm mit Quittierung** löst ein fehlendes Ergebnis weder einen Alarm aus, noch beendet oder
-quittiert es einen.
+quittiert es einen. Das gilt nicht über Bausteine, die einen Wert speichern oder verzögern, z. B.
+**Speicher** oder **Verzögerung**.
 
 Im Debug-Modus nennt die Fehlermeldung die Nummer der Regel. Eingänge, die keine Regel verwendet,
 dürfen leer bleiben.

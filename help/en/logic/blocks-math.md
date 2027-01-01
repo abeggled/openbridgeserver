@@ -63,7 +63,8 @@ on with 0 or false when they have no input value, as behind any other block with
 **Write Object** behind them then writes that value. Limit or convert in a last rule instead, e.g.
 `max(0, min(100, x))`. Otherwise a **Change Filter** directly before the **Write Object** holds the
 value back. At the block **Alarm with acknowledgement** a missing result neither raises an alarm
-nor ends or acknowledges one.
+nor ends or acknowledges one. This does not hold across blocks that store or delay a value, e.g.
+**Memory** or **Delay**.
 
 In debug mode the error message names the number of the rule. Inputs that no rule uses can stay
 empty.

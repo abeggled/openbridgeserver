@@ -134,6 +134,9 @@ _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
 # tells whether it matters, for up to this many of them.
 _LOGICAL_TYPES = frozenset({"and", "or", "not", "xor", "binary_stats"})
 _MAX_UNKNOWN_INPUTS = 6
+# Blocks that hand on what comes in within the same run, and with it a missing
+# result. The output of any other block, e.g. the end of a countdown, counts.
+_UNKNOWN_PASSING_TYPES = _ALARM_PURE_TYPES | _LOGICAL_TYPES | {"gate", "hysteresis", "math_formula", "merge"}
 
 
 class NotWholeFloat(float):
@@ -375,6 +378,7 @@ class GraphExecutor:
         self.event_input_handles: dict[str, set[str]] | None = None
         # The outputs of the run in progress, for blocks that look upstream (alarm_ack).
         self._run_outputs: dict[str, dict[str, Any]] = {}
+        self._run_overrides: dict[str, dict[str, Any]] = {}
         # The hysteresis_state entry of each _ALARM_REPLAY_TYPES block before it ran in this run.
         self._state_before_run: dict[str, dict[str, Any]] = {}
         # Set by LogicManager per graph run: what each countdown block shows
@@ -468,7 +472,8 @@ class GraphExecutor:
         Blocks in between compute on with 0 or false, which is neither an
         all-clear, an alarm nor an acknowledgement. The input stays known where
         the missing result decides nothing: an OR beside a true, an AND beside a
-        false, a closed Gate.
+        false, a closed Gate. So does a port with a value set by hand, and the
+        output of a block that keeps a state of its own, e.g. a Memory.
         """
         nodes = {node.id: node for node in self.flow.nodes}
         if not any(node.type == "math_rules" and "result" not in outputs.get(node.id, {}) for node in self.flow.nodes):
@@ -480,22 +485,25 @@ class GraphExecutor:
             key = (source, handle)
             if key not in found:
                 found[key] = False  # a loop back to here adds nothing
-                found[key] = source in nodes and nodes[source].type not in TICK_BOUNDARY_NODE_TYPES and depends(nodes[source], handle)
+                found[key] = source in nodes and nodes[source].type in _UNKNOWN_PASSING_TYPES and depends(nodes[source], handle)
             return found[key]
 
         def depends(node: LogicNode, handle: str) -> bool:
             sent = outputs.get(node.id, {})
             if node.type == "math_rules" and "result" not in sent:
                 return True
-            wired = edge_map.get(node.id, {})
-            values = {port: self._get_output_value(outputs.get(origin[0], {}), origin[1]) for port, origin in wired.items()}
+            by_hand = self._run_overrides.get(node.id, {})
+            wired = {port: origin for port, origin in edge_map.get(node.id, {}).items() if port not in by_hand}
+            values = {port: self._get_output_value(outputs.get(origin[0], {}), origin[1]) for port, origin in wired.items()} | by_hand
+            if node.type == "math_rules":
+                values |= {port: False for port, origin in wired.items() if self._is_idle_hems_trigger(*origin, outputs.get(origin[0], {}))}
             missing = [port for port, origin in wired.items() if unknown(*origin)]
             if not missing:
                 return False
             if node.type == "gate":
                 return "enable" in missing or self._to_bool(values.get("enable")) != bool(node.data.get("negate_enable"))
             if node.type == "merge":
-                return not any(values[port] is not None and values[port] == sent.get(handle) for port in wired if port not in missing)
+                return (self.hysteresis_state.get(node.id) or {}).get("active") in missing
             logical = node.type in _LOGICAL_TYPES or (node.type == "math_rules" and all(isinstance(values[port], bool) for port in missing))
             if not logical or len(missing) > _MAX_UNKNOWN_INPUTS:
                 return True
@@ -508,7 +516,7 @@ class GraphExecutor:
                 return True
 
         origin = edge_map.get(node_id, {}).get(port)
-        return origin is not None and unknown(*origin)
+        return origin is not None and port not in self._run_overrides.get(node_id, {}) and unknown(*origin)
 
     def _alarm_pulse_input(self, node_id: str, outputs: dict[str, dict[str, Any]] | None = None, input_handle: str = "alarm") -> tuple[bool, bool]:
         """How impulses feed an alarm_ack's ``alarm`` (or *input_handle*) input (#1588): ``(only, fired)``.
@@ -749,6 +757,7 @@ class GraphExecutor:
         # Evaluate
         outputs: dict[str, dict[str, Any]] = {}
         self._run_outputs = outputs
+        self._run_overrides = input_overrides
 
         for node in topo.order:
             if node.id in known_outputs:
