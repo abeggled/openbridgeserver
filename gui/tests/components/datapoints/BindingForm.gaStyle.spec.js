@@ -125,11 +125,19 @@ it('BindingForm marks the group address field while its address is rejected', as
   wrapper.unmount()
 })
 
-it('BindingForm leaves the field unmarked for a rejected feedback address or another error', async () => {
-  let wrapper = await saveRejected('TwoLevel', { code: 'knxGroupAddressInvalid', field: 'state_group_address', value: '40/1', message: 'x' })
+it('BindingForm marks only the feedback address field for a rejected feedback address', async () => {
+  const wrapper = await saveRejected('TwoLevel', { code: 'knxGroupAddressInvalid', field: 'state_group_address', value: '40/1', message: 'x' })
   expect(gaInput(wrapper).attributes('aria-invalid')).toBe('false')
+  expect(wrapper.find('#state_group_address').attributes('aria-invalid')).toBe('true')
+
+  await wrapper.find('#state_group_address').setValue('1/235')
+  expect(wrapper.find('#state_group_address').attributes('aria-invalid')).toBe('false')
   wrapper.unmount()
-  wrapper = await saveRejected('TwoLevel', 'Ungültige Formel: x')
+})
+
+it('BindingForm leaves both address fields unmarked for another error', async () => {
+  const wrapper = await saveRejected('TwoLevel', 'Ungültige Formel: x')
   expect(gaInput(wrapper).attributes('aria-invalid')).toBe('false')
+  expect(wrapper.find('#state_group_address').attributes('aria-invalid')).toBe('false')
   wrapper.unmount()
 })

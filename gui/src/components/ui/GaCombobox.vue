@@ -1,6 +1,7 @@
 <template>
   <div class="relative" ref="container">
     <input
+      :id="inputId"
       v-model="query"
       @focus="onFocus"
       @keydown.down.prevent="moveDown"
@@ -12,7 +13,7 @@
       :aria-invalid="invalid"
       autocomplete="off"
     />
-    <GaStyleNotice class="mt-1" />
+    <GaStyleNotice v-if="styleNotice" class="mt-1" />
     <!-- Clear button -->
     <button v-if="query" type="button" @click="clear"
       class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">
@@ -73,6 +74,9 @@ const props = defineProps({
   modelValue: { type: String, default: '' },
   placeholder: { type: String, default: null },
   invalid: { type: Boolean, default: false },
+  inputId: { type: String, default: undefined },
+  // A form with several of these fields shows the project style notice only once.
+  styleNotice: { type: Boolean, default: true },
 })
 const emit = defineEmits(['update:modelValue', 'select'])
 

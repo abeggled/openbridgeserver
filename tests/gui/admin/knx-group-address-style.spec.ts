@@ -51,7 +51,8 @@ test('zweistufiges KNX-Projekt: Adressen erscheinen und werden angenommen in der
     await page.goto(`/datapoints/${dp.id}`)
     await page.click('[data-testid="btn-add-binding"]')
     await page.selectOption('[data-testid="select-adapter-instance"]', knx.id)
-    const gaInput = page.getByPlaceholder('z.B. 1/515 oder Name suchen …')
+    const gaInput = page.locator('#group_address')
+    await expect(gaInput).toHaveAttribute('placeholder', 'z.B. 1/515 oder Name suchen …')
     await gaInput.fill('Licht EG Schalten')
     const suggestion = page.locator('li', { hasText: 'Licht EG Schalten' }).first()
     await expect(suggestion).toContainText('1/257')
@@ -73,7 +74,7 @@ test('zweistufiges KNX-Projekt: Adressen erscheinen und werden angenommen in der
 
     // Editing shows the stored address in the project notation again
     await page.locator('div.bg-surface-700', { has: page.locator('[data-testid="datapoint-knx-context"]') }).getByTitle('Bearbeiten').click()
-    await expect(page.getByPlaceholder('z.B. 1/515 oder Name suchen …')).toHaveValue('1/258')
+    await expect(gaInput).toHaveValue('1/258')
 
     // KNX device view: the device's linked addresses
     await page.goto('/knx-devices')

@@ -135,4 +135,6 @@ it('GaCombobox notes when the project style is unavailable', async () => {
   await flushPromises()
   expect(wrapper.find('input').element.value).toBe('1/0/234')
   expect(wrapper.find('[data-testid="ga-style-notice"]').exists()).toBe(true)
+  await wrapper.setProps({ styleNotice: false }) // a second field in the same form
+  expect(wrapper.find('[data-testid="ga-style-notice"]').exists()).toBe(false)
 })

@@ -392,6 +392,8 @@
       "systemDestOnlyHint": "System-DataPoints sind schreibgeschützt: Ihr Wert kann nur gesendet werden.",
       "groupAddressLabel": "Gruppenadresse *",
       "groupAddressPlaceholder": "z.B. {example} oder Name suchen …",
+      "stateGroupAddressLabel": "Rückmelde-Gruppenadresse",
+      "stateGroupAddressHint": "Optional. Adresse, auf der das Gerät seinen Zustand meldet. Bei „Lesen“ und „Lesen/Schreiben“ übernimmt das Objekt auch Werte von dieser Adresse. Geschrieben wird immer auf die Gruppenadresse.",
       "selectDpt": "DPT wählen …",
       "dptMainType": "DPT {main} (ohne Subtyp)",
       "noValueMapping": "— keine Wertzuordnung —",

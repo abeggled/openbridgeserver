@@ -62,7 +62,8 @@
           :form="form"
           :grouped-dpts="groupedDpts"
           :dp-persist-value="props.dpPersistValue"
-          :ga-invalid="gaRejected"
+          :ga-invalid="isGaRejected('group_address')"
+          :state-ga-invalid="isGaRejected('state_group_address')"
           @ga-select="onGaSelect"
           @dpt-change="dptAnchor = cfg.dpt_id"
         />
@@ -376,11 +377,11 @@ const knxProject = useKnxProjectStore()
 // A rejected group address comes as { code, field, value } (#1296): explain it with an
 // example in the project's style. Other errors keep their text; anything else is generic.
 const GA_ERROR_CODES = ['knxGroupAddressMissing', 'knxGroupAddressInvalid']
-// The command address the backend rejected; the field stays marked until it is changed.
+// The address field the backend rejected and its text; the field stays marked until it is changed.
 const rejectedGa = ref(null)
-const gaRejected = computed(() => rejectedGa.value !== null && rejectedGa.value === cfg.group_address)
+const isGaRejected = (field) => rejectedGa.value?.field === field && rejectedGa.value.text === cfg[field]
 function saveErrorText(detail) {
-  rejectedGa.value = GA_ERROR_CODES.includes(detail?.code) && detail.field === 'group_address' ? cfg.group_address : null
+  rejectedGa.value = GA_ERROR_CODES.includes(detail?.code) ? { field: detail.field, text: cfg[detail.field] } : null
   if (GA_ERROR_CODES.includes(detail?.code)) {
     const field = t(detail.field === 'state_group_address' ? 'adapters.bindingForm.errors.knxFieldStateGroupAddress' : 'adapters.bindingForm.errors.knxFieldGroupAddress')
     const example = formatGa('1/2/3', knxProject.groupAddressStyle)
@@ -719,7 +720,8 @@ watch(() => props.initial, val => {
   form.enabled             = val.enabled
   Object.assign(cfg, val.config ?? {})
   dptAnchor.value = val.config?.dpt_id || null
-  if (cfg.state_group_address == null) cfg.state_group_address = ''
+  // Object.assign keeps a previous binding's feedback address when this config has none
+  cfg.state_group_address = val.config?.state_group_address ?? ''
   if (cfg.publish_topic       == null) cfg.publish_topic = ''
   if (cfg.respond_to_read     == null) cfg.respond_to_read = false
   // Object.assign keeps a previous binding's interval when this config has none
