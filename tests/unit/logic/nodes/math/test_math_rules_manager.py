@@ -101,6 +101,79 @@ async def test_a_firing_pulse_does_not_release_a_write_depending_on_an_idle_puls
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("firing", "formula", "write_override", "expected"),
+    [
+        (("a",), "50 + in1 + in2", {}, []),
+        (("a", "b"), "50 + in1 + in2", {}, []),
+        (("a", "b", "c"), "50 + in1 + in2", {}, [52]),
+        (("a",), "50 + in1 + 0 * in2", {}, [51]),
+        (("a",), "50 + in1 + in2", {"w": {"value": 77}}, [77]),
+    ],
+)
+async def test_joint_idle_pulses_through_an_and_hold_the_dependent_write(firing, formula, write_override, expected):
+    target = uuid.uuid4()
+    manager = _make_manager()
+    sources = ("a", "b", "c")
+    detectors = ("p", "q", "r")
+    flow = _flow(
+        [
+            *(read(source) for source in sources),
+            *(node(detector, "edge_detect") for detector in detectors),
+            node("and", "and", {"input_count": 3}),
+            rules(formula),
+            node("w", "datapoint_write", {"datapoint_id": str(target)}),
+        ],
+        [
+            *(edge(source, detector, "value") for source, detector in zip(sources, detectors, strict=True)),
+            *(edge(detector, "and", "rising", f"in{i}") for i, detector in enumerate(detectors, start=1)),
+            edge("p", "m", "rising", "in1"),
+            edge("and", "m", "out", "in2"),
+            edge("m", "w", "result", "value"),
+        ],
+    )
+    manager._graphs["g"] = ("test", True, flow)
+    with patch("obs.api.v1.websocket.get_ws_manager", side_effect=RuntimeError("no ws")):
+        await manager._execute_graph("g", "test", flow, {source: {"value": False, "changed": True} for source in sources})
+        result = await manager._execute_graph(
+            "g", "test", flow, {source: {"value": True, "changed": True} for source in firing}, debug_overrides=write_override
+        )
+
+    assert result["and"]["out"] is (firing == sources)
+    assert result["m"]["result"] == (52 if firing == sources else 51)
+    published = [
+        event.value
+        for call in manager._event_bus.publish.await_args_list
+        if isinstance(event := call.args[0], DataValueEvent) and event.datapoint_id == target
+    ]
+    assert published == expected
+
+
+@pytest.mark.asyncio
+async def test_an_idle_pulse_through_a_stateful_gate_still_holds_the_write():
+    written = await run_events(
+        [
+            read("a"),
+            read("b"),
+            node("p", "edge_detect"),
+            node("q", "edge_detect"),
+            node("gate", "gate", {"negate_enable": True}),
+            rules("50 + in1 + in2"),
+        ],
+        [
+            edge("a", "p", "value"),
+            edge("b", "q", "value"),
+            edge("p", "m", "rising", "in1"),
+            edge("q", "gate", "rising"),
+            edge("gate", "m", "out", "in2"),
+            edge("m", "w", "result", "value"),
+        ],
+        [("a", False), ("b", False), ("a", True)],
+    )
+    assert written == [None, None, None]
+
+
+@pytest.mark.asyncio
 async def test_a_rising_edge_also_determines_the_falling_output_of_the_same_block():
     written = await run_events(
         [read("a"), node("p", "edge_detect"), rules("50 + in1 + in2")],

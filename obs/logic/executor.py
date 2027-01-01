@@ -600,9 +600,10 @@ class GraphExecutor:
             current, at_rest = values(part)
             if not current or not at_rest:
                 return bool(current)
-            # An arithmetic operation can cancel the impulse even while its
-            # operands carry it. Boolean paths can still pass it beside a level.
-            if isinstance(part, ast.BinOp) and current == at_rest:
+            # Arithmetic and numeric calls (e.g. round) can cancel an impulse.
+            # Keep min/max as fan-in selectors, like Boolean gates beside a level.
+            is_selector = isinstance(part, ast.Call) and isinstance(part.func, ast.Name) and part.func.id in {"min", "max"}
+            if current == at_rest and isinstance(part, (ast.BinOp, ast.Call)) and not is_selector:
                 return False
             if isinstance(part, ast.Name):
                 return part.id in carried

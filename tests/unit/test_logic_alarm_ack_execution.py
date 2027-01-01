@@ -995,6 +995,10 @@ def _cron_flow(**alarm_data) -> FlowData:
     [
         (["in1 + in2 - in2"], 1, False),
         (["in1 + in2", "x - in2"], 1, False),
+        (["round(in1 + in2 / 10)"], 1, False),
+        (["in1 + in2 / 10", "round(x)"], 1, False),
+        (["round(in1 + in2 / 2)"], 2, True),
+        (["math.floor(in1 + in2 / 10)"], 1, False),
         (["in1 + in2"], 2, True),
         (["in1 or in2"], 1, True),
     ],

@@ -7212,6 +7212,7 @@ class LogicManager:
             trigger_handle_origins: dict[str, dict[str, set[str]]] = {}
             downstream_filter_origins: dict[str, set[str]] = {}
             stateful_relay_origins: dict[str, dict[str, set[str]]] = {}
+            math_probe_incoming: dict[str, list[Any]] = {}
             fresh_origins = {node_id: {origin} for node_id, origin in fresh_seed_origins.items()}
             if event_fresh is not None:
                 changed = True
@@ -7322,15 +7323,16 @@ class LogicManager:
                 except that mutually exclusive handles of a firing source all
                 keep their actual values.
                 """
-                incoming: dict[str, list[Any]] = {}
-                for edge in _effective_edges:
-                    if (edge.targetHandle or "in") not in debug_overrides.get(edge.target, {}):
-                        incoming.setdefault(edge.target, []).append(edge)
+                if not math_probe_incoming:
+                    for edge in _effective_edges:
+                        if (edge.targetHandle or "in") not in debug_overrides.get(edge.target, {}):
+                            math_probe_incoming.setdefault(edge.target, []).append(edge)
                 origins: dict[str, set[str]] = {}
+                opaque_origins: set[tuple[str, str]] = set()
                 between: set[str] = set()
                 pending = [target_node.id]
                 while pending:
-                    for edge in incoming.get(pending.pop(), []):
+                    for edge in math_probe_incoming.get(pending.pop(), []):
                         source_type = _node_type_by_id.get(edge.source)
                         if source_type in _PULSE_ORIGIN_NODE_TYPES:
                             if _pulse_input_edge(edge):
@@ -7340,8 +7342,20 @@ class LogicManager:
                                 between.add(edge.source)
                                 pending.append(edge.source)
                         elif edge.source in relay_origins:
-                            return False  # what a block with state makes of a pulse is unknown
+                            if not idle_only:
+                                return False  # what a block with state makes of a pulse is unknown
+                            opaque_origins.update(_handle_origins.get(edge.source, ()))
                 if idle_only:
+                    # The ordinary relay pass prunes inputs that have no
+                    # effect individually. At an AND with two idle inputs,
+                    # either one alone has no effect, but both together do.
+                    # Use the structurally traced origins for this decision.
+                    pulse_handles = opaque_origins | {(source_id, handle) for source_id, handles in origins.items() for handle in handles}
+                    idle_handles = {origin for origin in pulse_handles if not _origin_pulsed(origin)}
+                    if not idle_handles or idle_handles == pulse_handles:
+                        return True
+                    if idle_handles & opaque_origins:
+                        return False  # an idle pulse through a stateful relay cannot be replayed
                     for source_id, handles in origins.items():
                         if _node_type_by_id[source_id] == "hems_surplus":
                             # Separate consumers of one surplus control can fire independently.
@@ -7364,7 +7378,7 @@ class LogicManager:
                 while pending:
                     source_id = pending.pop()
                     for node_id in between - reached:
-                        if any(edge.source == source_id for edge in incoming.get(node_id, [])):
+                        if any(edge.source == source_id for edge in math_probe_incoming.get(node_id, [])):
                             reached.add(node_id)
                             pending.append(node_id)
                 probe = GraphExecutor(flow, {}, ical_app_config, run_time=execute_now, datapoint_lookup=self._datapoint_value_lookup)
@@ -7373,7 +7387,7 @@ class LogicManager:
                     if node_id not in known:
                         known[node_id] = outputs.get(node_id, {})  # ends a loop
                         inputs: dict[str, Any] = {}
-                        for edge in incoming.get(node_id, []):
+                        for edge in math_probe_incoming.get(node_id, []):
                             source_out = (
                                 played(edge.source, known) if edge.source in reached or edge.source in known else outputs.get(edge.source, {})
                             )
@@ -7647,10 +7661,10 @@ class LogicManager:
 
             def _write_depends_on_idle_pulse(write_id: str) -> bool:
                 # Called before publishing, after async replays can change
-                # which of the recorded origins fired or what the rules see.
-                origins = stateful_relay_origins.get(write_id, {}).get("value", set())
-                idle = {origin for origin in origins if not _origin_pulsed(origin)}
-                return bool(idle) and idle != origins and not _math_rules_ignore_pulses(math_rules_write_sources[write_id], idle_only=True)
+                # which origins fired or what the rules see.
+                return "value" not in debug_overrides.get(write_id, {}) and not _math_rules_ignore_pulses(
+                    math_rules_write_sources[write_id], idle_only=True
+                )
 
             return (
                 message_origins,
