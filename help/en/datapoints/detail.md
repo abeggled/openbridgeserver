@@ -38,6 +38,12 @@ device(s) known to send or receive on them, and their communication objects, whe
 context is available. "Add binding" opens the binding form for a new adapter connection;
 each existing binding can be edited or deleted from here.
 
+Besides the group address, a KNX binding takes an optional **feedback group address**, for
+example for a switch actuator that receives commands on `1/2/3` and reports its state on
+`1/2/4`. With "Read" and "Read/Write", the data point takes values from both addresses, and
+read requests from OBS go to the feedback address. Writing always uses the group address. To
+remove the feedback address, clear the field and save.
+
 Admins additionally see the **health** of every group address of a KNX binding (#1474) and
 can have it monitored:
 

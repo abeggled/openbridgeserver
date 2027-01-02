@@ -42,6 +42,12 @@ dieser Kontext verfügbar ist. „Verknüpfung hinzufügen" öffnet das Formular
 Adapter-Verbindung; jede bestehende Verknüpfung lässt sich von hier aus bearbeiten oder
 löschen.
 
+Eine KNX-Verknüpfung nimmt neben der Gruppenadresse optional eine
+**Rückmelde-Gruppenadresse** auf, zum Beispiel für einen Schaltaktor, der Befehle auf `1/2/3`
+empfängt und seinen Zustand auf `1/2/4` meldet. Bei „Lesen" und „Lesen/Schreiben" übernimmt
+das Objekt Werte von beiden Adressen, und Leseanfragen von OBS gehen an die Rückmelde-GA.
+Geschrieben wird immer auf die Gruppenadresse. Zum Entfernen das Feld leeren und speichern.
+
 Admins sehen bei jeder Gruppenadresse einer KNX-Verknüpfung zusätzlich ihre **Gesundheit**
 (#1474) und können sie überwachen lassen:
 

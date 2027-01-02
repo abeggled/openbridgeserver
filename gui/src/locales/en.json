@@ -392,6 +392,8 @@
       "systemDestOnlyHint": "System DataPoints are read-only: their value can only be sent.",
       "groupAddressLabel": "Group address *",
       "groupAddressPlaceholder": "e.g. {example} or search name …",
+      "stateGroupAddressLabel": "Feedback group address",
+      "stateGroupAddressHint": "Optional. Address on which the device reports its state. With “Read” and “Read/Write”, the object also takes values from this address. Writing always uses the group address.",
       "selectDpt": "Select DPT …",
       "dptMainType": "DPT {main} (no subtype)",
       "noValueMapping": "— no value mapping —",

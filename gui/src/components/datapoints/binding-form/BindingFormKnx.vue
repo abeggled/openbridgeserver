@@ -1,8 +1,14 @@
 <template>
   <div class="section-header">{{ $t('adapters.bindingForm.knxSection') }}</div>
   <div class="form-group">
-    <label class="label">{{ $t('adapters.bindingForm.groupAddressLabel') }}</label>
-    <GaCombobox v-model="cfg.group_address" :invalid="gaInvalid" @select="$emit('ga-select', $event)" />
+    <label for="group_address" class="label">{{ $t('adapters.bindingForm.groupAddressLabel') }}</label>
+    <GaCombobox v-model="cfg.group_address" input-id="group_address" :invalid="gaInvalid" @select="$emit('ga-select', $event)" />
+  </div>
+  <div class="form-group">
+    <label for="state_group_address" class="label">{{ $t('adapters.bindingForm.stateGroupAddressLabel') }}</label>
+    <!-- No @select: picking a feedback address must not touch the command address or the DPT (#1625) -->
+    <GaCombobox v-model="cfg.state_group_address" input-id="state_group_address" :invalid="stateGaInvalid" :style-notice="false" />
+    <p class="hint">{{ $t('adapters.bindingForm.stateGroupAddressHint') }}</p>
   </div>
   <div class="form-group">
     <label class="label">{{ $t('adapters.bindingForm.dptLabel') }}</label>
@@ -70,6 +76,7 @@ defineProps({
   groupedDpts: { type: Array, required: true },
   dpPersistValue: { type: Boolean, required: true },
   gaInvalid: { type: Boolean, default: false },
+  stateGaInvalid: { type: Boolean, default: false },
 })
 
 defineEmits(['ga-select', 'dpt-change'])

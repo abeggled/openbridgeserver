@@ -1,6 +1,7 @@
 <template>
-  <div class="relative" ref="container">
+  <div class="relative" ref="container" @focusout="onFocusOut">
     <input
+      :id="inputId"
       v-model="query"
       @focus="onFocus"
       @keydown.down.prevent="moveDown"
@@ -12,7 +13,7 @@
       :aria-invalid="invalid"
       autocomplete="off"
     />
-    <GaStyleNotice class="mt-1" />
+    <GaStyleNotice v-if="styleNotice" class="mt-1" />
     <!-- Clear button -->
     <button v-if="query" type="button" @click="clear"
       class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">
@@ -73,6 +74,9 @@ const props = defineProps({
   modelValue: { type: String, default: '' },
   placeholder: { type: String, default: null },
   invalid: { type: Boolean, default: false },
+  inputId: { type: String, default: undefined },
+  // A form with several of these fields shows the project style notice only once.
+  styleNotice: { type: Boolean, default: true },
 })
 const emit = defineEmits(['update:modelValue', 'select'])
 
@@ -147,11 +151,10 @@ async function onFocus() {
       const { data } = await knxprojApi.listGA({ size: 1 })
       hasImport.value = (data.total || 0) > 0
     } catch {}
+    return // text typed meanwhile searches on its own; the focus may be gone by now
   }
-  if (query.value) {
-    open.value = true
-    doSearch(query.value)
-  }
+  open.value = true
+  doSearch(query.value)
 }
 
 function select(ga) {
@@ -189,6 +192,12 @@ function selectActive() {
   if (activeIndex.value >= 0 && suggestions.value[activeIndex.value]) {
     select(suggestions.value[activeIndex.value])
   }
+}
+
+// Tabbing on closes the dropdown, it would cover the field below (#1625). Without a
+// relatedTarget the focus went nowhere, e.g. on mousedown on a suggestion: keep it open.
+function onFocusOut(e) {
+  if (e.relatedTarget && !container.value.contains(e.relatedTarget)) close()
 }
 
 // Klick ausserhalb schliesst Dropdown

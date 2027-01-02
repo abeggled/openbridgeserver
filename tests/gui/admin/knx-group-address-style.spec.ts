@@ -6,7 +6,8 @@
  * tests/knxproj_style_variants.py (the same derivation the backend tests use),
  * imported through the Settings page, and then checked in the GA catalog
  * (binding form suggestions), the binding form itself, the datapoint's KNX
- * context and the KNX device view.
+ * context and the KNX device view. The binding form part also sets, changes and
+ * removes the feedback group address (#1625).
  */
 import { execFileSync } from 'child_process'
 import * as path from 'path'
@@ -51,7 +52,8 @@ test('zweistufiges KNX-Projekt: Adressen erscheinen und werden angenommen in der
     await page.goto(`/datapoints/${dp.id}`)
     await page.click('[data-testid="btn-add-binding"]')
     await page.selectOption('[data-testid="select-adapter-instance"]', knx.id)
-    const gaInput = page.getByPlaceholder('z.B. 1/515 oder Name suchen …')
+    const gaInput = page.locator('#group_address')
+    await expect(gaInput).toHaveAttribute('placeholder', 'z.B. 1/515 oder Name suchen …')
     await gaInput.fill('Licht EG Schalten')
     const suggestion = page.locator('li', { hasText: 'Licht EG Schalten' }).first()
     await expect(suggestion).toContainText('1/257')
@@ -73,7 +75,55 @@ test('zweistufiges KNX-Projekt: Adressen erscheinen und werden angenommen in der
 
     // Editing shows the stored address in the project notation again
     await page.locator('div.bg-surface-700', { has: page.locator('[data-testid="datapoint-knx-context"]') }).getByTitle('Bearbeiten').click()
-    await expect(page.getByPlaceholder('z.B. 1/515 oder Name suchen …')).toHaveValue('1/258')
+    await expect(gaInput).toHaveValue('1/258')
+
+    // #1625: the feedback address of the same binding — a bad one is marked at its own field
+    const openBinding = () => page.locator('div.bg-surface-700', { has: page.locator('[data-testid="datapoint-knx-context"]') }).getByTitle('Bearbeiten').click()
+    const submit = page.locator('form button[type="submit"]')
+    const shownAddresses = page.locator('[data-testid="datapoint-knx-ga"]')
+    const savedConfig = async () => (await apiGet(`/api/v1/datapoints/${dp.id}/bindings`) as Array<{ config: Record<string, unknown> }>)[0].config
+    const stateInput = page.getByLabel('Rückmelde-Gruppenadresse')
+    const dpt = (await savedConfig()).dpt_id
+    expect(dpt).not.toBe('DPT5.001')
+    await expect(stateInput).toHaveValue('')
+    await stateInput.fill('40/1')
+    await submit.click()
+    await expect(page.getByText('„40/1“ ist keine gültige Rückmelde-Gruppenadresse.')).toBeVisible()
+    await expect(stateInput).toHaveAttribute('aria-invalid', 'true')
+    await expect(gaInput).toHaveAttribute('aria-invalid', 'false')
+
+    // Picked from the ETS project: command address and DPT stay, although the catalog DPT differs
+    await stateInput.fill('Dimmer Wohnzimmer Wert')
+    await page.locator('li', { hasText: 'Dimmer Wohnzimmer Wert' }).first().click()
+    await expect(stateInput).toHaveValue('3/257')
+    await expect(gaInput).toHaveValue('1/258')
+    await submit.click()
+    await expect(shownAddresses).toHaveText(['1/258', '3/257'])
+    expect(await savedConfig()).toMatchObject({ group_address: '1/1/2', state_group_address: '3/1/1', dpt_id: dpt })
+
+    // Changed by keyboard; tabbing on closes the suggestions of the command address above
+    await openBinding()
+    await expect(stateInput).toHaveValue('3/257')
+    await gaInput.click()
+    await expect(page.locator('li', { hasText: 'Licht OG Schalten' })).toBeVisible()
+    await gaInput.press('Tab')
+    await page.keyboard.press('Tab')
+    await expect(stateInput).toBeFocused()
+    await expect(page.locator('li', { hasText: 'Licht OG Schalten' })).toHaveCount(0)
+    await stateInput.fill('1/259')
+    await submit.click()
+    await expect(shownAddresses).toHaveText(['1/258', '1/259'])
+    expect(await savedConfig()).toMatchObject({ group_address: '1/1/2', state_group_address: '1/1/3', dpt_id: dpt })
+
+    // Emptied: the entry is gone
+    await openBinding()
+    await expect(stateInput).toHaveValue('1/259')
+    await stateInput.fill('')
+    await submit.click()
+    await expect(shownAddresses).toHaveText(['1/258'])
+    expect((await savedConfig()).state_group_address ?? null).toBeNull()
+    await openBinding()
+    await expect(stateInput).toHaveValue('')
 
     // KNX device view: the device's linked addresses
     await page.goto('/knx-devices')
