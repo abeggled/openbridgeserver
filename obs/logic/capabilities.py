@@ -44,6 +44,7 @@ PURE_LOGIC_NODE_TYPES = frozenset(
         "json_extractor",
         "math_formula",
         "math_map",
+        "math_rules",
         "memory",
         "merge",
         "min_max_tracker",

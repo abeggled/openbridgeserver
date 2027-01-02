@@ -14,6 +14,69 @@ variable `x` (= the main formula's result), e.g. for a unit conversion after the
 calculation. Both formulas offer presets for multiplying/dividing plus `abs`, `round`, `min`,
 `max`, `sqrt`, `floor`, `ceil`, and every `math.*` function; empty = no transformation.
 
+## Calculation rules {#logic-block-math-rules}
+
+Calculates one result from **2–20 inputs** with one or more **calculation rules**. One block thus
+replaces a whole chain of Formula blocks, e.g. to add up ten objects:
+`in1 + in2 + in3 + in4 + in5 + in6 + in7 + in8 + in9 + in10`.
+
+- **Number of inputs** sets the inputs and with them the variables `in1` to `inN`. Every rule can
+  use all of them.
+- The rules run **from top to bottom**. From rule 2 on, `x` is the result of the rule directly
+  above. The last rule provides the **Result** output.
+- Drag a rule by its handle to change the order. One rule always remains.
+- Operators and functions are the same as in the **Formula** block.
+
+| Rule | Expression | Result for in1 = 4, in2 = 6, in3 = 3 |
+| --- | --- | --- |
+| 1 | `in1 + in2` | 10 |
+| 2 | `x * in3` | 30 |
+| 3 | `x + 2` | 32 |
+
+With the second and third rule swapped, the result is 36.
+
+Whenever an input changes, the calculation starts again at rule 1 with the current input values.
+Nothing is carried over from an earlier run.
+
+**Invalid variables** are shown directly at the affected rule, e.g. `in11` with ten inputs or `x` in
+the first rule, also after moving a rule or reducing the number of inputs.
+
+**Missing values and calculation errors:** the block outputs **nothing**, not even an intermediate
+result, and a directly connected **Write Object** does not write. This applies when
+
+- an input used in a rule is not connected, has no value yet or does not deliver a number (unlike in
+  the **Formula** block, it does not count as 0). This includes an input in the branch of a
+  condition that is not needed at the moment;
+- an output in use sends a value only at the moment of its event and is idle: the **Output** of
+  **Edge detection**, and **Report** and **Acknowledged** of **Alarm with acknowledgement**. The
+  trigger outputs of Edge detection and Surplus control count as 0 while they are idle;
+- a rule cannot be calculated, e.g. because of a division by zero;
+- a result or intermediate result is not a finite number.
+
+**Whole numbers:** inputs are decimal numbers. Functions that require whole numbers therefore need
+`floor`, e.g. `gcd(floor(in1), floor(in2))` or `round(in1, floor(in2))`.
+
+**Triggers on the inputs:** while a trigger output of **Edge detection**, **Change filter**,
+**Delay**, **Countdown** or **Surplus control** is idle, a **Write Object** only writes results this
+trigger could not change, e.g. for `max(in1, in2)` with a trigger on `in1` and the value 50 on
+`in2`. The block **Trigger** and the output **Changed** of **Read Object** however count as 0 while
+idle, and the result is written. The check covers up to eight independent triggers, or five **Edge detection** blocks with
+both edges connected. With more triggers it only writes when one of them fires.
+
+**Take care with a further block behind it:** blocks such as **Limiter**, **Scale** or **NOT** carry
+on with 0 or false when they have no input value, as behind any other block without a result. A
+**Write Object** behind them then writes that value. Limit or convert in a last rule instead, e.g.
+`max(0, min(100, x))`. Otherwise a **Change Filter** directly before the **Write Object** holds the
+value back.
+
+**Before an alarm with acknowledgement:** connect the calculation rules directly to **Alarm** or
+**Acknowledge** and put the comparison into the last rule, e.g. `x > 50`. A missing result then
+changes nothing about the alarm. With another block in between, e.g. **Comparison** or **NOT**, it can
+raise, end or acknowledge an alarm.
+
+In debug mode the error message names the number of the rule. Inputs that no rule uses can stay
+empty.
+
 ## Scale {#logic-block-math-map}
 
 Linearly scales a value from an input range (**min/max**) to an output range (**min/max**) — e.g.

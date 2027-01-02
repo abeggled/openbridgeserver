@@ -756,6 +756,7 @@ Entscheidung und Zuordnung teilen dieselben Bedingungsoperatoren: gleich, unglei
 | Block | Eingänge | Ausgänge | Beschreibung |
 |---|---|---|---|
 | **Formel** | a, b | Ergebnis | Berechnet einen Ausdruck aus den Eingängen `a` und `b`. Optional: eine zweite Formel zur Transformation des Ergebnisses (Variable `x`). |
+| **Rechenregeln** | in1–inN (2–20) | Ergebnis | Berechnet aus bis zu 20 Eingängen in einer oder mehreren sortierbaren Rechenregeln ein Ergebnis. Ab Regel 2 ist `x` das Ergebnis der vorherigen Regel. Fehlt ein verwendeter Wert oder schlägt eine Regel fehl, wird nichts ausgegeben (ein weiterer Baustein dahinter kann dann mit 0 oder falsch weiterrechnen). |
 | **Skalieren** | Wert | Ergebnis | Rechnet einen Wert von einem Bereich in einen anderen um, z. B. 0–255 → 0–100 %. |
 | **Begrenzer** | Wert | Ergebnis | Begrenzt den Wert auf einen Bereich [Min, Max]. Werte darunter oder darüber werden auf den Grenzwert gesetzt. |
 | **Statistik** | Wert, Zurücksetzen | Min, Max, Mittelwert, Anzahl | Führt eine laufende Statistik über alle empfangenen Werte. Reset setzt alles zurück. Ergebnisse werden gespeichert und überleben einen Neustart. |

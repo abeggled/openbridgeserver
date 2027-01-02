@@ -15,6 +15,73 @@ der eigentlichen Berechnung. Für beide Formeln stehen Presets zum Multipliziere
 `abs`, `round`, `min`, `max`, `sqrt`, `floor`, `ceil` und alle `math.*`-Funktionen zur Verfügung;
 leer = keine Transformation.
 
+## Rechenregeln {#logic-block-math-rules}
+
+Berechnet aus **2–20 Eingängen** ein Ergebnis, in einer oder mehreren **Rechenregeln**. So ersetzt
+ein Baustein eine ganze Kette von Formel-Bausteinen, z. B. um zehn Objekte zu summieren:
+`in1 + in2 + in3 + in4 + in5 + in6 + in7 + in8 + in9 + in10`.
+
+- **Anzahl Eingänge** bestimmt die Eingänge und damit die Variablen `in1` bis `inN`. Jede Regel
+  darf alle davon verwenden.
+- Die Regeln laufen **von oben nach unten**. Ab Regel 2 steht zusätzlich `x` für das Ergebnis der
+  Regel direkt darüber. Die letzte Regel liefert den Ausgang **Ergebnis**.
+- Die Reihenfolge lässt sich am Griff per Drag-and-drop ändern. Eine Regel bleibt immer bestehen.
+- Operatoren und Funktionen sind dieselben wie beim Baustein **Formel**.
+
+| Regel | Ausdruck | Ergebnis bei in1 = 4, in2 = 6, in3 = 3 |
+| --- | --- | --- |
+| 1 | `in1 + in2` | 10 |
+| 2 | `x * in3` | 30 |
+| 3 | `x + 2` | 32 |
+
+Mit vertauschter zweiter und dritter Regel ist das Ergebnis 36.
+
+Bei jeder Änderung eines Eingangs beginnt die Berechnung neu mit Regel 1 und den aktuellen
+Eingangswerten. Aus einem früheren Durchlauf wird nichts übernommen.
+
+**Ungültige Variablen** zeigt der Editor direkt an der betroffenen Regel an, z. B. `in11` bei zehn
+Eingängen oder `x` in der ersten Regel, auch nach dem Verschieben oder nach dem Verringern der
+Anzahl Eingänge.
+
+**Fehlende Werte und Rechenfehler:** Der Baustein gibt **nichts** aus, auch kein Zwischenergebnis,
+und ein direkt angeschlossenes **Objekt schreiben** schreibt nicht. Das gilt, wenn
+
+- ein in einer Regel verwendeter Eingang nicht verbunden ist, noch keinen Wert hat oder keine Zahl
+  liefert (anders als beim Baustein **Formel** zählt er nicht als 0). Das gilt auch für einen
+  Eingang in dem Zweig einer Bedingung, der gerade nicht gebraucht wird;
+- ein verwendeter Ausgang nur im Moment seines Ereignisses einen Wert sendet und gerade ruht: der
+  **Ausgang** der **Flankenerkennung** sowie **Melden** und **Quittiert** von **Alarm mit
+  Quittierung**. Die Trigger-Ausgänge der Flankenerkennung und der Überschussregelung zählen
+  dagegen als 0, solange sie ruhen;
+- eine Regel nicht berechnet werden kann, z. B. bei einer Division durch null;
+- ein Ergebnis oder Zwischenergebnis keine endliche Zahl ist.
+
+**Ganze Zahlen:** Eingänge sind Kommazahlen. Funktionen, die ganze Zahlen verlangen, brauchen
+deshalb `floor`, z. B. `gcd(floor(in1), floor(in2))` oder `round(in1, floor(in2))`.
+
+**Trigger an den Eingängen:** Solange ein Trigger-Ausgang von **Flankenerkennung**,
+**Änderungsfilter**, **Verzögerung**, **Countdown** oder **Überschussregelung** ruht, schreibt
+**Objekt schreiben** nur Ergebnisse, an denen dieser Trigger nichts ändern könnte, z. B. bei
+`max(in1, in2)` mit einem Trigger an `in1` und dem Wert 50 an `in2`. Der Baustein **Trigger** und
+der Ausgang **Geändert** von **Objekt lesen** zählen im Ruhezustand dagegen als 0, und das Ergebnis
+wird geschrieben. Die Prüfung umfasst bis zu acht voneinander unabhängige
+Trigger oder fünf **Flankenerkennungen**, bei denen beide Flanken verbunden sind. Bei mehr Triggern
+schreibt es erst, wenn einer davon auslöst.
+
+**Achtung bei einem weiteren Baustein dahinter:** Bausteine wie **Begrenzer**, **Skalieren** oder
+**NOT** rechnen ohne Eingangswert mit 0 bzw. falsch weiter, wie nach jedem anderen Baustein ohne
+Ergebnis. Ein **Objekt schreiben** dahinter schreibt dann diesen Wert. Begrenzen und Umrechnen
+lässt sich stattdessen in einer letzten Regel, z. B. `max(0, min(100, x))`. Sonst hält ein
+**Änderungsfilter** direkt vor **Objekt schreiben** den Wert zurück.
+
+**Vor einem Alarm mit Quittierung:** Verbinde die Rechenregeln direkt mit **Alarm** oder
+**Quittierung** und schreibe den Vergleich in die letzte Regel, z. B. `x > 50`. Ein fehlendes
+Ergebnis ändert dann nichts am Alarm. Liegt ein anderer Baustein dazwischen, z. B. **Vergleich**
+oder **NOT**, kann es einen Alarm auslösen, beenden oder quittieren.
+
+Im Debug-Modus nennt die Fehlermeldung die Nummer der Regel. Eingänge, die keine Regel verwendet,
+dürfen leer bleiben.
+
 ## Skalieren {#logic-block-math-map}
 
 Skaliert einen Wert linear von einem Eingangsbereich (**Min/Max**) in einen Ausgangsbereich

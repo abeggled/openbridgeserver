@@ -4609,7 +4609,8 @@ class TestLogicManagerExecuteGraph:
         assert all(thread_id != event_loop_thread for thread_id in copy_threads)
 
     @pytest.mark.asyncio
-    async def test_cancelled_python_script_keeps_lock_until_worker_exits(self):
+    @pytest.mark.parametrize("worker_fails", [False, True])
+    async def test_cancelled_python_script_keeps_lock_until_worker_exits(self, worker_fails):
         import asyncio
 
         flow = _make_flow(
@@ -4634,6 +4635,8 @@ class TestLogicManagerExecuteGraph:
             if worker_calls == 1:
                 first_worker_started.set()
                 await release_first_worker.wait()
+                if worker_fails:
+                    raise RuntimeError("worker failed during cancellation")
             return func()
 
         with (
