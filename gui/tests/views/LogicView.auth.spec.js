@@ -1224,6 +1224,9 @@ describe('LogicView inspector inputs', () => {
     wrapper.vm.selectedNode = { id: 'average', type: 'avg_multi', data: { input_count: 4 } }
     expect(wrapper.vm.debugInputs.map(input => input.id)).toEqual(['in_1', 'in_2', 'in_3', 'in_4'])
 
+    wrapper.vm.selectedNode = { id: 'rules', type: 'math_rules', data: { input_count: 3 } }
+    expect(wrapper.vm.debugInputs.map(input => input.id)).toEqual(['in1', 'in2', 'in3'])
+
     // An unwired HEMS block offers the same inputs as its card, so the meter can be injected.
     wrapper.vm.selectedNode = {
       id: 'hems',
@@ -1507,6 +1510,28 @@ describe('LogicView graph cycle validation', () => {
     expect(wrapper.vm.lastRunOutputs.b.__diagnostic__).toBe('graph_cycle')
     expect(wrapper.vm.nodes.find(node => node.id === 'a').data._dbg).toContain(wrapper.vm.lastRunOutputs.a.__error__.slice(0, 20))
     expect(wrapper.vm.nodes.find(node => node.id === 'b').data._dbg).toContain(wrapper.vm.lastRunOutputs.b.__error__.slice(0, 20))
+  })
+
+  it.each([['in1 * 2', 0], ['in1 * in2', 2]])('counts a loop into a Calculation rules input only if a rule uses it: %s', async (expression, warnings) => {
+    const graph = makeGraph('graph-1', {
+      flow_data: {
+        nodes: [
+          { id: 'm', type: 'math_rules', position: { x: 0, y: 0 }, data: { input_count: 2, rules: [{ id: 'r1', expression }] } },
+          { id: 'b', type: 'not', position: { x: 160, y: 0 }, data: {} },
+        ],
+        edges: [
+          { id: 'm-b', source: 'm', target: 'b', sourceHandle: 'result', targetHandle: 'in1' },
+          { id: 'b-m', source: 'b', target: 'm', sourceHandle: 'out', targetHandle: 'in2' },
+        ],
+      },
+    })
+    const { wrapper } = await mountLogicView({
+      isAdmin: true,
+      graphs: [graph],
+      routeQuery: { graph: 'graph-1' },
+      graphDetails: { 'graph-1': graph },
+    })
+    expect(wrapper.vm.validationWarnings).toHaveLength(warnings)
   })
 
   it('uses API warning counts from runGraph responses', async () => {

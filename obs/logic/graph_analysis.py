@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from obs.logic import math_rules
 from obs.logic.cron_dialect import CronSyntaxError
 from obs.logic.cron_dialect import parse as parse_cron
 from obs.logic.cron_migration import is_rejected as cron_is_rejected
@@ -130,7 +131,7 @@ def analyze_topology(flow: FlowData) -> TopologicalSortResult:
     in_degree: dict[str, int] = {n.id: 0 for n in flow.nodes}
     adj: dict[str, list[str]] = {n.id: [] for n in flow.nodes}
 
-    for edge in flow.edges:
+    for edge in math_rules.edges_in_use(flow):  # an input no rule uses orders nothing and closes no cycle
         if edge.source not in adj or edge.target not in in_degree:
             continue
         if node_types.get(edge.target) in TICK_BOUNDARY_NODE_TYPES:

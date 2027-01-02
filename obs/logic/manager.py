@@ -27,6 +27,7 @@ import stat
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -42,7 +43,7 @@ import httpx
 
 from obs.core.json import jsonable
 from obs.core.url_values import encode_url_value
-from obs.logic import alarm_ack, hems_surplus
+from obs.logic import alarm_ack, hems_surplus, math_rules
 from obs.logic import countdown as countdown_engine
 from obs.logic.cron_dialect import croniter_expression as cron_croniter_expression
 from obs.logic.cron_dialect import schedule_problem as cron_schedule_problem
@@ -356,7 +357,7 @@ class _CountdownRun:
 
     def may_feed(self, node_id: str) -> bool:
         """Can it bring this countdown a start, stop or pause?"""
-        reached = _downstream_closure(set(self.sources), self.flow.edges)
+        reached = _downstream_closure(set(self.sources), math_rules.edges_in_use(self.flow))
         return any(
             edge.target == node_id and edge.targetHandle in ("start", "stop", "pause") and (not self.sources or edge.source in reached)
             for edge in self.flow.edges
@@ -887,7 +888,7 @@ def _outside_writes_scope(flow: FlowData, writes_from: str | None) -> frozenset[
     """The blocks a run of *writes_from*'s own clock leaves alone: all not downstream of it."""
     if writes_from is None:
         return frozenset()
-    edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
+    edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in math_rules.edges_in_use(flow)}.values())
     return frozenset(node.id for node in flow.nodes) - _downstream_closure({writes_from}, edges)
 
 
@@ -907,12 +908,24 @@ class _ScopedState:
         self.view.update(_safe_deepcopy_state({key: value for key, value in live.items() if key in outside}))
         self._initial = {key: value for key, value in self.view.items() if key not in outside}
 
+    def refresh(self) -> None:
+        """Pick up work committed while awaiting the worker lock."""
+        local = {key: value for key, value in self.view.items() if key in self.outside or self._initial.get(key, _NO_STATE) is not value}
+        removed = self._initial.keys() - self.view.keys()
+        self._initial = {key: value for key, value in self.live.items() if key not in self.outside}
+        self.view.clear()
+        self.view.update(self._initial)
+        self.view.update(local)
+        for key in removed:
+            self.view.pop(key, None)
+
     def commit(self) -> None:
         for key, value in self.view.items():
             if key not in self.outside and self._initial.get(key, _NO_STATE) is not value:
                 self.live[key] = value
         for key in self._initial.keys() - self.view.keys():
             self.live.pop(key, None)
+        self._initial = {key: value for key, value in self.view.items() if key not in self.outside}
 
 
 _NO_STATE = object()
@@ -2659,6 +2672,10 @@ class LogicManager:
         """
         # The last edge into a handle is the effective one (GraphExecutor._build_edge_map).
         effective: dict[tuple[str, str], Any] = {}
+        # All connections, also those into a math_rules input no rule uses: which
+        # inputs are used is a setting, so editing a rule must keep the wiring.
+        # Connecting or removing such an edge therefore counts as new wiring,
+        # like any other connection upstream.
         for edge in flow.edges:
             effective[(edge.target, edge.targetHandle or "in")] = edge
         incoming: dict[str, list[Any]] = {}
@@ -2890,7 +2907,7 @@ class LogicManager:
                 seeds[node.id] = {"value": value, "changed": False}
             elif not missing_is_low:
                 unknown.add(node.id)
-        effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in flow.edges}.values())
+        effective = list({(edge.target, edge.targetHandle or "in"): edge for edge in math_rules.edges_in_use(flow)}.values())
         unknown.update(edge.target for edge in effective if edge.sourceHandle == "changed" and edge.target not in node_ids)
         # A pulse of a countdown is no level, and its idle text may come from an input.
         no_level = {(node_id, name) for node_id in shown for name in (*_COUNTDOWN_PULSE_HANDLES, "text")}
@@ -3573,7 +3590,7 @@ class LogicManager:
                     dropped.add(node.id)
             # That one was dropped is no event for another it feeds, as in NOT(running).
             others = {node.id for node in flow.nodes if node.type == "countdown"} - dropped
-            fed = _downstream_closure(dropped, [edge for edge in flow.edges if edge.source not in others])
+            fed = _downstream_closure(dropped, [edge for edge in math_rules.edges_in_use(flow) if edge.source not in others])
             for node_id in others & fed:
                 handles = {edge.targetHandle for edge in flow.edges if edge.target == node_id and edge.source in fed}
                 self._enter_countdown_levels(graph_id, flow, node_id, handles & {"start", "stop"}, keep=True)
@@ -3656,7 +3673,7 @@ class LogicManager:
         reads = {node.id for node in flow.nodes if node.type == "datapoint_read" and node.data.get("datapoint_id") == dp_id}
         known = self._countdown_values.setdefault(graph_id, {})
         same = known.get(dp_id, _NO_VALUE) == value
-        fed = _downstream_closure(reads, flow.edges)
+        fed = _downstream_closure(reads, math_rules.edges_in_use(flow))
         if any(node.type == "countdown" and node.id in fed for node in flow.nodes):
             for event in self._countdown_events_coming.get(graph_id, ()):
                 if event.dp_id == dp_id and event.order is None:
@@ -4895,7 +4912,7 @@ class LogicManager:
         # Match GraphExecutor._build_edge_map(): when several edges target
         # the same input handle, the last edge is the only effective one.
         _effective_edge_by_target_init: dict[tuple[str, str], Any] = {}
-        for _edge in flow.edges:
+        for _edge in math_rules.edges_in_use(flow):
             _effective_edge_by_target_init[(_edge.target, _edge.targetHandle or "in")] = _edge
         _effective_edges_init = list(_effective_edge_by_target_init.values())
         wired_inputs = {(e.target, e.targetHandle or "in") for e in _effective_edges_init}
@@ -5398,7 +5415,7 @@ class LogicManager:
                 always_commit = node.type in _INIT_STATE_ALWAYS_COMMIT
                 if node.id in (cf_tainted if always_commit else tainted):
                     continue
-                if not always_commit and not (_downstream_closure({node.id}, flow.edges) & published_writes):
+                if not always_commit and not (_downstream_closure({node.id}, math_rules.edges_in_use(flow)) & published_writes):
                     continue
                 self._hysteresis.setdefault(graph_id, {})[node.id] = hyst_copy[node.id]
                 state_committed = True
@@ -5566,18 +5583,20 @@ class LogicManager:
             placed = open_runs.get(countdown_run)
             open_runs[countdown_run] = _CountdownRun(placed.arrived if placed is not None else _countdown_now(), flow, frozenset(overrides))
         try:
-            result = await self._execute_graph_impl(
-                graph_id,
-                name,
-                flow,
-                overrides,
-                logic_depth,
-                debug_overrides,
-                debug_input_capture,
-                run_tag=run_tag,
-                writes_from=writes_from,
-                countdown_run=countdown_run,
-            )
+            async with AsyncExitStack() as initial_worker_pass:
+                result = await self._execute_graph_impl(
+                    graph_id,
+                    name,
+                    flow,
+                    overrides,
+                    logic_depth,
+                    debug_overrides,
+                    debug_input_capture,
+                    run_tag=run_tag,
+                    writes_from=writes_from,
+                    countdown_run=countdown_run,
+                    initial_worker_pass=initial_worker_pass,
+                )
         except _ObsoleteGraphExecution:
             if obsolete_report is not None:
                 obsolete_report.update(obsolete=True, acted=run_tag in self._hems_acted_runs)
@@ -5706,6 +5725,7 @@ class LogicManager:
         *,
         run_tag: int,
         countdown_run: int,
+        initial_worker_pass: AsyncExitStack,
         writes_from: str | None = None,
     ) -> dict[str, Any]:
         execute_now = datetime.now(UTC)
@@ -5793,7 +5813,16 @@ class LogicManager:
         execution_ical_sources: dict[str, Any] = {}
         execution_ical_prepared = False
         has_python_scripts = any(node.type == "python_script" for node in flow.nodes)
-        run_executor_in_worker = has_python_scripts or capture_debug_inputs
+        # The last wire into each used input is the one the executor sees.
+        _effective_edges = list({(edge.target, edge.targetHandle or "in"): edge for edge in math_rules.edges_in_use(flow)}.values())
+        alarm_ids = {node.id for node in flow.nodes if node.type == "alarm_ack"}
+        rule_ids = {node.id for node in flow.nodes if node.type == "math_rules"}
+        # Exact selector replay can run through many pulse combinations. Use
+        # the same state isolation and cancellation handling as script graphs.
+        run_executor_in_worker = (
+            has_python_scripts or capture_debug_inputs or bool(alarm_ids and alarm_ids & _downstream_closure(rule_ids, _effective_edges))
+        )
+        initial_worker_lock_held = False
         missing_cf_override_values: dict[str, dict[str, Any]] = {}
 
         def _debug_run_overrides(candidate: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -5813,7 +5842,6 @@ class LogicManager:
             *,
             commit_memory: bool = False,
             known_outputs: dict[str, dict[str, Any]] | None = None,
-            executor_lock_held: bool = False,
         ) -> dict[str, dict[str, Any]]:
             execute_args = partial(
                 executor.execute,
@@ -5836,10 +5864,10 @@ class LogicManager:
                         try:
                             await worker
                         except Exception:
-                            logger.exception("Graph %s: cancelled Python-script worker failed while draining", graph_id)
+                            logger.exception("Graph %s: cancelled executor worker failed while draining", graph_id)
                         raise
 
-                if executor_lock_held:
+                if initial_worker_lock_held:
                     result = await _run_worker()
                 else:
                     execution_lock = self._graph_executor_locks.setdefault(graph_id, asyncio.Lock())
@@ -5914,7 +5942,7 @@ class LogicManager:
             executor.event_input_handles = (
                 _fresh_input_handles(
                     {node_id: {**overrides.get(node_id, {}), **debug_overrides.get(node_id, {})} for node_id in {*overrides, *debug_overrides}},
-                    flow.edges,
+                    math_rules.edges_in_use(flow),
                 )
                 if overrides or debug_overrides
                 else None
@@ -6407,10 +6435,6 @@ class LogicManager:
         # to roll a change_filter back to its state from before this pass —
         # both the async-replay machinery further down and the change_filter
         # correction immediately below can require it.
-        _effective_edge_by_target: dict[tuple[str, str], Any] = {}
-        for _e in flow.edges:
-            _effective_edge_by_target[(_e.target, _e.targetHandle or "in")] = _e
-        _effective_edges = list(_effective_edge_by_target.values())
         _change_filter_ids = {n.id for n in flow.nodes if n.type == "change_filter"}
         _rollback_source_ids = unseeded_read_ids | (random_value_ids if needs_random_value_snapshot else set())
         _potential_no_result_mapping_ids = {
@@ -6462,35 +6486,29 @@ class LogicManager:
         )
         _pulse_hysteresis_prior: dict[str, Any] = {}
 
-        # Executor nodes mutate their hysteresis mapping synchronously.  Run
-        # the first pass against an isolated snapshot so a worker made
-        # obsolete by a concurrent save cannot leak state into the replacement
-        # graph.  Commit only after the pass proves its generation is current.
         try:
             if run_executor_in_worker:
+                # Keep the first pass and its pre-action corrections together
+                # so a queued run starts from the corrected state.
                 execution_lock = self._graph_executor_locks.setdefault(graph_id, asyncio.Lock())
-                try:
-                    async with execution_lock:
-                        # Snapshot and commit inside the same critical section so
-                        # overlapping executions observe the preceding pass's
-                        # committed state instead of overwriting it from a stale copy.
-                        base_hyst, execution_hyst = await _run_graph_state_copy_in_worker(_copy_graph_worker_state, hyst)
-                        _pulse_hysteresis_prior = {n.id: execution_hyst.get(n.id, False) for n in flow.nodes if n.type == "hysteresis"}
-                        executor = await _executor(execution_hyst)
-                        if self._ical_cache_generations.get(graph_id) is not ical_generation:
-                            raise _ObsoleteGraphExecution
-                        pre_execute_hyst = _safe_deepcopy_state(hyst) if _needs_pre_execute_snapshot else None
-                        pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
-                        _read_countdowns()
-                        outputs = await _execute_pass(executor, aug_overrides, executor_lock_held=True)
-                        self._note_countdown_views(graph_id, overrides, countdown_views, run_tag)
-                        _merge_worker_state(base_hyst, execution_hyst, hyst)
-                        # The worker snapshot is discarded from here on. Point the
-                        # executor at the live state, or the deferred Memory commit
-                        # below would land in that snapshot and be lost (#1263).
-                        executor.hysteresis_state = hyst
-                finally:
-                    self._prune_graph_executor_lock(graph_id)
+                initial_worker_pass.callback(self._prune_graph_executor_lock, graph_id)
+                await initial_worker_pass.enter_async_context(execution_lock)
+                initial_worker_lock_held = True
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
+                if scoped_hyst is not None:
+                    scoped_hyst.refresh()
+                target_hyst = hyst
+                base_hyst, hyst = await _run_graph_state_copy_in_worker(_copy_graph_worker_state, target_hyst)
+                _pulse_hysteresis_prior = {n.id: hyst.get(n.id, False) for n in flow.nodes if n.type == "hysteresis"}
+                executor = await _executor(hyst)
+                if self._ical_cache_generations.get(graph_id) is not ical_generation:
+                    raise _ObsoleteGraphExecution
+                pre_execute_hyst = base_hyst if _needs_pre_execute_snapshot else None
+                pre_execute_node_state = _safe_deepcopy_state(graph_state) if _needs_pre_execute_snapshot else None
+                _read_countdowns()
+                outputs = await _execute_pass(executor, aug_overrides)
+                self._note_countdown_views(graph_id, overrides, countdown_views, run_tag)
             else:
                 _pulse_hysteresis_prior = {n.id: hyst.get(n.id, False) for n in flow.nodes if n.type == "hysteresis"}
                 executor = await _executor(hyst)
@@ -7185,6 +7203,14 @@ class LogicManager:
                 return True
             return (edge.targetHandle or "in") in trigger_port_ids
 
+        math_rules_write_sources = {
+            edge.target: _node_by_id_early[edge.source]
+            for edge in _effective_edges
+            if edge.targetHandle == "value"
+            and _node_type_by_id.get(edge.target) == "datapoint_write"
+            and _node_type_by_id.get(edge.source) == "math_rules"
+        }
+
         def _build_cf_pulse_origins(
             event_fresh: dict[str, set[str]] | None, fresh_seed_origins: dict[str, str]
         ) -> tuple[
@@ -7193,12 +7219,14 @@ class LogicManager:
             dict[str, dict[str, set[str]]],
             dict[str, set[str]],
             dict[str, dict[str, set[str]]],
+            Callable[[str], bool],
         ]:
             message_origins: dict[str, set[str]] = {}
             trigger_origins: dict[str, set[str]] = {}
             trigger_handle_origins: dict[str, dict[str, set[str]]] = {}
             downstream_filter_origins: dict[str, set[str]] = {}
             stateful_relay_origins: dict[str, dict[str, set[str]]] = {}
+            math_probe_incoming: dict[str, list[Any]] = {}
             fresh_origins = {node_id: {origin} for node_id, origin in fresh_seed_origins.items()}
             if event_fresh is not None:
                 changed = True
@@ -7238,6 +7266,7 @@ class LogicManager:
                 "decision",
                 "value_mapping",
                 "math_formula",
+                "math_rules",
                 "math_map",
                 "clamp",
                 "string_concat",
@@ -7276,6 +7305,133 @@ class LogicManager:
                         return True
                 return False
 
+            def _pulse_states(source_id: str, handles: set[str]) -> list[dict[str, Any]]:
+                """What a pulse origin can send on *handles*: nothing, or one of its pulses."""
+                source = _node_by_id_early[source_id]
+                if source.type == "edge_detect":
+                    # One edge at a time, by the direction's action: "off" sends nothing,
+                    # "trigger" no value on "out", anything else the configured value.
+                    states = [{"rising": False, "falling": False, "out": None}]
+                    config = source.data or {}
+                    for direction, default in (("rising", "true"), ("falling", "false")):
+                        action = str(config.get(f"on_{direction}", "value"))
+                        if action != "off":
+                            sent = _fan_in_probe._coerce_typed_value(source, config.get(f"value_{direction}", default), "bool")
+                            states.append({**states[0], direction: True, "out": None if action == "trigger" else sent})
+                elif source.type == "countdown":
+                    states = [{"finished": False, "aborted": False}, {"finished": True, "aborted": False}, {"finished": False, "aborted": True}]
+                else:
+                    if 2 ** len(handles) > _MAX_PROBED_COMBINATIONS:
+                        return []
+                    states = [dict(zip(sorted(handles), values, strict=True)) for values in itertools.product((False, True), repeat=len(handles))]
+                used = [{handle: state.get(handle) for handle in sorted(handles)} for state in states]
+                return list({repr(state): state for state in used}.values())
+
+            def _math_rules_ignore_pulses(target_node: Any, *, idle_only: bool = False) -> bool:
+                """Is the block's result the same whatever the pulses upstream do?
+
+                Every state the pulse origins can have together is played through
+                the stateless blocks in between, so a pulse arrives scaled or
+                inverted as it would in a run, and related pulses stay related.
+                For writes, keep firing handles fixed and vary the idle ones,
+                except that mutually exclusive handles of a firing source all
+                keep their actual values.
+                """
+                if not math_probe_incoming:
+                    for edge in _effective_edges:
+                        if (edge.targetHandle or "in") not in debug_overrides.get(edge.target, {}):
+                            math_probe_incoming.setdefault(edge.target, []).append(edge)
+                origins: dict[str, set[str]] = {}
+                opaque_origins: set[tuple[str, str]] = set()
+                between: set[str] = set()
+                pending = [target_node.id]
+                while pending:
+                    for edge in math_probe_incoming.get(pending.pop(), []):
+                        source_type = _node_type_by_id.get(edge.source)
+                        if source_type in _PULSE_ORIGIN_NODE_TYPES:
+                            if _pulse_input_edge(edge):
+                                origins.setdefault(edge.source, set()).add(edge.sourceHandle or "out")
+                        elif source_type in _pure_fan_in_types or source_type in _PER_HANDLE_FAN_IN_TYPES:
+                            if edge.source not in between:
+                                between.add(edge.source)
+                                pending.append(edge.source)
+                        elif edge.source in relay_origins:
+                            if not idle_only:
+                                return False  # what a block with state makes of a pulse is unknown
+                            opaque_origins.update(_handle_origins.get(edge.source, ()))
+                has_firing_origin = False
+                if idle_only:
+                    # The ordinary relay pass prunes inputs that have no
+                    # effect individually. At an AND with two idle inputs,
+                    # either one alone has no effect, but both together do.
+                    # Use the structurally traced origins for this decision.
+                    pulse_handles = opaque_origins | {(source_id, handle) for source_id, handles in origins.items() for handle in handles}
+                    idle_handles = {origin for origin in pulse_handles if not _origin_pulsed(origin)}
+                    if not idle_handles:
+                        return True
+                    has_firing_origin = idle_handles != pulse_handles
+                    if idle_handles & opaque_origins:
+                        return False  # an idle pulse through a stateful relay cannot be replayed
+                    for source_id, handles in origins.items():
+                        if _node_type_by_id[source_id] == "hems_surplus":
+                            # Separate consumers of one surplus control can fire independently.
+                            origins[source_id] = {handle for handle in handles if not _origin_pulsed((source_id, handle))}
+                        elif _origin_pulsed(source_id):
+                            origins[source_id] = set()
+                    origins = {source_id: handles for source_id, handles in origins.items() if handles}
+                    if not origins:
+                        return True
+                states = {source_id: _pulse_states(source_id, handles) for source_id, handles in origins.items()}
+                if not all(states.values()) or math.prod(map(len, states.values())) > _MAX_PROBED_COMBINATIONS:
+                    # Above the bound, keep the documented fallback: a real pulse lets the write through.
+                    return has_firing_origin
+                key = ("math_rules", target_node.id, idle_only)
+                if key in probe_cache:
+                    return probe_cache[key]
+                # Only what a pulse reaches can change; the other blocks keep their value of this run.
+                reached = {target_node.id}
+                pending = list(origins)
+                while pending:
+                    source_id = pending.pop()
+                    for node_id in between - reached:
+                        if any(edge.source == source_id for edge in math_probe_incoming.get(node_id, [])):
+                            reached.add(node_id)
+                            pending.append(node_id)
+                probe = GraphExecutor(flow, {}, ical_app_config, run_time=execute_now, datapoint_lookup=self._datapoint_value_lookup)
+
+                def played(node_id: str, known: dict[str, dict[str, Any]]) -> dict[str, Any]:
+                    if node_id not in known:
+                        known[node_id] = outputs.get(node_id, {})  # ends a loop
+                        inputs: dict[str, Any] = {}
+                        for edge in math_probe_incoming.get(node_id, []):
+                            source_out = (
+                                played(edge.source, known) if edge.source in reached or edge.source in known else outputs.get(edge.source, {})
+                            )
+                            has_value, value = GraphExecutor._try_get_output_value(source_out, edge.sourceHandle or "out")
+                            if has_value:  # like the executor: an absent input may have a fallback
+                                inputs[edge.targetHandle or "in"] = value
+                        inputs.update(debug_overrides.get(node_id, {}))
+                        block = _node_by_id_early[node_id]
+                        probe._variable_failed.discard(node_id)
+                        known[node_id] = probe._eval_node(block, GraphExecutor._resolve_effective_inputs(block, inputs, probe))
+                    return known[node_id]
+
+                def sent(source_id: str, state: dict[str, Any]) -> dict[str, Any]:
+                    kept = {handle: value for handle, value in outputs.get(source_id, {}).items() if handle not in state}
+                    return {**kept, **{handle: value for handle, value in state.items() if value is not None}}
+
+                current = outputs.get(target_node.id, {})
+                try:
+                    probe_cache[key] = all(
+                        GraphExecutor._nan_aware_equal(
+                            played(target_node.id, dict(zip(states, map(sent, states, combination), strict=True))), current
+                        )
+                        for combination in itertools.product(*states.values())
+                    )
+                except Exception:  # noqa: BLE001 - an alternative pulse can expose invalid relay configuration
+                    probe_cache[key] = False
+                return probe_cache[key]
+
             def _fresh_fan_in_preserves_output(pulse_edge: Any) -> bool:
                 target_node = _node_by_id_early.get(pulse_edge.target)
                 if target_node is None or target_node.type not in _pure_fan_in_types:
@@ -7290,6 +7446,8 @@ class LogicManager:
                 target_inputs.update(debug_overrides.get(pulse_edge.target, {}))
                 target_inputs.pop(pulse_edge.targetHandle or "in", None)
                 try:
+                    if target_node.type == "math_rules":
+                        return _math_rules_ignore_pulses(target_node)
                     effective_inputs = GraphExecutor._resolve_effective_inputs(target_node, target_inputs)
                     without_pulse = _fan_in_probe._eval_node(target_node, effective_inputs)
                     if not GraphExecutor._nan_aware_equal(without_pulse, outputs.get(pulse_edge.target, {})):
@@ -7516,12 +7674,27 @@ class LogicManager:
                     flipped_ids = {id(edge) for edge in flipped}
                     deferred_edges = {k: v for k, v in deferred_edges.items() if k not in flipped_ids}
                     queue.extend({e.source for e in flipped})
-            return message_origins, trigger_origins, trigger_handle_origins, downstream_filter_origins, stateful_relay_origins
+
+            def _write_depends_on_idle_pulse(write_id: str) -> bool:
+                # Called before publishing, after async replays can change
+                # which origins fired or what the rules see.
+                return "value" not in debug_overrides.get(write_id, {}) and not _math_rules_ignore_pulses(
+                    math_rules_write_sources[write_id], idle_only=True
+                )
+
+            return (
+                message_origins,
+                trigger_origins,
+                trigger_handle_origins,
+                downstream_filter_origins,
+                stateful_relay_origins,
+                _write_depends_on_idle_pulse,
+            )
 
         _initial_event_fresh = (
             _fresh_input_handles(
                 {node_id: dict(values) for node_id, values in overrides.items()},
-                flow.edges,
+                math_rules.edges_in_use(flow),
                 # A delay or pulse passes an event on only in its own run.
                 {node.id for node in flow.nodes if node.type in TIMER_NODE_TYPES and node.id not in overrides},
             )
@@ -7540,6 +7713,7 @@ class LogicManager:
             _cf_changed_trigger_handle_origins,
             _cf_downstream_filter_origins,
             _cf_changed_stateful_relay_origins,
+            _,
         ) = _build_cf_pulse_origins(_initial_event_fresh, {node_id: _event_origin(node_id) for node_id in overrides})
 
         def _suppress_missing_cf_trigger_pulses(node_ids: set[str] | None = None) -> None:
@@ -7706,6 +7880,16 @@ class LogicManager:
                     hyst[node_id] = stateful_hyst[node_id]
                 else:
                     hyst.pop(node_id, None)
+
+        if initial_worker_lock_held:
+            _merge_worker_state(base_hyst, hyst, target_hyst)
+            hyst = target_hyst
+            if scoped_hyst is not None:
+                scoped_hyst.commit()
+            # Later passes and the deferred Memory commit use the live state.
+            executor.hysteresis_state = hyst
+            await initial_worker_pass.aclose()
+            initial_worker_lock_held = False
 
         # A timer_delay gets an override only on the run that fires it, which
         # is a discrete tick exactly like a cron firing.
@@ -9499,7 +9683,7 @@ class LogicManager:
             while True:
                 cache_key = (frozenset(blocked_sources), frozenset(blocked_outputs))
                 if cache_key not in freshness_cache:
-                    freshness_cache[cache_key] = _fresh_input_handles(event_sources, flow.edges, blocked_sources, blocked_outputs)
+                    freshness_cache[cache_key] = _fresh_input_handles(event_sources, _effective_edges, blocked_sources, blocked_outputs)
                 event_fresh_inputs = freshness_cache[cache_key]
                 newly_blocked_default_gates = {
                     node.id
@@ -9537,6 +9721,7 @@ class LogicManager:
             _cf_changed_trigger_handle_origins,
             _cf_downstream_filter_origins,
             _late_cf_changed_stateful_relay_origins,
+            _write_depends_on_idle_pulse,
         ) = _build_cf_pulse_origins(_event_fresh_inputs(), {node_id: _event_origin(node_id) for node_id in set(overrides) | refreshed_ical_nodes})
         _cf_changed_stateful_relay_origins = _late_cf_changed_stateful_relay_origins
         _refresh_missing_cf_override_values()
@@ -10405,6 +10590,10 @@ class LogicManager:
 
         # ── Process datapoint_write outputs — apply trigger gating + write-side filters,
         # then publish DataValueEvent so registry, ring-buffer, MQTT and WS all get notified.
+        for write_id in math_rules_write_sources:
+            write_output = outputs.get(write_id, {})
+            if write_output.get("_write_value") is not None and _write_depends_on_idle_pulse(write_id):
+                write_output["_write_value"] = None
         _mark_side_effect()  # from the writes on, the run has acted (value sequences follow them)
         try:
             written = await self._apply_datapoint_write_outputs(

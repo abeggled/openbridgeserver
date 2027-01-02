@@ -21,13 +21,16 @@ from datetime import date as _date
 from datetime import datetime as _datetime
 from datetime import time as _time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import cache, lru_cache
+from itertools import combinations, product
+from types import CodeType
 from typing import Any
 from zoneinfo import ZoneInfo as _ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
 from obs.core.json_path import extract_json_path
 from obs.datetime_format import DEFAULT_CUSTOM_FORMAT, DEFAULT_DATE_FORMAT, DEFAULT_TIME_FORMAT, format_datetime
-from obs.logic import alarm_ack, countdown, hems_surplus
+from obs.logic import alarm_ack, countdown, hems_surplus, math_rules
 from obs.logic.booleans import to_bool
 from obs.logic.graph_analysis import TICK_BOUNDARY_NODE_TYPES, analyze_topology
 from obs.logic.models import FlowData, LogicNode
@@ -124,10 +127,11 @@ _ALARM_PULSE_OUTPUTS = frozenset(
 )
 # Blocks without state between an impulse and an alarm input: evaluating them
 # once more, with the impulse at rest, tells whether it reached the input.
-_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "clamp"})
+_ALARM_PURE_TYPES = frozenset({"and", "or", "not", "xor", "compare", "decision", "value_mapping", "math_map", "math_rules", "clamp"})
 # Blocks whose only state is their hysteresis_state entry: evaluated once more
 # on a copy of that entry as it was before they ran, which stays untouched.
 _ALARM_REPLAY_TYPES = frozenset({"gate", "hysteresis"})
+_AlarmPulse = tuple[str, str]
 
 
 class NotWholeFloat(float):
@@ -434,7 +438,7 @@ class GraphExecutor:
         """
         node_types = {node.id: node.type for node in self.flow.nodes}
         incoming: dict[str, list[Any]] = {}
-        for edge in self.flow.edges:
+        for edge in math_rules.edges_in_use(self.flow):
             incoming.setdefault(edge.target, []).append(edge)
         pending = [edge for edge in self.flow.edges if edge.target == node_id and (edge.targetHandle or "in") == "alarm"]
         seen: set[str] = set()
@@ -465,7 +469,8 @@ class GraphExecutor:
         gets through to the input, so a true there is a new alarm even beside a
         level. It gets through a block whose output is true when the impulse
         makes that output true, or when one of its inputs carries the impulse
-        already (an OR beside an object that is true). Whether the impulse
+        already (an OR beside an object that is true). In a math_rules block the
+        parts of its rules count like such blocks. Whether the impulse
         makes an output true is found out by evaluating the blocks of
         ``_ALARM_PURE_TYPES`` once more with every impulse at rest, and those of
         ``_ALARM_REPLAY_TYPES`` on their state before the run (a closed Gate
@@ -502,37 +507,51 @@ class GraphExecutor:
                 return {}
             return edge_map.get(source, {})
 
-        resting: dict[tuple[str, str], Any] = {}
+        resting: dict[tuple[str, str, frozenset[_AlarmPulse]], Any] = {}
 
-        def at_rest(source: str, handle: str) -> Any:
-            """The value of *source*'s *handle* with every impulse upstream at rest."""
-            key = (source, handle)
-            if key in resting:
-                return resting[key]
+        def at_rest(
+            source: str,
+            handle: str,
+            kept: frozenset[_AlarmPulse],
+            values: dict[tuple[str, str, frozenset[_AlarmPulse]], Any],
+        ) -> Any:
+            """The value with upstream impulses at rest except the ones held active in *kept*."""
+            key = (source, handle, kept)
+            if key in values:
+                return values[key]
             actual = outputs.get(source, {}).get(handle)
-            resting[key] = actual  # a loop back to here changes nothing
+            values[key] = actual  # a loop back to here changes nothing
             wired = feeding(source)
-            upstream = {port: at_rest(*origin) for port, origin in wired.items()}
+            upstream = {port: at_rest(*origin, kept, values) for port, origin in wired.items()}
             if is_pulse(source, handle):
-                value = False if self._to_bool(actual) else actual
+                value = False if (source, handle) not in kept and self._to_bool(actual) else actual
             elif all(upstream[port] == outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()):
                 value = actual  # no impulse changes what comes in
             elif nodes[source].type in _ALARM_PURE_TYPES:
-                value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+                if nodes[source].type == "math_rules":
+                    for port, origin in wired.items():
+                        if self._is_idle_hems_trigger(*origin, outputs.get(origin[0], {})):
+                            upstream[port] = False
+                try:
+                    value = self._eval_node(nodes[source], self._resolve_effective_inputs(nodes[source], upstream)).get(handle)
+                except ExecutionError:
+                    value = None  # at rest the block has no result, e.g. a math_rules block dividing by the impulse
             elif source in self._state_before_run:
                 value = self._replay_at_rest(nodes[source], upstream, handle)
             else:
                 value = False if self._to_bool(actual) else actual
-            resting[key] = value
+            values[key] = value
             return value
 
-        handing_on: dict[tuple[str, str], bool] = {}
+        handing_on: dict[tuple[str, str, frozenset[_AlarmPulse]], bool] = {}
 
-        def hands_on(source: str, handle: str) -> bool:
+        def hands_on(source: str, handle: str, kept: frozenset[_AlarmPulse]) -> bool:
             """*source*'s *handle* is true and carries an impulse: the impulse makes
             it true, or it stays true and one of its inputs carries one. A Gate
             passes on only what comes in at its data input, and only while open."""
-            key = (source, handle)
+            if (source, handle) in kept:
+                return False  # this pulse is fixed in the comparison, like a level
+            key = (source, handle, kept)
             if key not in handing_on:
                 handing_on[key] = False  # a loop back to here carries nothing
                 wired = feeding(source)
@@ -543,11 +562,225 @@ class GraphExecutor:
                     )
                     wired = {port: origin for port, origin in wired.items() if port == "in" and open_}
                 handing_on[key] = self._to_bool(outputs.get(source, {}).get(handle)) and (
-                    not self._to_bool(at_rest(source, handle)) or any(hands_on(*origin) for origin in wired.values())
+                    not self._to_bool(at_rest(source, handle, kept, resting)) or passes_on(source, wired, kept)
                 )
             return handing_on[key]
 
-        return only, hands_on(*alarm_source)
+        def passes_on(source: str, wired: dict[str, tuple[str, str]], kept: frozenset[_AlarmPulse]) -> bool:
+            if source not in nodes or nodes[source].type != "math_rules":
+                return any(hands_on(*origin, kept) for origin in wired.values())
+            now = {port: outputs.get(origin[0], {}).get(origin[1]) for port, origin in wired.items()}
+
+            def selector_inputs(fixed: frozenset[_AlarmPulse]) -> dict[str, Any]:
+                # A failed selector trial needs neither impulse propagation
+                # through the graph nor a place in the run's replay cache.
+                values: dict[tuple[str, str, frozenset[_AlarmPulse]], Any] = {}
+                return {port: at_rest(*origin, fixed, values) for port, origin in wired.items()}
+
+            @cache
+            def replay(fixed: frozenset[_AlarmPulse]) -> tuple[dict[str, Any], set[str]]:
+                rest = {port: at_rest(*origin, fixed, resting) for port, origin in wired.items()}
+                carrying = {port for port, origin in wired.items() if hands_on(*origin, fixed)}
+                return rest, carrying
+
+            def pulse_sources(ports: set[str]) -> set[_AlarmPulse]:
+                upstream = [wired[port] for port in ports]
+                visited: set[_AlarmPulse] = set()
+                fired: set[_AlarmPulse] = set()
+                while upstream:
+                    origin = upstream.pop()
+                    if origin in visited:
+                        continue
+                    visited.add(origin)
+                    node, handle = origin
+                    if is_pulse(node, handle):
+                        if self._to_bool(outputs.get(node, {}).get(handle)):
+                            fired.add(origin)
+                    else:
+                        upstream.extend(feeding(node).values())
+                return fired
+
+            return self._rules_pass_on(math_rules.expressions(nodes[source].data), now, replay, selector_inputs, pulse_sources, kept)
+
+        return only, hands_on(*alarm_source, frozenset())
+
+    def _rules_pass_on(
+        self,
+        expressions: list[str],
+        now: dict[str, Any],
+        replay: Callable[[frozenset[_AlarmPulse]], tuple[dict[str, Any], set[str]]],
+        selector_inputs: Callable[[frozenset[_AlarmPulse]], dict[str, Any]],
+        pulse_sources: Callable[[set[str]], set[_AlarmPulse]],
+        kept: frozenset[_AlarmPulse],
+    ) -> bool:
+        """Whether an impulse gets through the rules of a math_rules block.
+
+        *now* and *replay(kept)* give the inputs with the impulse active and at rest;
+        the *carrying* ones are true and hand it on. An impulse can also arrive
+        as a falling value, which a part such as ``not in2`` turns around. The
+        parts of an expression count like blocks: one hands the impulse on when
+        it is true and either false at rest or made of a part that hands it on.
+        So ``in1 and in2`` stops it while ``in2`` is 0, as a closed AND does.
+        """
+
+        def numbers(inputs: dict[str, Any]) -> dict[str, Any]:
+            # An idle trigger output of a hems_surplus block is absent and off.
+            return {port: self._try_num(False if value is None else value) for port, value in inputs.items()}
+
+        rest, carrying = replay(kept)
+        contexts = (numbers(now), numbers(rest))
+        carried = set(carrying)
+        changed_inputs = {port for port, value in contexts[0].items() if value != contexts[1][port]}
+        changed = changed_inputs
+        previous_inputs: set[str] = set()
+
+        def referenced_inputs(part: ast.expr) -> set[str]:
+            names = {name.id for name in ast.walk(part) if isinstance(name, ast.Name)}
+            return (names - {"x"}) | previous_inputs if "x" in names else names
+
+        def values(part: ast.expr) -> list[Any]:
+            found = []
+            for context in contexts:
+                try:
+                    found.append(self._safe_eval(ast.unparse(part), context))
+                except ExecutionError:
+                    found.append(None)  # a part that is not reached, or has no result at rest
+            return found
+
+        def selection_with(test: str, fixed: frozenset[_AlarmPulse]) -> bool | None:
+            context = numbers(selector_inputs(fixed))
+            try:
+                for expression in expressions[:index]:
+                    context["x"] = self._safe_eval(expression, context)
+                return bool(self._safe_eval(test, context))
+            except ExecutionError:
+                return None
+
+        def monotone_selector_masks(
+            test: ast.expr, selected: bool, required: frozenset[_AlarmPulse], fixed: frozenset[_AlarmPulse]
+        ) -> set[frozenset[_AlarmPulse]] | None:
+            # Combine sufficient groups directly when each input depends on
+            # at most one shared pulse. For nonnegative operands, min has the
+            # truth value of AND and addition has the truth value of OR.
+            parts = list(ast.walk(test))
+            if any(not isinstance(part, (ast.Name, ast.Load, ast.BoolOp, ast.And, ast.Or, ast.Call, ast.BinOp, ast.Add)) for part in parts):
+                return None
+            ports = {part.id for part in parts if isinstance(part, ast.Name)} - {"min"}
+            if not ports <= now.keys():
+                return None
+            baseline = numbers(selector_inputs(required))
+            pinned = numbers(selector_inputs(fixed))
+            if any(isinstance(part, (ast.BinOp, ast.Call)) for part in parts) and any(
+                value is None or not value >= 0 for values in (baseline, pinned) for value in (values[port] for port in ports)
+            ):
+                return None
+            shared = fixed - required
+            leaves: dict[str, set[frozenset[_AlarmPulse]]] = {}
+            for port in ports:
+                origins = pulse_sources({port}) & shared
+                if len(origins) > 1:
+                    return None
+                if bool(baseline[port]) is selected:
+                    if bool(pinned[port]) is not selected:
+                        return None  # a negative constraint needs general replay
+                    leaves[port] = {frozenset()}
+                elif bool(pinned[port]) is selected:
+                    leaves[port] = {frozenset(origins)}
+                else:
+                    leaves[port] = set()
+
+            def combine(part: ast.expr) -> set[frozenset[_AlarmPulse]] | None:
+                match part:
+                    case ast.Name(id=name):
+                        return leaves.get(name)
+                    case ast.BoolOp(op=op, values=children):
+                        conjunction = isinstance(op, ast.And)
+                    case ast.Call(func=ast.Name(id="min"), args=[_, _, *_] as children, keywords=[]):
+                        conjunction = True
+                    case ast.BinOp(left=left, op=ast.Add(), right=right):
+                        conjunction = False
+                        children = [left, right]
+                    case _:
+                        return None
+                groups = []
+                for child in children:
+                    group = combine(child)
+                    if group is None:
+                        return None
+                    groups.append(group)
+                if conjunction is selected:
+                    return {frozenset().union(*choices) for choices in product(*groups)}
+                return set().union(*groups)
+
+            return combine(test)
+
+        def selected_branch_passes_on(test: ast.expr, active: ast.expr, selected: bool) -> bool:
+            fixed = kept | pulse_sources(referenced_inputs(test) & changed_inputs)
+            shared = (fixed - kept) & pulse_sources(referenced_inputs(active) & now.keys())
+            required = fixed - shared
+            # Try smaller sets of fixed pulses first. Redundant selectors can
+            # have several minimal sets, each exposing different branch pulses.
+            # Previous rules can fail on a Boolean mask that selects the
+            # branch. An additional pulse can make those rules evaluable.
+            masks = None if index else monotone_selector_masks(test, selected, required, fixed)
+            if masks is None:
+                trials = (frozenset(group) for size in range(len(shared) + 1) for group in combinations(shared, size))
+            else:
+                trials = iter(sorted(masks, key=len))
+
+            selector = ast.unparse(test)
+            branch_rules = [*expressions[:index], ast.unparse(active)]
+            sufficient: list[frozenset[_AlarmPulse]] = []
+            for mask in trials:
+                trial = required | mask
+                # Leave jointly independent pulses at rest together. Pinning
+                # extra pulses can hide a cancellation within the branch.
+                if trial == kept or any(prior <= trial for prior in sufficient):
+                    continue
+                if selection_with(selector, trial) is selected:
+                    sufficient.append(trial)
+                    if self._rules_pass_on(branch_rules, now, replay, selector_inputs, pulse_sources, trial):
+                        return True
+            return False
+
+        def part_passes_on(part: ast.expr) -> bool:
+            if not any(isinstance(name, ast.Name) and name.id in carried | changed for name in ast.walk(part)):
+                return False
+            current, at_rest = values(part)
+            if not current or not at_rest:
+                return bool(current)
+            # Arithmetic and numeric calls (e.g. round) can cancel an impulse.
+            # Keep min/max as fan-in selectors, like Boolean gates beside a level.
+            is_selector = isinstance(part, ast.Call) and isinstance(part.func, ast.Name) and part.func.id in {"min", "max"}
+            if current == at_rest and isinstance(part, (ast.BinOp, ast.Call)) and not is_selector:
+                return False
+            if isinstance(part, ast.Name):
+                return part.id in carried
+            parts: list[Any] = list(ast.iter_child_nodes(part))
+            if isinstance(part, ast.IfExp):
+                selected, resting = (bool(value) for value in values(part.test))
+                active = part.body if selected else part.orelse
+                parts = [active]
+                if selected != resting:
+                    if current == at_rest:
+                        # Selection made no difference. Hold its impulses
+                        # fixed while checking the active branch for a pulse
+                        # of its own, including through previous rules' x.
+                        return selected_branch_passes_on(part.test, active, selected)
+                    parts.append(part.test)
+            return any(part_passes_on(child) for child in parts if isinstance(child, ast.expr))
+
+        passed = False
+        for index, expression in enumerate(expressions):
+            rule = ast.parse(expression, mode="eval").body
+            passed = part_passes_on(rule)
+            results = values(rule)
+            carried = carrying | ({"x"} if passed else set())
+            changed = (changed - {"x"}) | ({"x"} if results[0] != results[1] else set())
+            for context, result in zip(contexts, results, strict=True):
+                context["x"] = result
+            previous_inputs = referenced_inputs(rule)
+        return passed
 
     def _replay_at_rest(self, node: LogicNode, inputs: dict[str, Any], handle: str) -> Any:
         """*node*'s *handle* on *inputs*, evaluated on a copy of its state before this run."""
@@ -671,6 +904,8 @@ class GraphExecutor:
                             has_value, value = True, retained[src_handle]
                     elif src_handle not in src_out.get("_emitted", ()):
                         has_value = False  # "send every cycle": once per cycle, not on every run of the sheet
+                if not has_value and node.type == "math_rules" and self._is_idle_hems_trigger(src_id, src_handle, src_out):
+                    has_value, value = True, False
                 if has_value:
                     inputs[handle] = value
                 else:
@@ -848,6 +1083,16 @@ class GraphExecutor:
             shown = {"reachable": state.get("hc_last_reachable", False), "latency_ms": state.get("hc_last_latency_ms")}
         return {**result, **shown, "_trigger": False}
 
+    def _is_idle_hems_trigger(self, source_id: str, handle: str, source_out: dict[str, Any]) -> bool:
+        """An absent trigger output of a hems_surplus block: it is sent only when it fires and is off in between."""
+        source = next((node for node in self.flow.nodes if node.id == source_id and node.type == "hems_surplus"), None)
+        return (
+            source is not None
+            and handle not in source_out
+            and "__error__" not in source_out
+            and handle in hems_surplus.trigger_output_handles(source.data)
+        )
+
     @staticmethod
     def _resolve_effective_inputs(node: LogicNode, inputs: dict[str, Any], executor: GraphExecutor | None = None) -> dict[str, Any]:
         """Include configured input fallbacks in the values used and captured.
@@ -885,7 +1130,7 @@ class GraphExecutor:
 
     def _build_edge_map(self) -> dict[str, dict[str, tuple[str, str]]]:
         edge_map: dict[str, dict[str, tuple[str, str]]] = {}
-        for edge in self.flow.edges:
+        for edge in math_rules.edges_in_use(self.flow):
             src_handle = edge.sourceHandle or "out"
             tgt_handle = edge.targetHandle or "in"
             edge_map.setdefault(edge.target, {})[tgt_handle] = (edge.source, src_handle)
@@ -2407,6 +2652,9 @@ class GraphExecutor:
                     result = self._safe_eval(output_formula, {"x": result})
                 return {"result": result}
 
+            case "math_rules":
+                return self._eval_math_rules(inputs, d)
+
             case "math_map":
                 val = self._to_num(inputs.get("value"))
                 in_min = float(d.get("in_min", 0))
@@ -3608,6 +3856,48 @@ class GraphExecutor:
             vals.append(v)
         return vals
 
+    def _eval_math_rules(self, inputs: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
+        """Run the rules of a math_rules block top to bottom and return the last result.
+
+        Every run starts at rule 1 with the current inputs; ``x`` is the result
+        of the rule directly before. A rule that cannot be calculated fails the
+        whole block, so ``result`` is absent and never a partial value.
+        """
+        expressions = math_rules.expressions(d)
+        if not expressions:
+            raise ExecutionError("No calculation rule configured")
+
+        ports = {f"in{i}" for i in range(1, math_rules.input_count(d) + 1)}
+        result: Any = None
+        for number, expression in enumerate(expressions, start=1):
+            try:
+                names = math_rules.names(expression)
+            except ValueError as exc:
+                raise ExecutionError(f"Rule {number}: Formula error: {exc}") from exc
+            # Checked before evaluating: "1 or in11" would hide the bad reference.
+            invalid = sorted(n for n in names if (n == "x" and number == 1) or (re.fullmatch(r"in\d+", n) and n not in ports))
+            if invalid:
+                raise ExecutionError(f"Rule {number}: not available: {', '.join(invalid)}")
+
+            ctx: dict[str, Any] = {} if number == 1 else {"x": result}
+            for name in sorted(names & ports):
+                raw = inputs.get(name)
+                value = None if raw is None else self._try_num(raw)
+                if value is None or not math.isfinite(value):
+                    # Usual until every object has sent its first value, so it is
+                    # reported on the block without an error log entry per run.
+                    return {"__error__": f"Rule {number}: {name} has no numeric value"}
+                ctx[name] = value
+
+            try:
+                result = self._safe_eval(expression, ctx)
+                usable = isinstance(result, (int, float)) and math.isfinite(result)
+            except (ExecutionError, OverflowError) as exc:
+                raise ExecutionError(f"Rule {number}: {exc}") from exc
+            if not usable:
+                raise ExecutionError(f"Rule {number}: the result is not a finite number")
+        return {"result": result}
+
     @staticmethod
     def _round_half_up(x: Any, ndigits: int = 0) -> Any:
         """Round using ROUND_HALF_UP (mathematical rounding) via Decimal.
@@ -3704,6 +3994,13 @@ class GraphExecutor:
                 raise ExecutionError("Script attribute access is not allowed")
 
     @staticmethod
+    @lru_cache(maxsize=512)  # the same few formulas run on every event
+    def _compile_formula(expr: str) -> CodeType:
+        tree = ast.parse(expr, mode="eval")
+        GraphExecutor._validate_formula_ast(tree)
+        return compile(tree, "<formula>", "eval")
+
+    @staticmethod
     def _safe_eval(expr: str, ctx: dict[str, Any]) -> Any:
         """Evaluate a math expression safely.
 
@@ -3716,9 +4013,7 @@ class GraphExecutor:
         allowed.update({"abs": abs, "round": GraphExecutor._round_half_up, "min": min, "max": max, "math": math})
         allowed.update(ctx)
         try:
-            tree = ast.parse(expr, mode="eval")
-            GraphExecutor._validate_formula_ast(tree)
-            return eval(compile(tree, "<formula>", "eval"), {"__builtins__": {}}, allowed)
+            return eval(GraphExecutor._compile_formula(expr), {"__builtins__": {}}, allowed)
         except Exception as exc:
             raise ExecutionError(f"Formula error: {exc}") from exc
 

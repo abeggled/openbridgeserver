@@ -776,6 +776,7 @@ Decision and Mapping share the same condition operators: equals, not equal, grea
 | Block | Inputs | Outputs | Description |
 |---|---|---|---|
 | **Formula** | a, b | Result | Calculates an expression from inputs `a` and `b`. Optional: a second formula to transform the result (variable `x`). |
+| **Calculation rules** | in1–inN (2–20) | Result | Calculates one result from up to 20 inputs with one or more sortable calculation rules. From rule 2 on, `x` is the result of the previous rule. If a value in use is missing or a rule fails, nothing is output (a further block behind it may then carry on with 0 or false). |
 | **Scale** | Value | Result | Converts a value from one range to another, e.g. 0–255 → 0–100%. |
 | **Limiter** | Value | Result | Clamps the value to a range [Min, Max]. Values below or above are set to the limit. |
 | **Statistics** | Value, Reset | Min, Max, Average, Count | Keeps running statistics over all received values. Reset clears everything. Results are saved and survive a restart. |
